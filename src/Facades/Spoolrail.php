@@ -28,8 +28,11 @@ use Spoolrail\Spoolrail\TransportContext;
  * @method static void transformHeadersUsing(Closure(array<string, string>): array<string, string> $callback)
  * @method static void discardInvalidMessagesWhen(Closure(array<array-key, mixed>, TransportContext): bool $callback)
  * @method static void assertNothingPublished()
+ * @method static void assertNothingPublishedOn(string $connection)
  * @method static void assertNotPublished(string $topic, string $type, ?Closure $callback = null)
+ * @method static void assertNotPublishedOn(string $connection, string $topic, string $type, ?Closure $callback = null)
  * @method static void assertPublished(string $topic, string $type, Closure|int|null $callback = null)
+ * @method static void assertPublishedOn(string $connection, string $topic, string $type, Closure|int|null $callback = null)
  *
  * @see SpoolrailManager
  * @see SpoolrailFake
