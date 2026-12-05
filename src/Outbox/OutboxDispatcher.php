@@ -89,10 +89,17 @@ class OutboxDispatcher
         );
 
         $workerCount = min($concurrencyLimit, count($lanes));
-        $workerLanes = array_fill(0, $workerCount, []);
-        $workerLoads = array_fill(0, $workerCount, 0);
+        $workerLanes = [];
+        $workerLoads = [];
 
         foreach ($lanes as $lane) {
+            if (count($workerLanes) < $workerCount) {
+                $workerLanes[] = [$lane];
+                $workerLoads[] = $lane->backlogSize;
+
+                continue;
+            }
+
             $workerIndex = 0;
 
             for ($candidateIndex = 1; $candidateIndex < $workerCount; $candidateIndex++) {

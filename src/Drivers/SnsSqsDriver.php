@@ -117,7 +117,16 @@ class SnsSqsDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
         );
     }
 
-    /** @return array<string, mixed> */
+    /**
+     * @return array{
+     *     QueueUrl: string,
+     *     MaxNumberOfMessages: int,
+     *     WaitTimeSeconds: int,
+     *     AttributeNames: list<'All'>,
+     *     MessageAttributeNames: list<string>,
+     *     ReceiveRequestAttemptId?: string,
+     * }
+     */
     private function receiveRequest(string $queueUrl): array
     {
         $request = [
@@ -240,7 +249,13 @@ class SnsSqsDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
 
     /**
      * @param  array<string, string>  $headers
-     * @return array<string, mixed>
+     * @return array{
+     *     TopicArn: string,
+     *     Message: string,
+     *     MessageAttributes?: array<string, array{DataType: string, StringValue: string}>,
+     *     MessageGroupId?: string,
+     *     MessageDeduplicationId?: string,
+     * }
      */
     private function publicationRequest(
         string $topic,

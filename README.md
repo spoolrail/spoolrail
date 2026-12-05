@@ -5,7 +5,9 @@
 
 Message broker library made native to Laravel for building resilient distributed systems.
 
-See **[spoolrail.com](https://www.spoolrail.com)** for the full documentation.
+## Documentation
+
+You can find the full documentation at **[spoolrail.com](https://www.spoolrail.com)**.
 
 ## Supported Drivers
 
@@ -16,10 +18,10 @@ See **[spoolrail.com](https://www.spoolrail.com)** for the full documentation.
 ## Why Spoolrail
 
 - **Laravel Queue execution:** Delivered messages go straight to Laravel Queue, so you keep your existing workers, Horizon, retries, backoff, timeouts, middleware, and failure handling instead of managing a separate job system.
-- **Safe delivery defaults:** Messages are delivered once and in order by default across every supported driver, with explicit opt-outs when you want to trade those [guarantees](https://www.spoolrail.com/delivery-guarantees/) for higher throughput.
-- **Built-in transactional outbox:** Commit database changes and message publications atomically using the same [`Spoolrail::publish()`](https://www.spoolrail.com/outbox/) API, with per-topic ordered publishing.
-- **Managed broker topology:** Declare [subscriptions](https://www.spoolrail.com/subscriptions/) in `routes/subscriptions.php` and let Spoolrail create and sync broker resources during deploys instead of configuring them manually.
-- **One portable API:** Switch between [RabbitMQ](https://www.spoolrail.com/rabbitmq/), [AWS SNS/SQS](https://www.spoolrail.com/snssqs/), and [Google Pub/Sub](https://www.spoolrail.com/pubsub/) without rewriting publishers or handlers.
+- **Safe delivery defaults:** Messages are delivered once and in order by default across every supported driver, with explicit opt-outs when you want to trade those guarantees for higher throughput.
+- **Built-in transactional outbox:** Commit database changes and message publications atomically using the same `Spoolrail::publish()` API, with per-topic ordered publishing.
+- **Managed broker topology:** Declare subscriptions in `routes/subscriptions.php` and let Spoolrail create and sync broker resources during deploys instead of configuring them manually.
+- **One portable API:** Switch between RabbitMQ, AWS SNS/SQS, and Google Pub/Sub without rewriting publishers or handlers.
 
 ## Example
 
@@ -84,4 +86,4 @@ Message broker systems are powerful, but that power can lead to complexity. Ther
 
 ## Credits
 
-Created by [Alexander Diachenko](https://github.com/adiachenko) and a handful of polite robots who had to be told "no, simpler" a few hundred times.
+Created by [Alexander Diachenko](https://github.com/adiachenko) and a handful of robots who had to be told "no, simpler" a few dozen times.
