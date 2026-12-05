@@ -30,4 +30,9 @@ return new class extends Migration
             $table->index(['connection', 'topic', 'id']);
         });
     }
+
+    public function down(): void
+    {
+        Schema::connection($this->getConnection())->dropIfExists('outbox_publications');
+    }
 };
