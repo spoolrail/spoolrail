@@ -1,6 +1,7 @@
 # AI Guide
 
-Read every guide whose scope matches the task:
+Use the `write-tests` skill whenever creating, editing, fixing, organizing, reviewing, or running tests.
 
-- `.ai/docs/overview.md` — planning, changing, reviewing, or documenting package behavior, public APIs, architecture, or component responsibilities
-- `.ai/docs/testing.md` — changing or reviewing behavior or tests, choosing test placement or names, or verifying code changes
+Use any applicable installed test-design or framework-specific testing skill alongside this project skill.
+
+After changes, run `composer format` and `composer analyse` before finalizing.

@@ -1,6 +1,17 @@
 {
     "name": "spoolrail/spoolrail",
-    "description": "Message broker library made native to Laravel for building resilient distributed systems",
+    "description": "Laravel message broker library supporting RabbitMQ, AWS SNS/SQS, and Google Pub/Sub",
+    "keywords": [
+        "laravel",
+        "rabbitmq",
+        "aws",
+        "sns",
+        "sqs",
+        "gcp",
+        "pubsub",
+        "outbox"
+    ],
+    "homepage": "https://www.spoolrail.com",
     "type": "library",
     "license": "MIT",
     "authors": [
@@ -8,6 +19,9 @@
             "name": "Alexander Diachenko"
         }
     ],
+    "support": {
+        "issues": "https://github.com/spoolrail/spoolrail/issues"
+    },
     "require": {
         "ext-curl": "*",
         "ext-pcntl": "*",
