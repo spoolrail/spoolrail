@@ -7,9 +7,9 @@ namespace Spoolrail\Spoolrail\Console;
 use Illuminate\Console\GeneratorCommand;
 use Override;
 
-class MakeHandlerCommand extends GeneratorCommand
+class HandlerCommand extends GeneratorCommand
 {
-    protected $signature = 'make:handler
+    protected $signature = 'spoolrail:handler
                             {name : The name of the message handler}
                             {--f|force : Create the class even if the message handler already exists}';
 

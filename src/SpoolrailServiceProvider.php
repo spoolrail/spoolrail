@@ -9,8 +9,8 @@ use Override;
 use Spoolrail\Spoolrail\Console\ConsumeCommand;
 use Spoolrail\Spoolrail\Console\DeleteTopicCommand;
 use Spoolrail\Spoolrail\Console\EnsureTopologyCommand;
+use Spoolrail\Spoolrail\Console\HandlerCommand;
 use Spoolrail\Spoolrail\Console\InstallCommand;
-use Spoolrail\Spoolrail\Console\MakeHandlerCommand;
 use Spoolrail\Spoolrail\Console\PruneSubscriptionsCommand;
 use Spoolrail\Spoolrail\Console\PublishCommand;
 use Spoolrail\Spoolrail\Console\PublishLanesCommand;
@@ -51,8 +51,8 @@ class SpoolrailServiceProvider extends ServiceProvider
                 ConsumeCommand::class,
                 DeleteTopicCommand::class,
                 EnsureTopologyCommand::class,
+                HandlerCommand::class,
                 InstallCommand::class,
-                MakeHandlerCommand::class,
                 PruneSubscriptionsCommand::class,
                 PublishCommand::class,
                 PublishLanesCommand::class,

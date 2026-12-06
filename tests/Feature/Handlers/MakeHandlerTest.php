@@ -32,7 +32,7 @@ afterEach(function () use ($files, &$applicationPath, &$originalBasePath): void 
 });
 
 test('creates a message handler in the application messages namespace', function () use ($files, &$applicationPath): void {
-    $exitCode = $this->artisan('make:handler', ['name' => 'ReserveInventoryHandler'])->run();
+    $exitCode = $this->artisan('spoolrail:handler', ['name' => 'ReserveInventoryHandler'])->run();
 
     expect($exitCode)->toBe(0);
     expect($files->get("$applicationPath/app/Messages/ReserveInventoryHandler.php"))->toBe(<<<'PHP'
