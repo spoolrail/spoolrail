@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Mockery\MockInterface;
 use Spoolrail\Spoolrail\Contracts\MessageHandler;
 use Spoolrail\Spoolrail\Exceptions\InvalidSubscriptionException;
@@ -199,6 +200,191 @@ test('retains transport context when the universal job is serialized', function 
     expect($restored)->toBeInstanceOf(HandleMessageJob::class);
     expect($restored->message->transport)->toEqual($transport);
     expect($restored->message->transport)->not->toBe($transport);
+});
+
+test('uses the current handler class as its display name', function (): void {
+    // --- Arrange ---
+    $message = Message::make('order.created', [])
+        ->withTransport(new TransportContext(
+            driver: 'array',
+            connectionName: 'array',
+            topic: 'orders',
+            subscription: 'warehouse-orders',
+            headers: [],
+        ));
+    $job = new HandleMessageJob($message);
+
+    $subscriptions = new SubscriptionRegistry;
+    $subscriptions
+        ->subscribe('orders', 'warehouse-orders-v2', RecordingMessageHandler::class)
+        ->drainMessagesQueuedFor('warehouse-orders');
+    app()->instance(SubscriptionRegistry::class, $subscriptions);
+
+    // --- Act & Assert ---
+    expect($job->displayName())->toBe(RecordingMessageHandler::class);
+});
+
+test('falls back to its own class name when its subscription is no longer registered', function (): void {
+    // --- Arrange ---
+    $job = new HandleMessageJob(
+        Message::make('order.created', [])->withTransport(new TransportContext(
+            driver: 'array',
+            connectionName: 'array',
+            topic: 'orders',
+            subscription: 'removed-subscription',
+            headers: [],
+        )),
+    );
+    app()->instance(SubscriptionRegistry::class, new SubscriptionRegistry);
+
+    // --- Act & Assert ---
+    expect($job->displayName())->toBe(HandleMessageJob::class);
+});
+
+test('returns default subscription topic and message type tags when the handler defines none', function (): void {
+    // --- Arrange ---
+    RecordingMessageHandler::reset();
+
+    $job = new HandleMessageJob(
+        Message::make('order.created', [])->withTransport(new TransportContext(
+            driver: 'array',
+            connectionName: 'array',
+            topic: 'orders',
+            subscription: 'warehouse-orders',
+            headers: [],
+        )),
+    );
+
+    $subscriptions = new SubscriptionRegistry;
+    $subscriptions->subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class);
+    app()->instance(SubscriptionRegistry::class, $subscriptions);
+
+    // --- Act & Assert ---
+    expect($job->tags())->toBe([
+        'spoolrail:subscription:warehouse-orders',
+        'spoolrail:topic:orders',
+        'spoolrail:type:order.created',
+    ]);
+    expect(RecordingMessageHandler::$constructions)->toBe(0);
+});
+
+test('returns default tags when its subscription is no longer registered', function (): void {
+    // --- Arrange ---
+    $job = new HandleMessageJob(
+        Message::make('order.created', [])->withTransport(new TransportContext(
+            driver: 'array',
+            connectionName: 'array',
+            topic: 'orders',
+            subscription: 'removed-subscription',
+            headers: [],
+        )),
+    );
+    app()->instance(SubscriptionRegistry::class, new SubscriptionRegistry);
+
+    // --- Act & Assert ---
+    expect($job->tags())->toBe([
+        'spoolrail:subscription:removed-subscription',
+        'spoolrail:topic:orders',
+        'spoolrail:type:order.created',
+    ]);
+});
+
+test('merges deduplicated handler tags without constructing the handler', function (): void {
+    // --- Arrange ---
+    $handler = new class extends RecordingMessageHandler
+    {
+        /** @return array<array-key, string> */
+        public function tags(Message $message): array
+        {
+            return [
+                'order' => 'order:'.$message->payload['order_id'],
+                'duplicate_default' => 'spoolrail:topic:orders',
+                'duplicate_custom' => 'order:'.$message->payload['order_id'],
+            ];
+        }
+    };
+    RecordingMessageHandler::reset();
+
+    $job = new HandleMessageJob(
+        Message::make('order.created', ['order_id' => 42])->withTransport(new TransportContext(
+            driver: 'array',
+            connectionName: 'array',
+            topic: 'orders',
+            subscription: 'warehouse-orders',
+            headers: [],
+        )),
+    );
+
+    $subscriptions = new SubscriptionRegistry;
+    $subscriptions
+        ->subscribe('orders', 'warehouse-orders-v2', $handler::class)
+        ->drainMessagesQueuedFor('warehouse-orders');
+    app()->instance(SubscriptionRegistry::class, $subscriptions);
+
+    // --- Act & Assert ---
+    expect($job->tags())->toBe([
+        'spoolrail:subscription:warehouse-orders',
+        'spoolrail:topic:orders',
+        'spoolrail:type:order.created',
+        'order:42',
+    ]);
+    expect(RecordingMessageHandler::$constructions)->toBe(0);
+});
+
+test('reports handler tag failures and falls back to default tags', function (): void {
+    // --- Arrange ---
+    $failure = new RuntimeException('Order ID missing.');
+    $handler = new class($failure) implements MessageHandler
+    {
+        public static ?Throwable $failure = null;
+
+        public function __construct(Throwable $failure)
+        {
+            self::$failure = $failure;
+        }
+
+        public function handle(Message $message): void {}
+
+        /** @return list<string> */
+        public function tags(Message $message): array
+        {
+            throw self::$failure ?? new RuntimeException('Missing failure.');
+        }
+    };
+
+    $reported = [];
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldReceive('report')
+        ->once()
+        ->andReturnUsing(function (Throwable $exception) use (&$reported): void {
+            $reported[] = $exception;
+        });
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $job = new HandleMessageJob(
+        Message::make('order.created', [])->withTransport(new TransportContext(
+            driver: 'array',
+            connectionName: 'array',
+            topic: 'orders',
+            subscription: 'warehouse-orders',
+            headers: [],
+        )),
+    );
+
+    $subscriptions = new SubscriptionRegistry;
+    $subscriptions->subscribe('orders', 'warehouse-orders', $handler::class);
+    app()->instance(SubscriptionRegistry::class, $subscriptions);
+
+    // --- Act ---
+    $tags = $job->tags();
+
+    // --- Assert ---
+    expect($tags)->toBe([
+        'spoolrail:subscription:warehouse-orders',
+        'spoolrail:topic:orders',
+        'spoolrail:type:order.created',
+    ]);
+    expect($reported)->toBe([$failure]);
 });
 
 function createNamedMessageHandlerMock(string $name): MessageHandler&MockInterface
