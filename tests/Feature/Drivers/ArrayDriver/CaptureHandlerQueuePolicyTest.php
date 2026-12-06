@@ -22,7 +22,7 @@ beforeEach(function (): void {
     ValidatingMiddlewareMessageHandler::$middlewareAttempts = 0;
 });
 
-test('captures handler Queue policy without constructing the handler or its middleware', function (): void {
+test('captures handler Queue policy and display name without constructing the handler or its middleware', function (): void {
     // --- Arrange ---
     Spoolrail::subscribe('orders', 'configured-orders', ValidatingMiddlewareMessageHandler::class)
         ->onQueueConnection('database');
@@ -30,9 +30,12 @@ test('captures handler Queue policy without constructing the handler or its midd
 
     // --- Act ---
     $this->artisan('spoolrail configured-orders')->run();
-    $job = readQueuedHandleMessageJob();
+    $payload = readQueuedJobPayload();
+    $job = unserialize($payload['data']['command']);
 
     // --- Assert ---
+    expect($payload['displayName'])->toBe(ValidatingMiddlewareMessageHandler::class);
+    expect($payload['data']['commandName'])->toBe(HandleMessageJob::class);
     expect($job->tries)->toBe(2);
     expect($job->middleware)->toBeNull();
     expect(ValidatingMiddlewareMessageHandler::$middlewareAttempts)->toBe(0);
@@ -174,10 +177,15 @@ test('preserves an empty captured middleware list in legacy queued jobs', functi
     expect(DB::connection('testing')->table('jobs')->count())->toBe(0);
 });
 
-function readQueuedHandleMessageJob(): HandleMessageJob
+/** @return array<string, mixed> */
+function readQueuedJobPayload(): array
 {
     $payload = DB::connection('testing')->table('jobs')->value('payload');
-    $payloadData = json_decode((string) $payload, true, flags: JSON_THROW_ON_ERROR);
 
-    return unserialize($payloadData['data']['command']);
+    return json_decode((string) $payload, true, flags: JSON_THROW_ON_ERROR);
+}
+
+function readQueuedHandleMessageJob(): HandleMessageJob
+{
+    return unserialize(readQueuedJobPayload()['data']['command']);
 }

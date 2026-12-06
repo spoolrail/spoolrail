@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Jobs;
 
 use Illuminate\Container\Container;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Queue\InteractsWithQueue;
 use ReflectionClass;
+use Spoolrail\Spoolrail\Contracts\MessageHandler;
 use Spoolrail\Spoolrail\Exceptions\InvalidSubscriptionException;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
@@ -38,6 +40,31 @@ class HandleMessageJob
         public readonly Message $message,
     ) {}
 
+    public function displayName(): string
+    {
+        return $this->resolveHandlerClass() ?? self::class;
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function tags(): array
+    {
+        $transport = $this->transport();
+        $tags = [
+            "spoolrail:subscription:$transport->subscription",
+            "spoolrail:topic:$transport->topic",
+            "spoolrail:type:{$this->message->type}",
+        ];
+        $handlerClass = $this->resolveHandlerClass();
+
+        if ($handlerClass === null) {
+            return $tags;
+        }
+
+        return $this->mergeHandlerTags($handlerClass, $tags);
+    }
+
     public function middleware(): mixed
     {
         if ($this->middleware !== null) {
@@ -45,7 +72,7 @@ class HandleMessageJob
         }
 
         $handlerClass = Container::getInstance()->get(SubscriptionRegistry::class)
-            ->resolveForQueuedMessage($this->subscriptionName())
+            ->resolveForQueuedMessage($this->transport()->subscription)
             ->handlerClass();
 
         $handler = new ReflectionClass($handlerClass)->newInstanceWithoutConstructor();
@@ -55,7 +82,7 @@ class HandleMessageJob
 
     public function handle(SubscriptionRegistry $subscriptions, Container $container): void
     {
-        $subscription = $subscriptions->resolveForQueuedMessage($this->subscriptionName());
+        $subscription = $subscriptions->resolveForQueuedMessage($this->transport()->subscription);
         $handler = $container->get($subscription->handlerClass());
 
         $handler->handle($this->message);
@@ -63,22 +90,13 @@ class HandleMessageJob
 
     public function failed(?Throwable $exception): void
     {
-        $container = Container::getInstance();
-        $subscriptions = $container->get(SubscriptionRegistry::class);
+        $handlerClass = $this->resolveHandlerClass();
 
-        try {
-            $handlerClass = $subscriptions
-                ->resolveForQueuedMessage($this->subscriptionName())
-                ->handlerClass();
-        } catch (InvalidSubscriptionException) {
+        if ($handlerClass === null || ! method_exists($handlerClass, 'failed')) {
             return;
         }
 
-        if (! method_exists($handlerClass, 'failed')) {
-            return;
-        }
-
-        $handler = $container->get($handlerClass);
+        $handler = Container::getInstance()->get($handlerClass);
 
         if (! method_exists($handler, 'failed')) {
             return;
@@ -87,11 +105,64 @@ class HandleMessageJob
         $handler->failed($this->message, $exception);
     }
 
-    private function subscriptionName(): string
+    /**
+     * @param  class-string<MessageHandler>  $handlerClass
+     * @param  list<string>  $defaultTags
+     * @return list<string>
+     */
+    private function mergeHandlerTags(string $handlerClass, array $defaultTags): array
+    {
+        try {
+            $handler = new ReflectionClass($handlerClass)->newInstanceWithoutConstructor();
+
+            if (! method_exists($handler, 'tags')) {
+                return $defaultTags;
+            }
+
+            /** @var array<array-key, string> $handlerTags */
+            $handlerTags = $handler->tags($this->message);
+
+            return array_values(array_unique([...$defaultTags, ...$handlerTags]));
+        } catch (Throwable $exception) {
+            $this->report($exception);
+
+            return $defaultTags;
+        }
+    }
+
+    private function report(Throwable $exception): void
+    {
+        try {
+            $container = Container::getInstance();
+
+            if ($container->bound(ExceptionHandler::class)) {
+                $container->make(ExceptionHandler::class)->report($exception);
+            }
+        } catch (Throwable) {
+            // Tag failures must not interrupt queue handoff or job observation.
+        }
+    }
+
+    /**
+     * @return class-string<MessageHandler>|null
+     */
+    private function resolveHandlerClass(): ?string
+    {
+        try {
+            return Container::getInstance()
+                ->get(SubscriptionRegistry::class)
+                ->resolveForQueuedMessage($this->transport()->subscription)
+                ->handlerClass();
+        } catch (InvalidSubscriptionException) {
+            return null;
+        }
+    }
+
+    private function transport(): TransportContext
     {
         /** @var TransportContext $transport */
         $transport = $this->message->transport;
 
-        return $transport->subscription;
+        return $transport;
     }
 }

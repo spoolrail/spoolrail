@@ -312,7 +312,7 @@ test('accepts a handoff after a contended attempt lock expires', function (): vo
 
     $subscription = (new SubscriptionRegistry)
         ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
-    $message = Message::make('order.created', []);
+    $message = receivedOrderMessage($subscription->name());
     $queue = app(QueueFactory::class)->connection('database');
     $handoff = app(QueueHandoff::class);
 
@@ -344,7 +344,7 @@ test('queues the message again after its completion lock expires', function (): 
 
     $subscription = (new SubscriptionRegistry)
         ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
-    $message = Message::make('order.created', []);
+    $message = receivedOrderMessage($subscription->name());
     $queue = app(QueueFactory::class)->connection('database');
     $handoff = app(QueueHandoff::class);
     $handoff->push($subscription, $message, $queue);
@@ -362,7 +362,7 @@ test('rejects a completion lock with an unknown owner', function (): void {
     // --- Arrange ---
     $subscription = (new SubscriptionRegistry)
         ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
-    $message = Message::make('order.created', []);
+    $message = receivedOrderMessage($subscription->name());
     $queue = app(QueueFactory::class)->connection('database');
     $handoff = app(QueueHandoff::class);
 
@@ -412,7 +412,7 @@ test('allows another handoff after a failed completion lock expires', function (
 
     $subscription = (new SubscriptionRegistry)
         ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
-    $message = Message::make('order.created', []);
+    $message = receivedOrderMessage($subscription->name());
     $queue = app(QueueFactory::class)->connection('database');
     $handoff = app(QueueHandoff::class);
 
@@ -439,4 +439,15 @@ test('allows another handoff after a failed completion lock expires', function (
 function queueHandoffKey(Message $message, string $subscription): string
 {
     return 'spoolrail:handoff:'.hash('xxh128', "$subscription:$message->id");
+}
+
+function receivedOrderMessage(string $subscription): Message
+{
+    return Message::make('order.created', [])->withTransport(new TransportContext(
+        driver: 'array',
+        connectionName: 'array',
+        topic: 'orders',
+        subscription: $subscription,
+        headers: [],
+    ));
 }
