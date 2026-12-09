@@ -9,5 +9,6 @@ readonly class Receipt
     public function __construct(
         public string $subscriptionPath,
         public string $ackId,
+        public ?float $receivedAt = null,
     ) {}
 }

@@ -75,6 +75,17 @@ class InvalidConfigException extends InvalidArgumentException implements Spoolra
         return new self('Spoolrail Queue handoff idempotency expiry must be a positive integer.');
     }
 
+    public static function handoffIdempotencyExpiryTooShort(
+        string $connectionName,
+        string $setting,
+        int $timeout,
+        int $expiry,
+    ): self {
+        return new self(
+            "Spoolrail Queue handoff idempotency expiry ($expiry seconds) must be greater than connection [$connectionName] setting [$setting] ($timeout seconds).",
+        );
+    }
+
     public static function invalidOutboxConnection(): self
     {
         return new self('Spoolrail outbox connection must be null or a non-empty Laravel database connection name.');

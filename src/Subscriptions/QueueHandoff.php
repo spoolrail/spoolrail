@@ -307,7 +307,7 @@ class QueueHandoff
         return $store;
     }
 
-    private function expiry(): int
+    public function expiry(): int
     {
         $expiry = $this->config->get('spoolrail.handoff_idempotency.expiry', 600);
 

@@ -114,6 +114,10 @@ class SubscriptionConsumer
         }
 
         $this->queueHandoff->ensureConfigured();
+        $this->manager->ensureHandoffIdempotencyExpiry(
+            $connectionName,
+            $this->queueHandoff->expiry(),
+        );
 
         return [
             $this->manager->connection($connectionName)->consumerDriver(),
