@@ -342,6 +342,183 @@ test('preserves an exactly-once acknowledgment retry when a due attempt fails sy
     $driver->close();
 });
 
+test('stops retrying a transient exactly-once acknowledgment before overshooting the acknowledgment deadline', function (): void {
+    // --- Arrange ---
+    $ackAttempts = 0;
+    $transientFailure = static function () use (&$ackAttempts): RejectedPromise {
+        $ackAttempts++;
+
+        return new RejectedPromise(new ApiException(
+            'Pub/Sub is temporarily unavailable.',
+            Code::UNAVAILABLE,
+            'UNAVAILABLE',
+        ));
+    };
+    $handler = new GuzzleMockHandler([
+        pubSubPullResponse(1),
+        $transientFailure,
+        $transientFailure,
+        $transientFailure,
+        $transientFailure,
+        static function () use (&$ackAttempts): Response {
+            $ackAttempts++;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+    ]);
+    $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10);
+    $driver->now = 100.0;
+    $delivery = null;
+    $acknowledged = false;
+    $failure = null;
+    $driver->receive('warehouse-orders', function (array $deliveries) use (&$delivery): void {
+        $delivery = $deliveries[0];
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $driver->acknowledge(
+        $delivery,
+        function () use (&$acknowledged): void {
+            $acknowledged = true;
+        },
+        function (Throwable $exception) use (&$failure): void {
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    foreach ([101.0, 103.0, 107.0] as $retryAt) {
+        $driver->now = $retryAt;
+        $driver->waitForConsumerIo();
+    }
+
+    $driver->now = 200.0;
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($acknowledged)->toBeFalse();
+    expect($ackAttempts)->toBe(4);
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($failure->getPrevious()?->getCode())->toBe(Code::UNAVAILABLE);
+    $driver->close();
+});
+
+test('does not schedule an acknowledgment retry that lands on the acknowledgment deadline', function (): void {
+    // --- Arrange ---
+    $ackAttempts = 0;
+    $driver = null;
+    $handler = new GuzzleMockHandler([
+        pubSubPullResponse(1),
+        static function () use (&$ackAttempts, &$driver): RejectedPromise {
+            $ackAttempts++;
+            $driver->now = 109.0;
+
+            return new RejectedPromise(new ApiException(
+                'Pub/Sub is temporarily unavailable.',
+                Code::UNAVAILABLE,
+                'UNAVAILABLE',
+            ));
+        },
+        static function () use (&$ackAttempts): Response {
+            $ackAttempts++;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+    ]);
+    $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10);
+    $driver->now = 100.0;
+    $delivery = null;
+    $acknowledged = false;
+    $failure = null;
+    $driver->receive('warehouse-orders', function (array $deliveries) use (&$delivery): void {
+        $delivery = $deliveries[0];
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $driver->acknowledge(
+        $delivery,
+        function () use (&$acknowledged): void {
+            $acknowledged = true;
+        },
+        function (Throwable $exception) use (&$failure): void {
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    $driver->now = 110.0;
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($acknowledged)->toBeFalse();
+    expect($ackAttempts)->toBe(1);
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    $driver->close();
+});
+
+test('counts elapsed time since receive against the acknowledgment retry budget', function (): void {
+    // --- Arrange ---
+    $ackAttempts = 0;
+    $transientFailure = static function () use (&$ackAttempts): RejectedPromise {
+        $ackAttempts++;
+
+        return new RejectedPromise(new ApiException(
+            'Pub/Sub is temporarily unavailable.',
+            Code::UNAVAILABLE,
+            'UNAVAILABLE',
+        ));
+    };
+    $handler = new GuzzleMockHandler([
+        pubSubPullResponse(1),
+        $transientFailure,
+        $transientFailure,
+        static function () use (&$ackAttempts): Response {
+            $ackAttempts++;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+    ]);
+    $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10);
+    $driver->now = 100.0;
+    $delivery = null;
+    $acknowledged = false;
+    $failure = null;
+    $driver->receive('warehouse-orders', function (array $deliveries) use (&$delivery): void {
+        $delivery = $deliveries[0];
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $driver->now = 107.0;
+    $driver->acknowledge(
+        $delivery,
+        function () use (&$acknowledged): void {
+            $acknowledged = true;
+        },
+        function (Throwable $exception) use (&$failure): void {
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    $driver->now = 108.0;
+    $driver->waitForConsumerIo();
+
+    $driver->now = 120.0;
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($acknowledged)->toBeFalse();
+    expect($ackAttempts)->toBe(2);
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    $driver->close();
+});
+
 test('releases a Pub/Sub delivery through its acknowledgment deadline', function (): void {
     // --- Arrange ---
     $handler = new GuzzleMockHandler([
@@ -398,6 +575,42 @@ function pubSubDriver(
         new CurlMultiHandler(['select_timeout' => 0.001]),
         1,
     );
+}
+
+function clockedPubSubDriver(
+    ?GuzzleMockHandler $subscriberHandler = null,
+    int $acknowledgmentDeadline = 30,
+): ClockedPubSubDriver {
+    config()->set('spoolrail.prefix', 'warehouse');
+
+    $config = new ConnectionConfig('pubsub', [
+        'project_id' => 'spoolrail',
+        'acknowledgment_deadline' => $acknowledgmentDeadline,
+    ]);
+    $handler = $subscriberHandler ?? new GuzzleMockHandler;
+    $options = $config->subscriberClientOptions($handler);
+    $options['credentials'] = new InsecureCredentialsWrapper;
+
+    return new ClockedPubSubDriver(
+        $config,
+        Mockery::mock(PubSubClient::class),
+        new SubscriberClient($options),
+        Mockery::mock(CanManageTopology::class),
+        app(OwnershipPrefix::class),
+        new CurlMultiHandler(['select_timeout' => 0.001]),
+        1,
+    );
+}
+
+class ClockedPubSubDriver extends PubSubDriver
+{
+    public float $now = 0.0;
+
+    #[Override]
+    protected function now(): float
+    {
+        return $this->now;
+    }
 }
 
 function pubSubMessageBody(string $reference = 'A-42'): string

@@ -43,8 +43,6 @@ class PubSubDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
 {
     private const string DEFAULT_ORDERING_KEY = 'spoolrail';
 
-    private const int MAX_ACKNOWLEDGMENT_RETRY_SECONDS = 600;
-
     /**
      * @var list<array{
      *     due_at: float,
@@ -170,7 +168,7 @@ class PubSubDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
             $acknowledged,
             $fail,
             attempt: 0,
-            startedAt: microtime(true),
+            startedAt: $delivery->receipt->receivedAt ?? $this->now(),
         );
     }
 
@@ -327,10 +325,11 @@ class PubSubDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
         string $subscriptionPath,
         PullResponse $response,
     ): array {
+        $receivedAt = $this->now();
         $deliveries = [];
 
         foreach ($response->getReceivedMessages() as $received) {
-            $deliveries[] = $this->delivery($subscriptionPath, $received);
+            $deliveries[] = $this->delivery($subscriptionPath, $received, $receivedAt);
         }
 
         return $deliveries;
@@ -340,6 +339,7 @@ class PubSubDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
     private function delivery(
         string $subscriptionPath,
         ReceivedMessage $received,
+        float $receivedAt,
     ): Delivery {
         $ackId = $received->getAckId();
         $message = $received->getMessage();
@@ -352,7 +352,7 @@ class PubSubDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
 
         return new Delivery(
             body: $message->getData(),
-            receipt: new Receipt($subscriptionPath, $ackId),
+            receipt: new Receipt($subscriptionPath, $ackId, $receivedAt),
             headers: $this->headers($message),
             transportMessageId: $this->optionalString($message->getMessageId()),
             transportPublishedAt: $this->publishedAt($message),
@@ -463,9 +463,12 @@ class PubSubDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
         float $startedAt,
         Throwable $exception,
     ): void {
-        if ($this->shouldRetryAcknowledgment($exception, $startedAt)) {
+        $delay = min(64, 2 ** $attempt);
+        $now = $this->now();
+
+        if ($this->shouldRetryAcknowledgment($exception, $startedAt, $now, $delay)) {
             $this->acknowledgmentRetries[] = [
-                'due_at' => microtime(true) + min(64, 2 ** $attempt),
+                'due_at' => $now + $delay,
                 'delivery' => $delivery,
                 'acknowledged' => $acknowledged,
                 'fail' => $fail,
@@ -482,9 +485,11 @@ class PubSubDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
     private function shouldRetryAcknowledgment(
         Throwable $exception,
         float $startedAt,
+        float $now,
+        int|float $delay,
     ): bool {
         if (! $this->config->exactlyOnce()
-            || microtime(true) - $startedAt >= self::MAX_ACKNOWLEDGMENT_RETRY_SECONDS
+            || $now + $delay - $startedAt >= $this->config->acknowledgmentDeadline()
             || ! $exception instanceof ApiException) {
             return false;
         }
@@ -502,7 +507,7 @@ class PubSubDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
 
     private function startDueAcknowledgmentRetries(): void
     {
-        $now = microtime(true);
+        $now = $this->now();
         $retries = $this->acknowledgmentRetries;
         $this->acknowledgmentRetries = [];
 
@@ -531,6 +536,11 @@ class PubSubDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
 
         $dueAt = min(array_column($this->acknowledgmentRetries, 'due_at'));
 
-        return (int) max(0, ($dueAt - microtime(true)) * 1_000_000);
+        return (int) max(0, ($dueAt - $this->now()) * 1_000_000);
+    }
+
+    protected function now(): float
+    {
+        return microtime(true);
     }
 }

@@ -142,6 +142,36 @@ class SpoolrailManager
     }
 
     /**
+     * @internal
+     */
+    public function ensureHandoffIdempotencyExpiry(string $connectionName, int $expiry): void
+    {
+        $connectionConfig = $this->connectionConfig($connectionName);
+        $driverName = $this->driverNameFrom($connectionName, $connectionConfig);
+
+        if (isset($this->customCreators[$driverName])) {
+            return;
+        }
+
+        $redeliveryTimeout = $this->redeliveryTimeout($connectionName, $connectionConfig, $driverName);
+
+        if ($redeliveryTimeout === null) {
+            return;
+        }
+
+        [$setting, $timeout] = $redeliveryTimeout;
+
+        if ($expiry <= $timeout) {
+            throw InvalidConfigException::handoffIdempotencyExpiryTooShort(
+                $connectionName,
+                $setting,
+                $timeout,
+                $expiry,
+            );
+        }
+    }
+
+    /**
      * @return list<string>
      */
     public function configuredConnectionNames(): array
@@ -390,5 +420,31 @@ class SpoolrailManager
         return new CurlMultiHandler([
             'select_timeout' => $idleWaitMilliseconds / 1_000,
         ]);
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $connectionConfig
+     * @return array{string, int}|null
+     */
+    private function redeliveryTimeout(
+        string $connectionName,
+        array $connectionConfig,
+        string $driverName,
+    ): ?array {
+        if ($driverName === 'snssqs' && class_exists(SnsClient::class)) {
+            return [
+                'visibility_timeout',
+                new SnsSqsConnectionConfig($connectionName, $connectionConfig)->visibilityTimeout(),
+            ];
+        }
+
+        if ($driverName === 'pubsub' && class_exists(PubSubClient::class)) {
+            return [
+                'acknowledgment_deadline',
+                new PubSubConnectionConfig($connectionName, $connectionConfig)->acknowledgmentDeadline(),
+            ];
+        }
+
+        return null;
     }
 }

@@ -18,6 +18,7 @@ use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
+use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageEnvelopeException;
 use Spoolrail\Spoolrail\Exceptions\QueueHandoffException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
@@ -837,6 +838,119 @@ test('acknowledges a queued delivery and continues the batch when completion loc
     expect($this->consumerFailures)->toHaveCount(1);
     expect($this->consumerFailures[0])->toBeInstanceOf(QueueHandoffException::class);
     expect($this->consumerFailures[0]->getPrevious()?->getMessage())->toBe('Cache store disconnected.');
+});
+
+test('rejects an AWS consumer when handoff idempotency expiry does not exceed visibility timeout', function (int $expiry, int $visibilityTimeout): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', $expiry);
+    config()->set('spoolrail.connections.snssqs', [
+        'driver' => 'snssqs',
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'visibility_timeout' => $visibilityTimeout,
+    ]);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('snssqs');
+
+    // --- Act / Assert ---
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+        ->toThrow(
+            InvalidConfigException::class,
+            "Spoolrail Queue handoff idempotency expiry ($expiry seconds) must be greater than connection [snssqs] setting [visibility_timeout] ($visibilityTimeout seconds).",
+        );
+})->with([
+    'equal to visibility timeout' => [600, 600],
+    'less than visibility timeout' => [599, 600],
+]);
+
+test('accepts an AWS consumer when handoff idempotency expiry exceeds visibility timeout', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 601);
+    config()->set('spoolrail.connections.snssqs', [
+        'driver' => 'snssqs',
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'visibility_timeout' => 600,
+    ]);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('snssqs');
+
+    // --- Act / Assert ---
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+        ->not->toThrow(Throwable::class);
+});
+
+test('rejects a Google Pub/Sub consumer when handoff idempotency expiry does not exceed acknowledgment deadline', function (int $expiry, int $acknowledgmentDeadline): void {
+    // --- Arrange ---
+    $previous = getenv('PUBSUB_EMULATOR_HOST');
+    putenv('PUBSUB_EMULATOR_HOST=127.0.0.1:8085');
+    $this->beforeApplicationDestroyed(static function () use ($previous): void {
+        $previous === false ? putenv('PUBSUB_EMULATOR_HOST') : putenv("PUBSUB_EMULATOR_HOST=$previous");
+    });
+
+    config()->set('spoolrail.handoff_idempotency.expiry', $expiry);
+    config()->set('spoolrail.connections.pubsub', [
+        'driver' => 'pubsub',
+        'project_id' => 'spoolrail-production',
+        'acknowledgment_deadline' => $acknowledgmentDeadline,
+    ]);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('pubsub');
+
+    // --- Act / Assert ---
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+        ->toThrow(
+            InvalidConfigException::class,
+            "Spoolrail Queue handoff idempotency expiry ($expiry seconds) must be greater than connection [pubsub] setting [acknowledgment_deadline] ($acknowledgmentDeadline seconds).",
+        );
+})->with([
+    'equal to acknowledgment deadline' => [600, 600],
+    'less than acknowledgment deadline' => [599, 600],
+]);
+
+test('accepts a Google Pub/Sub consumer when handoff idempotency expiry exceeds acknowledgment deadline', function (): void {
+    // --- Arrange ---
+    $previous = getenv('PUBSUB_EMULATOR_HOST');
+    putenv('PUBSUB_EMULATOR_HOST=127.0.0.1:8085');
+    $this->beforeApplicationDestroyed(static function () use ($previous): void {
+        $previous === false ? putenv('PUBSUB_EMULATOR_HOST') : putenv("PUBSUB_EMULATOR_HOST=$previous");
+    });
+
+    config()->set('spoolrail.handoff_idempotency.expiry', 601);
+    config()->set('spoolrail.connections.pubsub', [
+        'driver' => 'pubsub',
+        'project_id' => 'spoolrail-production',
+        'acknowledgment_deadline' => 600,
+    ]);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('pubsub');
+
+    // --- Act / Assert ---
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+        ->not->toThrow(Throwable::class);
+});
+
+test('ignores unrelated connections and RabbitMQ heartbeat during consumer preflight', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 30);
+    config()->set('spoolrail.connections.rabbitmq.heartbeat', 600);
+    config()->set('spoolrail.connections.snssqs', [
+        'driver' => 'snssqs',
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'visibility_timeout' => 600,
+    ]);
+    config()->set('spoolrail.connections.pubsub', [
+        'driver' => 'pubsub',
+        'project_id' => 'spoolrail-production',
+        'acknowledgment_deadline' => 600,
+    ]);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('rabbitmq');
+
+    // --- Act / Assert ---
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+        ->not->toThrow(Throwable::class);
 });
 
 /** @implements Driver<string> */
