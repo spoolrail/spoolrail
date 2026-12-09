@@ -72,6 +72,9 @@
         "aws/aws-sdk-php": "Required to use the AWS SNS/SQS driver (^3.392.0).",
         "google/cloud-pubsub": "Required to use the Google Pub/Sub driver (^2.20.0)."
     },
+    "conflict": {
+        "google/cloud-core": "<1.59.1"
+    },
     "scripts": {
         "test": "pest --compact --parallel",
         "test:external": "pest --compact --testsuite=External",
