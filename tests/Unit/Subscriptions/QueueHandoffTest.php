@@ -4,11 +4,18 @@ declare(strict_types=1);
 
 use Illuminate\Cache\ArrayLock;
 use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\CacheLock;
+use Illuminate\Cache\DatabaseStore;
+use Illuminate\Cache\MemcachedStore;
+use Illuminate\Cache\NoLock;
 use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Contracts\Cache\Store;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Queue\Factory as QueueFactory;
 use Illuminate\Contracts\Queue\Queue;
+use Illuminate\Database\SQLiteConnection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -52,6 +59,71 @@ test('rejects the non-persistent null cache driver', function (): void {
         ->toThrow(InvalidConfigException::class);
 });
 
+test('supports a failover cache store backed by a lockable store', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 60);
+    config()->set('cache.stores.failover_handoffs', ['driver' => 'failover', 'stores' => ['array']]);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'failover_handoffs');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = app(QueueFactory::class)->connection('database');
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $handoff->push($subscription, $message, $queue);
+    $queuedBeforeExpiry = DB::connection('testing')->table('jobs')->count();
+
+    $this->travel(61)->seconds();
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($queuedBeforeExpiry)->toBe(1);
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(2);
+});
+
+test('supports a memoized cache store wrapping a lockable store', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 60);
+
+    Cache::extend('memoized_handoffs', fn (): Repository => Cache::memo('array'));
+    config()->set('cache.stores.memoized_handoffs', ['driver' => 'memoized_handoffs']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'memoized_handoffs');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = app(QueueFactory::class)->connection('database');
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $handoff->push($subscription, $message, $queue);
+    $queuedBeforeExpiry = DB::connection('testing')->table('jobs')->count();
+
+    $this->travel(61)->seconds();
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($queuedBeforeExpiry)->toBe(1);
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(2);
+});
+
+test('rejects a memoized cache store wrapping a lockless store', function (): void {
+    $locklessStore = Mockery::mock(Store::class);
+
+    Cache::extend('lockless_inner', fn (): Repository => Cache::repository($locklessStore));
+    config()->set('cache.stores.lockless_inner', ['driver' => 'lockless_inner']);
+    Cache::extend('memoized_lockless', fn (): Repository => Cache::memo('lockless_inner'));
+    config()->set('cache.stores.memoized_lockless', ['driver' => 'memoized_lockless']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'memoized_lockless');
+
+    expect(fn () => app(QueueHandoff::class)->ensureConfigured())
+        ->toThrow(InvalidConfigException::class);
+});
+
 test('rejects cache locks without ownership inspection', function (): void {
     $store = Mockery::mock(ArrayStore::class)->makePartial();
     $store->shouldReceive('lock')->andReturn(Mockery::mock(Lock::class));
@@ -59,6 +131,20 @@ test('rejects cache locks without ownership inspection', function (): void {
     Cache::extend('contract_only_locks', fn (): Repository => Cache::repository($store));
     config()->set('cache.stores.contract_only_locks', ['driver' => 'contract_only_locks']);
     config()->set('spoolrail.handoff_idempotency.cache_store', 'contract_only_locks');
+
+    expect(fn () => app(QueueHandoff::class)->ensureConfigured())
+        ->toThrow(InvalidConfigException::class);
+});
+
+test('rejects cache stores that return no-op locks', function (): void {
+    $store = Mockery::mock(ArrayStore::class)->makePartial();
+    $store->shouldReceive('lock')->andReturnUsing(
+        static fn (string $name, int $seconds = 0, ?string $owner = null): NoLock => new NoLock($name, $seconds, $owner),
+    );
+
+    Cache::extend('noop_locks', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.noop_locks', ['driver' => 'noop_locks']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'noop_locks');
 
     expect(fn () => app(QueueHandoff::class)->ensureConfigured())
         ->toThrow(InvalidConfigException::class);
@@ -257,7 +343,7 @@ test('emits no consumption lifecycle for a recently completed handoff', function
     expect($events)->toBe([]);
 });
 
-test('does not reclassify a queued message when completion bookkeeping fails', function (): void {
+test('reports completion bookkeeping failure without reclassifying or aborting a queued message', function (): void {
     // --- Arrange ---
     $completionFailuresRemaining = 1;
     $store = Mockery::mock(ArrayStore::class)->makePartial();
@@ -276,6 +362,13 @@ test('does not reclassify a queued message when completion bookkeeping fails', f
     config()->set('cache.stores.failed_handoff_completion', ['driver' => 'failed_handoff_completion']);
     config()->set('spoolrail.handoff_idempotency.cache_store', 'failed_handoff_completion');
 
+    $reported = [];
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldReceive('report')->once()->andReturnUsing(static function (Throwable $exception) use (&$reported): void {
+        $reported[] = $exception;
+    });
+    app()->instance(ExceptionHandler::class, $exceptions);
+
     $events = [];
     $queue = Mockery::mock(Queue::class);
     $queue->expects('push')->once()->andReturn('queued');
@@ -290,16 +383,80 @@ test('does not reclassify a queued message when completion bookkeeping fails', f
     }
 
     // --- Act ---
-    $caught = null;
-
-    try {
-        app(QueueHandoff::class)->push($subscription, $message, $queue);
-    } catch (Throwable $exception) {
-        $caught = $exception;
-    }
+    app(QueueHandoff::class)->push($subscription, $message, $queue);
 
     // --- Assert ---
-    expect($caught)->toBeInstanceOf(QueueHandoffException::class);
+    expect($reported)->toHaveCount(1);
+    expect($reported[0])->toBeInstanceOf(QueueHandoffException::class);
+    expect(array_map(static fn (object $event): string => $event::class, $events))->toBe([
+        MessageConsuming::class,
+        MessageConsumed::class,
+    ]);
+});
+
+test('reports a store exception during completion retention and isolates reporter failures', function (): void {
+    // --- Arrange ---
+    $storeFailure = new RuntimeException('Redis disconnected.');
+    $store = Mockery::mock(ArrayStore::class)->makePartial();
+    $store->shouldReceive('lock')->andReturnUsing(
+        static function (string $name, int $seconds = 0, ?string $owner = null) use ($store, $storeFailure): ArrayLock {
+            if (! str_ends_with($name, ':completed') || $owner === null) {
+                return new ArrayLock($store, $name, $seconds, $owner);
+            }
+
+            return new class($store, $name, $seconds, $owner, $storeFailure) extends ArrayLock
+            {
+                public function __construct(
+                    ArrayStore $store,
+                    string $name,
+                    int $seconds,
+                    ?string $owner,
+                    private RuntimeException $failure,
+                ) {
+                    parent::__construct($store, $name, $seconds, $owner);
+                }
+
+                public function acquire(): bool
+                {
+                    throw $this->failure;
+                }
+            };
+        },
+    );
+
+    Cache::extend('throwing_handoff_completion', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.throwing_handoff_completion', ['driver' => 'throwing_handoff_completion']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'throwing_handoff_completion');
+
+    $reported = [];
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldReceive('report')->once()->andReturnUsing(static function (Throwable $exception) use (&$reported): never {
+        $reported[] = $exception;
+
+        throw new RuntimeException('Reporter failed.');
+    });
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $events = [];
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->once()->andReturn('queued');
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = Message::make('order.created', []);
+
+    foreach ([MessageConsuming::class, MessageConsumed::class, MessageConsumptionFailed::class] as $eventClass) {
+        Event::listen($eventClass, static function (object $event) use (&$events): void {
+            $events[] = $event;
+        });
+    }
+
+    // --- Act ---
+    app(QueueHandoff::class)->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($reported)->toHaveCount(1);
+    expect($reported[0])->toBeInstanceOf(QueueHandoffException::class);
+    expect($reported[0]->getPrevious())->toBe($storeFailure);
     expect(array_map(static fn (object $event): string => $event::class, $events))->toBe([
         MessageConsuming::class,
         MessageConsumed::class,
@@ -389,6 +546,65 @@ test('rejects a completion lock with an unknown owner', function (): void {
     expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
 });
 
+test('caps the attempt lock lifetime at 60 seconds while keeping completion for the configured expiry', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 600);
+
+    $store = Mockery::mock(ArrayStore::class)->makePartial();
+    $store->shouldReceive('lock')->andReturnUsing(
+        static function (string $name, int $seconds = 0, ?string $owner = null) use ($store): ArrayLock {
+            if (! str_ends_with($name, ':attempt')) {
+                return new ArrayLock($store, $name, $seconds, $owner);
+            }
+
+            return new class($store, $name, $seconds, $owner) extends ArrayLock
+            {
+                public function release(): bool
+                {
+                    return false;
+                }
+            };
+        },
+    );
+
+    Cache::extend('capped_attempt_expiry', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.capped_attempt_expiry', ['driver' => 'capped_attempt_expiry']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'capped_attempt_expiry');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->once()->ordered()->andThrow(new RuntimeException('Queue temporarily unavailable.'));
+    $queue->expects('push')->once()->ordered()->andReturn('queued');
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    try {
+        $handoff->push($subscription, $message, $queue);
+    } catch (RuntimeException) {
+        // Expected initial push failure while attempt lock leaks.
+    }
+
+    $blockedAtFiftyNineSeconds = null;
+    $this->travel(59)->seconds();
+
+    try {
+        $handoff->push($subscription, $message, $queue);
+    } catch (Throwable $exception) {
+        $blockedAtFiftyNineSeconds = $exception;
+    }
+
+    $this->travel(2)->seconds();
+    $handoff->push($subscription, $message, $queue);
+
+    $this->travel(599)->seconds();
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($blockedAtFiftyNineSeconds)->toBeInstanceOf(QueueHandoffException::class);
+});
+
 test('allows another handoff after a failed completion lock expires', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.handoff_idempotency.expiry', 60);
@@ -410,11 +626,74 @@ test('allows another handoff after a failed completion lock expires', function (
     config()->set('cache.stores.failed_handoff_completion', ['driver' => 'failed_handoff_completion']);
     config()->set('spoolrail.handoff_idempotency.cache_store', 'failed_handoff_completion');
 
+    $reported = [];
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldReceive('report')->once()->andReturnUsing(static function (Throwable $exception) use (&$reported): void {
+        $reported[] = $exception;
+    });
+    app()->instance(ExceptionHandler::class, $exceptions);
+
     $subscription = (new SubscriptionRegistry)
         ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
     $message = receivedOrderMessage($subscription->name());
     $queue = app(QueueFactory::class)->connection('database');
     $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $queuedAfterFailedCompletion = DB::connection('testing')->table('jobs')->count();
+
+    $this->travel(61)->seconds();
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($reported)->toHaveCount(1);
+    expect($reported[0])->toBeInstanceOf(QueueHandoffException::class);
+    expect($queuedAfterFailedCompletion)->toBe(1);
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(2);
+});
+
+test('suppresses a redelivery when a completed handoff leaves its attempt lock behind', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 60);
+
+    $events = [];
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = app(QueueFactory::class)->connection('database');
+    $handoff = app(QueueHandoff::class);
+
+    $handoff->push($subscription, $message, $queue);
+    Cache::lock(queueHandoffKey($message, $subscription->name()).':attempt', 60)->get();
+
+    foreach ([MessageConsuming::class, MessageConsumed::class, MessageConsumptionFailed::class] as $eventClass) {
+        Event::listen($eventClass, static function (object $event) use (&$events): void {
+            $events[] = $event;
+        });
+    }
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
+    expect($events)->toBe([]);
+});
+
+test('rejects a contended attempt lock after an earlier completion lock expires', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 60);
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = app(QueueFactory::class)->connection('database');
+    $handoff = app(QueueHandoff::class);
+
+    $handoff->push($subscription, $message, $queue);
+    $this->travel(61)->seconds();
+    Cache::lock(queueHandoffKey($message, $subscription->name()).':attempt', 60)->get();
 
     // --- Act ---
     $failure = null;
@@ -425,16 +704,506 @@ test('allows another handoff after a failed completion lock expires', function (
         $failure = $exception;
     }
 
-    $queuedAfterFailedCompletion = DB::connection('testing')->table('jobs')->count();
+    // --- Assert ---
+    expect($failure)->toBeInstanceOf(QueueHandoffException::class);
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
+});
+
+test('completes a handoff when releasing the attempt lock throws', function (): void {
+    // --- Arrange ---
+    $store = Mockery::mock(ArrayStore::class)->makePartial();
+    $store->shouldReceive('lock')->andReturnUsing(
+        static function (string $name, int $seconds = 0, ?string $owner = null) use ($store): ArrayLock {
+            if (! str_ends_with($name, ':attempt')) {
+                return new ArrayLock($store, $name, $seconds, $owner);
+            }
+
+            return new class($store, $name, $seconds, $owner) extends ArrayLock
+            {
+                public function release(): bool
+                {
+                    throw new RuntimeException('Cache store disconnected.');
+                }
+            };
+        },
+    );
+
+    Cache::extend('failing_attempt_release', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.failing_attempt_release', ['driver' => 'failing_attempt_release']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'failing_attempt_release');
+
+    $events = [];
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = app(QueueFactory::class)->connection('database');
+    $handoff = app(QueueHandoff::class);
+
+    foreach ([MessageConsuming::class, MessageConsumed::class, MessageConsumptionFailed::class] as $eventClass) {
+        Event::listen($eventClass, static function (object $event) use (&$events): void {
+            $events[] = $event;
+        });
+    }
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
+    expect(array_map(static fn (object $event): string => $event::class, $events))->toBe([
+        MessageConsuming::class,
+        MessageConsumed::class,
+    ]);
+});
+
+test('preserves the original queue failure when releasing the attempt lock throws', function (): void {
+    // --- Arrange ---
+    $store = Mockery::mock(ArrayStore::class)->makePartial();
+    $store->shouldReceive('lock')->andReturnUsing(
+        static function (string $name, int $seconds = 0, ?string $owner = null) use ($store): ArrayLock {
+            if (! str_ends_with($name, ':attempt')) {
+                return new ArrayLock($store, $name, $seconds, $owner);
+            }
+
+            return new class($store, $name, $seconds, $owner) extends ArrayLock
+            {
+                public function release(): bool
+                {
+                    throw new RuntimeException('Cache store disconnected.');
+                }
+            };
+        },
+    );
+
+    Cache::extend('failing_attempt_release_on_error', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.failing_attempt_release_on_error', ['driver' => 'failing_attempt_release_on_error']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'failing_attempt_release_on_error');
+
+    $queueFailure = new RuntimeException('Laravel Queue is unavailable.');
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->once()->andThrow($queueFailure);
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        app(QueueHandoff::class)->push($subscription, $message, $queue);
+    } catch (Throwable $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBe($queueFailure);
+});
+
+test('inspects completion state read-only without probing on fresh messages', function (): void {
+    // --- Arrange ---
+    $backingStore = new ArrayStore;
+    $completionAcquires = [];
+    $store = new class($backingStore, $completionAcquires) extends ArrayStore implements LockProvider
+    {
+        /** @var array<int, ?string> */
+        public array $acquires;
+
+        /**
+         * @param  array<int, ?string>  $acquires
+         */
+        public function __construct(
+            private ArrayStore $backing,
+            array &$acquires,
+        ) {
+            parent::__construct();
+            $this->acquires = &$acquires;
+        }
+
+        public function lock($name, $seconds = 0, $owner = null): CacheLock
+        {
+            $acquires = &$this->acquires;
+
+            return new class($this->backing, $name, $seconds, $owner, $acquires) extends CacheLock
+            {
+                /** @var array<int, ?string> */
+                private array $acquires;
+
+                /**
+                 * @param  array<int, ?string>  $acquires
+                 */
+                public function __construct(
+                    ArrayStore $store,
+                    string $name,
+                    int $seconds,
+                    ?string $owner,
+                    array &$acquires,
+                ) {
+                    parent::__construct($store, $name, $seconds, $owner);
+                    $this->acquires = &$acquires;
+                }
+
+                public function acquire(): bool
+                {
+                    if (str_ends_with($this->name, ':completed')) {
+                        $this->acquires[] = $this->owner;
+                    }
+
+                    return parent::acquire();
+                }
+
+                public function release(): bool
+                {
+                    if (str_ends_with($this->name, ':completed')) {
+                        return true;
+                    }
+
+                    return parent::release();
+                }
+            };
+        }
+    };
+
+    Cache::extend('cache_lock_store', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.cache_lock_store', ['driver' => 'cache_lock_store']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'cache_lock_store');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = app(QueueFactory::class)->connection('database');
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
+    expect($completionAcquires)->toBe(['spoolrail:completed']);
+});
+
+test('reads database completion locks from the write connection and honors expiration', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 60);
+
+    $writePdo = new PDO('sqlite::memory:');
+    $readPdo = new PDO('sqlite::memory:');
+    $schema = 'create table cache_locks ("key" varchar not null primary key, "owner" varchar not null, "expiration" integer not null)';
+    $writePdo->exec($schema);
+    $readPdo->exec($schema);
+
+    $connection = new SQLiteConnection($writePdo, ':memory:', '', ['sticky' => false]);
+    $connection->setReadPdo($readPdo);
+    $store = new DatabaseStore($connection, 'cache', 'test:', 'cache_locks', [0, 100]);
+
+    Cache::extend('split_database_locks', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.split_database_locks', ['driver' => 'split_database_locks']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'split_database_locks');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = app(QueueFactory::class)->connection('database');
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $handoff->push($subscription, $message, $queue);
+    $queuedBeforeExpiry = DB::connection('testing')->table('jobs')->count();
 
     $this->travel(61)->seconds();
     $handoff->push($subscription, $message, $queue);
 
     // --- Assert ---
-    expect($failure)->toBeInstanceOf(QueueHandoffException::class);
-    expect($queuedAfterFailedCompletion)->toBe(1);
+    expect($queuedBeforeExpiry)->toBe(1);
     expect(DB::connection('testing')->table('jobs')->count())->toBe(2);
 });
+
+test('accepts an already active completion lock owned by spoolrail when retaining completion', function (): void {
+    // --- Arrange ---
+    $store = Mockery::mock(ArrayStore::class)->makePartial();
+    $store->shouldReceive('lock')->andReturnUsing(
+        static function (string $name, int $seconds, ?string $owner = null) use ($store): ArrayLock {
+            if (str_ends_with($name, ':completed') && $owner !== null) {
+                new ArrayLock($store, $name, $seconds, 'spoolrail:completed')->get();
+            }
+
+            return new ArrayLock($store, $name, $seconds, $owner);
+        },
+    );
+
+    Cache::extend('preexisting_completion_lock', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.preexisting_completion_lock', ['driver' => 'preexisting_completion_lock']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'preexisting_completion_lock');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = app(QueueFactory::class)->connection('database');
+
+    // --- Act ---
+    app(QueueHandoff::class)->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
+});
+
+test('retains the completion lock before dispatching MessageConsumed', function (): void {
+    // --- Arrange ---
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = app(QueueFactory::class)->connection('database');
+    $completionKey = queueHandoffKey($message, $subscription->name()).':completed';
+    $completionOwnedDuringEvent = null;
+
+    Event::listen(MessageConsumed::class, static function () use ($completionKey, &$completionOwnedDuringEvent): void {
+        $completionOwnedDuringEvent = Cache::lock($completionKey, 60, 'spoolrail:completed')->isOwnedByCurrentProcess();
+    });
+
+    // --- Act ---
+    app(QueueHandoff::class)->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($completionOwnedDuringEvent)->toBeTrue();
+});
+
+test('hands off a fresh message when a Memcached completion lock is not found', function (): void {
+    // --- Arrange ---
+    $store = memcachedStore();
+
+    Cache::extend('memcached_missing', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.memcached_missing', ['driver' => 'memcached_missing']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'memcached_missing');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $completionKey = queueHandoffKey($message, $subscription->name()).':completed';
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->once()->andReturn('queued');
+
+    // --- Act ---
+    app(QueueHandoff::class)->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($store->get($completionKey))->toBe('spoolrail:completed');
+});
+
+test('suppresses a duplicate handoff when a Memcached completion lock is active', function (): void {
+    // --- Arrange ---
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $completionKey = queueHandoffKey($message, $subscription->name()).':completed';
+    $store = memcachedStore([
+        "test:$completionKey" => 'spoolrail:completed',
+    ]);
+
+    Cache::extend('memcached_completed', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.memcached_completed', ['driver' => 'memcached_completed']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'memcached_completed');
+
+    $queue = Mockery::mock(Queue::class);
+    $queue->shouldNotReceive('push');
+
+    // --- Act ---
+    app(QueueHandoff::class)->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($store->get($completionKey))->toBe('spoolrail:completed');
+});
+
+test('fails closed before queuing when reading a Memcached completion lock errors', function (): void {
+    // --- Arrange ---
+    $store = memcachedStore(readErrorCode: 31);
+
+    Cache::extend('memcached_error', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.memcached_error', ['driver' => 'memcached_error']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'memcached_error');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = Mockery::mock(Queue::class);
+    $queue->shouldNotReceive('push');
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        app(QueueHandoff::class)->push($subscription, $message, $queue);
+    } catch (Throwable $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBeInstanceOf(RuntimeException::class);
+    expect($caught)->not->toBeInstanceOf(QueueHandoffException::class);
+});
+
+test('reads a generic completion lock owner once during handoff inspection', function (): void {
+    // --- Arrange ---
+    $backingStore = new ArrayStore;
+    $completionOwnerReads = 0;
+    $store = new class($backingStore, $completionOwnerReads) extends ArrayStore implements LockProvider
+    {
+        public int $ownerReads;
+
+        public function __construct(
+            private ArrayStore $backing,
+            int &$ownerReads,
+        ) {
+            parent::__construct();
+            $this->ownerReads = &$ownerReads;
+        }
+
+        public function lock($name, $seconds = 0, $owner = null): CacheLock
+        {
+            $ownerReads = &$this->ownerReads;
+
+            return new class($this->backing, $name, $seconds, $owner, $ownerReads) extends CacheLock
+            {
+                private int $ownerReads;
+
+                public function __construct(
+                    ArrayStore $store,
+                    string $name,
+                    int $seconds,
+                    ?string $owner,
+                    int &$ownerReads,
+                ) {
+                    parent::__construct($store, $name, $seconds, $owner);
+                    $this->ownerReads = &$ownerReads;
+                }
+
+                protected function getCurrentOwner(): mixed
+                {
+                    if (str_ends_with($this->name, ':completed')) {
+                        $this->ownerReads++;
+                    }
+
+                    return parent::getCurrentOwner();
+                }
+            };
+        }
+    };
+
+    Cache::extend('counting_generic_locks', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.counting_generic_locks', ['driver' => 'counting_generic_locks']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'counting_generic_locks');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $freshMessage = receivedOrderMessage($subscription->name());
+    $unknownOwnerMessage = receivedOrderMessage($subscription->name());
+    $backingStore->put(
+        queueHandoffKey($unknownOwnerMessage, $subscription->name()).':completed',
+        'other-worker',
+        60,
+    );
+
+    $queue = app(QueueFactory::class)->connection('database');
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $freshMessage, $queue);
+    $readsWhenAbsent = $completionOwnerReads;
+
+    $completionOwnerReads = 0;
+    $handoff->push($subscription, $freshMessage, $queue);
+    $readsWhenCompleted = $completionOwnerReads;
+
+    $completionOwnerReads = 0;
+    $caught = null;
+
+    try {
+        $handoff->push($subscription, $unknownOwnerMessage, $queue);
+    } catch (Throwable $exception) {
+        $caught = $exception;
+    }
+
+    $readsWhenUnknownOwner = $completionOwnerReads;
+
+    // --- Assert ---
+    expect($readsWhenAbsent)->toBe(1);
+    expect($readsWhenCompleted)->toBe(1);
+    expect($readsWhenUnknownOwner)->toBe(1);
+    expect($caught)->toBeInstanceOf(QueueHandoffException::class);
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
+});
+
+/**
+ * @param  array<string, mixed>  $values
+ */
+function memcachedStore(array $values = [], ?int $readErrorCode = null): MemcachedStore
+{
+    $client = new class($values, $readErrorCode)
+    {
+        private int $resultCode = 0;
+
+        /**
+         * @param  array<string, mixed>  $values
+         */
+        public function __construct(
+            private array $values,
+            private ?int $readErrorCode,
+        ) {}
+
+        public function add(string $key, mixed $value, int $expiration = 0): bool
+        {
+            if (array_key_exists($key, $this->values)) {
+                $this->resultCode = 14;
+
+                return false;
+            }
+
+            $this->values[$key] = $value;
+            $this->resultCode = 0;
+
+            return true;
+        }
+
+        public function get(string $key): mixed
+        {
+            if ($this->readErrorCode !== null) {
+                $this->resultCode = $this->readErrorCode;
+
+                return false;
+            }
+
+            if (! array_key_exists($key, $this->values)) {
+                $this->resultCode = 16;
+
+                return false;
+            }
+
+            $this->resultCode = 0;
+
+            return $this->values[$key];
+        }
+
+        public function delete(string $key): bool
+        {
+            unset($this->values[$key]);
+            $this->resultCode = 0;
+
+            return true;
+        }
+
+        public function getResultCode(): int
+        {
+            return $this->resultCode;
+        }
+    };
+
+    $store = new ReflectionClass(MemcachedStore::class)->newInstanceWithoutConstructor();
+    new ReflectionProperty(MemcachedStore::class, 'memcached')->setValue($store, $client);
+    new ReflectionProperty(MemcachedStore::class, 'prefix')->setValue($store, 'test:');
+
+    return $store;
+}
 
 function queueHandoffKey(Message $message, string $subscription): string
 {
