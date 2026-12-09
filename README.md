@@ -23,7 +23,7 @@ You can find the full documentation at **[spoolrail.com](https://www.spoolrail.c
 - **Managed broker topology:** Declare subscriptions in `routes/subscriptions.php` and let Spoolrail create and sync broker resources during deploys instead of configuring them manually.
 - **One portable API:** Switch between RabbitMQ, AWS SNS/SQS, and Google Pub/Sub without rewriting publishers or handlers.
 
-## Example
+## Usage
 
 Publish a message:
 
@@ -35,19 +35,6 @@ Spoolrail::publish(
     'orders',
     Message::make('order.created', ['order_id' => $order->id]),
 );
-```
-
-With the transactional outbox enabled (`SPOOLRAIL_OUTBOX=true`), the same call commits atomically with your database changes:
-
-```php
-DB::transaction(function () use ($order) {
-    $order->save();
-
-    Spoolrail::publish(
-        'orders',
-        Message::make('order.created', ['order_id' => $order->id]),
-    );
-});
 ```
 
 Declare a subscription in `routes/subscriptions.php`:
@@ -65,12 +52,19 @@ Spoolrail::subscribe(
 )->onQueue('inventory');
 ```
 
-Sync broker resources on deploy and run the consumer:
+Sync broker resources on deploy:
 
 ```bash
 php artisan spoolrail:ensure-topology
+```
+
+Run the consumer:
+
+```bash
 php artisan spoolrail
 ```
+
+See the **[full documentation](https://www.spoolrail.com)** to get started.
 
 ## Why a Message Broker?
 
