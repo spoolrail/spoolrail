@@ -263,9 +263,6 @@ class SnsSqsDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
         array $headers,
         ?string $orderingKey,
     ): array {
-        /** @var array{id: string} $envelope */
-        $envelope = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
-
         $request = [
             'TopicArn' => ResourceName::topicArn($this->config, $topic),
             'Message' => $body,
@@ -282,6 +279,9 @@ class SnsSqsDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
         }
 
         if ($this->config->fifo()) {
+            /** @var array{id: string} $envelope */
+            $envelope = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+
             $request['MessageGroupId'] = $orderingKey ?? self::DEFAULT_MESSAGE_GROUP;
             $request['MessageDeduplicationId'] = $envelope['id'];
         } elseif ($orderingKey !== null) {

@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\PubSub;
 
 use Google\ApiCore\InsecureCredentialsWrapper;
+use Google\Auth\Cache\MemoryCacheItemPool;
 use Google\Auth\Credentials\ServiceAccountCredentials;
+use Google\Auth\FetchAuthTokenCache;
 use JsonException;
 use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
 use Throwable;
@@ -14,7 +16,7 @@ readonly class ConnectionConfig
 {
     private const string PUBSUB_SCOPE = 'https://www.googleapis.com/auth/pubsub';
 
-    private ?ServiceAccountCredentials $credentials;
+    private ?FetchAuthTokenCache $credentials;
 
     /**
      * @param  array<array-key, mixed>  $config
@@ -144,7 +146,7 @@ readonly class ConnectionConfig
 
         if ($emulator !== null) {
             $options['credentials'] = new InsecureCredentialsWrapper;
-        } elseif ($this->credentials instanceof ServiceAccountCredentials) {
+        } elseif ($this->credentials instanceof FetchAuthTokenCache) {
             $options['credentials'] = $this->credentials;
         }
 
@@ -177,7 +179,7 @@ readonly class ConnectionConfig
         return $emulator;
     }
 
-    private function resolveCredentials(): ?ServiceAccountCredentials
+    private function resolveCredentials(): ?FetchAuthTokenCache
     {
         $path = $this->optionalString('credentials');
 
@@ -206,7 +208,10 @@ readonly class ConnectionConfig
         }
 
         try {
-            return new ServiceAccountCredentials(self::PUBSUB_SCOPE, $credential);
+            $credentials = new ServiceAccountCredentials(self::PUBSUB_SCOPE, $credential);
+            $credentials->useJwtAccessWithScope();
+
+            return new FetchAuthTokenCache($credentials, [], new MemoryCacheItemPool);
         } catch (Throwable) {
             $this->reject('credentials', 'must contain a valid service-account credential');
         }

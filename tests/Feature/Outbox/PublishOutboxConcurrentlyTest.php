@@ -111,9 +111,11 @@ test('waits for healthy workers without replacing a failed worker', function ():
     stageOutboxLane('events', 'returns', 1);
 
     $failed = Mockery::mock(Process::class);
+    $failed->expects('isRunning')->once()->andReturnFalse();
     $failed->expects('wait')->once()->andReturn(1);
 
     $healthy = Mockery::mock(Process::class);
+    $healthy->expects('isRunning')->once()->andReturnFalse();
     $healthy->expects('wait')->once()->andReturn(0);
 
     $startProcess = Mockery::mock(StartOutboxProcess::class);
@@ -136,18 +138,25 @@ test('forwards cooperative termination to every worker and waits for them', func
 
     $dispatcher = null;
     $first = Mockery::mock(Process::class);
-    $first->expects('isRunning')->once()->andReturnTrue();
-    $first->expects('signal')->once()->with(SIGTERM);
-    $first->expects('wait')
-        ->once()
-        ->andReturnUsing(function () use (&$dispatcher): int {
-            $dispatcher->stop(SIGTERM);
+    $first->expects('isRunning')
+        ->times(3)
+        ->andReturnUsing(function () use (&$dispatcher): bool {
+            static $calls = 0;
+            $calls++;
 
-            return 0;
+            if ($calls === 1) {
+                $dispatcher->stop(SIGTERM);
+
+                return true;
+            }
+
+            return $calls === 2;
         });
+    $first->expects('signal')->once()->with(SIGTERM);
+    $first->expects('wait')->once()->andReturn(0);
 
     $second = Mockery::mock(Process::class);
-    $second->expects('isRunning')->once()->andReturnTrue();
+    $second->expects('isRunning')->twice()->andReturn(true, false);
     $second->expects('signal')->once()->with(SIGTERM);
     $second->expects('wait')->once()->andReturn(0);
 
@@ -167,6 +176,73 @@ test('forwards cooperative termination to every worker and waits for them', func
 
     // --- Assert ---
     expect($succeeded)->toBeTrue();
+});
+
+test('drains sibling worker pipes concurrently while waiting for earlier workers', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.concurrency', 2);
+    stageOutboxLane('events', 'orders', 1);
+    stageOutboxLane('events', 'returns', 1);
+
+    $marker = tempnam(sys_get_temp_dir(), 'spoolrail-outbox-pipe-');
+    unlink($marker);
+
+    $processes = [
+        new Process([
+            PHP_BINARY,
+            '-r',
+            '$deadline = microtime(true) + 5.0; while (! is_file($argv[1])) { if (microtime(true) >= $deadline) { exit(1); } usleep(10000); }',
+            $marker,
+        ], timeout: 10),
+        new Process([
+            PHP_BINARY,
+            '-r',
+            'fwrite(STDERR, str_repeat("x", 262144)); file_put_contents($argv[1], "done");',
+            $marker,
+        ], timeout: 10),
+    ];
+    $capturedBytes = 0;
+
+    $startProcess = Mockery::mock(StartOutboxProcess::class);
+    $startProcess->expects('ensureSupported');
+    $startProcess->expects('__invoke')
+        ->twice()
+        ->andReturnUsing(function (OutboxAssignment $assignment, Closure $writeOutput) use (&$processes): Process {
+            $process = array_shift($processes);
+            $process->start(function (string $type, string $output) use ($process, $writeOutput): void {
+                $writeOutput($output);
+
+                if ($type === Process::OUT) {
+                    $process->clearOutput();
+                } else {
+                    $process->clearErrorOutput();
+                }
+            });
+
+            return $process;
+        });
+
+    $dispatcher = new OutboxDispatcher(
+        app('config'),
+        app(PublishOutbox::class),
+        $startProcess,
+        app(ExceptionHandler::class),
+    );
+
+    try {
+        // --- Act ---
+        $succeeded = $dispatcher(function (string $output) use (&$capturedBytes): void {
+            $capturedBytes += strlen($output);
+        });
+
+        // --- Assert ---
+        expect($succeeded)->toBeTrue();
+        expect($capturedBytes)->toBe(262_144);
+    } finally {
+        if (is_file($marker)) {
+            unlink($marker);
+        }
+    }
 });
 
 test('rejects invalid concurrency before discovering lanes or starting workers', function (): void {
@@ -206,6 +282,7 @@ function stageOutboxLane(string $connection, string $topic, int $size): int
 function successfulOutboxProcess(): Process
 {
     $process = Mockery::mock(Process::class);
+    $process->expects('isRunning')->once()->andReturnFalse();
     $process->expects('wait')->once()->andReturn(0);
 
     return $process;

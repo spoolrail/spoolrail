@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Google\Auth\Credentials\ServiceAccountCredentials;
+use Google\Auth\FetchAuthTokenCache;
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\V1\Client\SubscriberClient;
 use Google\Cloud\PubSub\V1\PullRequest;
@@ -84,8 +85,10 @@ test('supplies configured service-account credentials to clients', function (): 
         ]);
 
         // --- Assert ---
-        expect($config->clientOptions()['credentials'])
-            ->toBeInstanceOf(ServiceAccountCredentials::class);
+        $credentials = $config->clientOptions()['credentials'];
+
+        expect($credentials)->toBeInstanceOf(FetchAuthTokenCache::class);
+        expect($credentials->getFetcher())->toBeInstanceOf(ServiceAccountCredentials::class);
     } finally {
         unlink($path);
     }
@@ -129,9 +132,15 @@ test('preserves authenticated HTTPS requests for production clients', function (
         'client_email' => 'worker@warehouse.iam.gserviceaccount.com',
         'private_key' => $privateKey,
     ]);
-    $publisherHandler = new MockHandler([new Response(200, [], '{"messageIds":["production-message"]}')]);
+    $publisherHandler = new MockHandler([
+        new Response(200, [], '{"messageIds":["production-message-1"]}'),
+        new Response(200, [], '{"messageIds":["production-message-2"]}'),
+    ]);
     $subscriberHandler = new MockHandler([new Response(200, [], '{}')]);
-    $authOptions = ['authHttpHandler' => static fn (): Response => new Response(200, [], '{"access_token":"test-token","expires_in":3600,"token_type":"Bearer"}')];
+    $authHttpHandler = static fn (): never => throw new RuntimeException('Unexpected OAuth2 token exchange.');
+    $authOptions = [
+        'authHttpHandler' => $authHttpHandler,
+    ];
 
     try {
         $config = new ConnectionConfig('production', [
@@ -139,6 +148,7 @@ test('preserves authenticated HTTPS requests for production clients', function (
             'endpoint' => 'europe-west1-pubsub.googleapis.com:443',
             'credentials' => $path,
         ]);
+
         $publisher = new PubSubClient([
             ...$config->singleAttemptClientOptions(),
             'credentialsConfig' => $authOptions,
@@ -150,7 +160,10 @@ test('preserves authenticated HTTPS requests for production clients', function (
         ]);
 
         // --- Act ---
-        $publisher->topic('orders')->publish(['data' => 'order-created']);
+        $publisher->topic('orders')->publish(['data' => 'order-created-1']);
+        $firstPublishAuth = $publisherHandler->getLastRequest()?->getHeaderLine('Authorization');
+        $publisher->topic('orders')->publish(['data' => 'order-created-2']);
+        $secondPublishAuth = $publisherHandler->getLastRequest()?->getHeaderLine('Authorization');
         $subscriber->pull(new PullRequest([
             'subscription' => 'projects/warehouse/subscriptions/orders',
             'max_messages' => 1,
@@ -161,8 +174,9 @@ test('preserves authenticated HTTPS requests for production clients', function (
             ->toBe('https://europe-west1-pubsub.googleapis.com/v1/projects/warehouse/topics/orders:publish');
         expect((string) $subscriberHandler->getLastRequest()?->getUri()->withQuery(''))
             ->toBe('https://europe-west1-pubsub.googleapis.com/v1/projects/warehouse/subscriptions/orders:pull');
-        expect($publisherHandler->getLastRequest()?->getHeaderLine('Authorization'))->toStartWith('Bearer ');
-        expect($subscriberHandler->getLastRequest()?->getHeaderLine('Authorization'))->toStartWith('Bearer ');
+        expect($firstPublishAuth)->toStartWith('Bearer ');
+        expect($secondPublishAuth)->toBe($firstPublishAuth);
+        expect($subscriberHandler->getLastRequest()?->getHeaderLine('Authorization'))->toBe($firstPublishAuth);
     } finally {
         unlink($path);
     }
