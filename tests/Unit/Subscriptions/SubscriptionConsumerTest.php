@@ -3,11 +3,15 @@
 declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
+use Illuminate\Cache\ArrayLock;
+use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\RateLimiter;
+use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Contracts\Queue\Factory as QueueFactory;
 use Illuminate\Contracts\Queue\Queue;
 use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Spoolrail\Spoolrail\Contracts\CanClose;
@@ -15,6 +19,7 @@ use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageEnvelopeException;
+use Spoolrail\Spoolrail\Exceptions\QueueHandoffException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
@@ -773,6 +778,65 @@ test('processes synchronous driver lanes through the same scheduler', function (
         RecordingMessageHandler::$messages,
     ))->toBe(['warehouse-1', 'billing-1']);
     expect($driver->acknowledged)->toBe(['warehouse-1', 'billing-1']);
+});
+
+test('acknowledges a queued delivery and continues the batch when completion lock retention fails', function (): void {
+    // --- Arrange ---
+    $completionFailuresRemaining = 1;
+    $store = Mockery::mock(ArrayStore::class)->makePartial();
+    $store->shouldReceive('lock')->andReturnUsing(
+        static function (string $name, int $seconds = 0, ?string $owner = null) use ($store, &$completionFailuresRemaining): ArrayLock {
+            if (str_ends_with($name, ':completed') && $owner !== null && $completionFailuresRemaining > 0) {
+                $completionFailuresRemaining--;
+
+                return new class($store, $name, $seconds, $owner) extends ArrayLock
+                {
+                    public function acquire(): bool
+                    {
+                        throw new RuntimeException('Cache store disconnected.');
+                    }
+                };
+            }
+
+            return new ArrayLock($store, $name, $seconds, $owner);
+        },
+    );
+
+    Cache::extend('consumer_failed_completion', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.consumer_failed_completion', ['driver' => 'consumer_failed_completion']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'consumer_failed_completion');
+
+    $driver = new RuntimeDriver;
+    $driver->batches = [
+        'warehouse-orders' => [[
+            runtimeDelivery('warehouse-1'),
+            runtimeDelivery('warehouse-2'),
+        ]],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(JobProcessed::class, static function () use ($consumer): void {
+        if (count(RecordingMessageHandler::$messages) === 2) {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect(array_map(
+        static fn (Message $message): string => $message->payload['reference'],
+        RecordingMessageHandler::$messages,
+    ))->toBe(['warehouse-1', 'warehouse-2']);
+    expect($driver->acknowledged)->toBe(['warehouse-1', 'warehouse-2']);
+    expect($driver->released)->toBe([]);
+    expect($this->consumerFailures)->toHaveCount(1);
+    expect($this->consumerFailures[0])->toBeInstanceOf(QueueHandoffException::class);
+    expect($this->consumerFailures[0]->getPrevious()?->getMessage())->toBe('Cache store disconnected.');
 });
 
 /** @implements Driver<string> */

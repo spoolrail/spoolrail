@@ -50,6 +50,8 @@ Prefer explicit assertions that keep each subject and expectation easy to identi
 
 ## Execution
 
+Before running tests, ensure Docker services are up (`docker compose up -d --wait`).
+
 Run the smallest test scope that proves the change, then expand when risk increases.
 
 Test against the currently installed dependencies by default. Run compatibility tests across multiple framework versions only at major project milestones or when explicitly requested.
