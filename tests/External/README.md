@@ -65,11 +65,11 @@ Use a dedicated least-privilege IAM user on your AWS account; never use root cre
 
 ## Google Pub/Sub
 
-Create a dedicated Google Cloud project, link it to a billing account, and [enable the Cloud Pub/Sub API](https://cloud.google.com/service-usage/docs/enable-disable#enable_a_service). [Create a service account](https://cloud.google.com/iam/docs/service-accounts-create) for the suite and grant it [Pub/Sub Editor](https://cloud.google.com/pubsub/docs/access-control).
+Create a dedicated Google Cloud project, link it to a billing account, and [enable the Cloud Pub/Sub API](https://cloud.google.com/service-usage/docs/enable-disable#enabling). [Create a service account](https://cloud.google.com/iam/docs/service-accounts-create) for the suite and grant it [Pub/Sub Editor](https://cloud.google.com/pubsub/docs/access-control).
 
 [Create a JSON key](https://cloud.google.com/iam/docs/keys-create-delete) for the service account and set `SPOOLRAIL_GOOGLE_CREDENTIALS` to its path.
 
-`SPOOLRAIL_GOOGLE_PUBSUB_ENDPOINT` defaults to `us-east1-pubsub.googleapis.com` because exactly-once delivery is regional. Change it to another [supported locational endpoint](https://cloud.google.com/pubsub/docs/reference/service_apis_overview#list_of_locational_endpoints) if needed.
+`SPOOLRAIL_GOOGLE_PUBSUB_ENDPOINT` defaults to `us-east1-pubsub.googleapis.com` because exactly-once delivery is regional. Change it to another [supported locational endpoint](https://cloud.google.com/pubsub/docs/reference/service_apis_overview#list_locational_endpoints) if needed.
 
 ## Running the Suite
 
