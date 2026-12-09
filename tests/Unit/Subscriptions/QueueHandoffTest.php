@@ -8,6 +8,7 @@ use Illuminate\Cache\CacheLock;
 use Illuminate\Cache\DatabaseStore;
 use Illuminate\Cache\MemcachedStore;
 use Illuminate\Cache\NoLock;
+use Illuminate\Cache\RedisStore;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Repository;
@@ -15,7 +16,10 @@ use Illuminate\Contracts\Cache\Store;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Queue\Factory as QueueFactory;
 use Illuminate\Contracts\Queue\Queue;
+use Illuminate\Contracts\Redis\Factory as RedisFactory;
 use Illuminate\Database\SQLiteConnection;
+use Illuminate\Redis\Connections\Connection as RedisConnection;
+use Illuminate\Redis\Connections\PhpRedisConnection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -1133,6 +1137,360 @@ test('reads a generic completion lock owner once during handoff inspection', fun
     expect($caught)->toBeInstanceOf(QueueHandoffException::class);
     expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
 });
+
+test('promotes database handoff locks in place with two SQL round trips', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 600);
+
+    $connection = configureSqliteLockStore('single_key_database_locks');
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->once()->andReturn('queued');
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $connection->enableQueryLog();
+    $handoff->push($subscription, $message, $queue);
+    $happyPathQueries = $connection->getQueryLog();
+    $connection->disableQueryLog();
+
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($happyPathQueries)->toHaveCount(2);
+    expect(strtolower($happyPathQueries[0]['query']))->toStartWith('insert');
+    expect(strtolower($happyPathQueries[1]['query']))->toStartWith('update');
+    expect($connection->table('cache_locks')->where('key', 'test:'.queueHandoffKey($message, $subscription->name()))->value('owner'))
+        ->toBe('spoolrail:completed');
+});
+
+test('recovers a pruned database handoff lock row during completion', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 600);
+
+    $connection = configureSqliteLockStore('pruned_database_locks');
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')
+        ->once()
+        ->andReturnUsing(static function () use ($connection): string {
+            $connection->table('cache_locks')->delete();
+
+            return 'queued';
+        });
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($connection->table('cache_locks')->where('key', 'test:'.queueHandoffKey($message, $subscription->name()))->value('owner'))
+        ->toBe('spoolrail:completed');
+});
+
+test('promotes RedisLock in place with two commands and suppresses duplicates', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 600);
+
+    $stored = [];
+    $commands = [];
+    $redis = Mockery::mock(RedisConnection::class);
+    $redis->shouldReceive('set')
+        ->andReturnUsing(static function (string $key, string $owner, string $mode, int $seconds, string $condition) use (&$stored, &$commands): bool {
+            $commands[] = ['set', $key, $seconds];
+
+            if (isset($stored[$key])) {
+                return false;
+            }
+
+            $stored[$key] = $owner;
+
+            return true;
+        });
+    $redis->shouldReceive('command')
+        ->andReturnUsing(static function (string $command, array $parameters) use (&$stored, &$commands): bool {
+            if ($command !== 'setex') {
+                throw new RuntimeException("Unexpected Redis command [$command].");
+            }
+
+            [$key, $expiry, $completionOwner] = $parameters;
+            $commands[] = ['setex', $key, $expiry, $completionOwner];
+            $stored[$key] = $completionOwner;
+
+            return true;
+        });
+    $redis->shouldReceive('get')
+        ->andReturnUsing(static function (string $key) use (&$stored, &$commands): ?string {
+            $commands[] = ['get', $key];
+
+            return $stored[$key] ?? null;
+        });
+
+    $store = redisStore($redis, 'prefix:');
+
+    Cache::extend('fake_redis_locks', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.fake_redis_locks', ['driver' => 'fake_redis_locks']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'fake_redis_locks');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $expectedKey = 'prefix:'.queueHandoffKey($message, $subscription->name());
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->once()->andReturn('queued');
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $happyPathCommands = $commands;
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($happyPathCommands)->toHaveCount(2);
+    expect($happyPathCommands[0])->toBe(['set', $expectedKey, 60]);
+    expect($happyPathCommands[1])->toBe(['setex', $expectedKey, 600, 'spoolrail:completed']);
+    expect($stored[$expectedKey])->toBe('spoolrail:completed');
+});
+
+test('promotes PhpRedisLock via setex and preserves completion after takeover release', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 600);
+
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldNotReceive('report');
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $stored = [];
+    $redis = Mockery::mock(PhpRedisConnection::class);
+    $redis->shouldReceive('set')
+        ->andReturnUsing(static function (string $key, string $owner) use (&$stored): bool {
+            if (isset($stored[$key])) {
+                return false;
+            }
+
+            $stored[$key] = $owner;
+
+            return true;
+        });
+    $redis->shouldReceive('command')
+        ->andReturnUsing(static function (string $command, array $parameters) use (&$stored): bool|int {
+            if ($command === 'setex') {
+                [$key, , $completionOwner] = $parameters;
+                $stored[$key] = $completionOwner;
+
+                return true;
+            }
+
+            if ($command === 'eval') {
+                [$key, $owner] = $parameters[1];
+
+                if (($stored[$key] ?? null) === $owner) {
+                    unset($stored[$key]);
+
+                    return 1;
+                }
+
+                return 0;
+            }
+
+            throw new RuntimeException("Unexpected PhpRedis command [$command].");
+        });
+    $redis->shouldReceive('pack')
+        ->andReturnUsing(static fn (array $values): array => $values);
+    $redis->shouldReceive('get')
+        ->andReturnUsing(static function (string $key) use (&$stored): ?string {
+            return $stored[$key] ?? null;
+        });
+
+    $store = redisStore($redis, 'prefix:');
+
+    Cache::extend('fake_phpredis_locks', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.fake_phpredis_locks', ['driver' => 'fake_phpredis_locks']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'fake_phpredis_locks');
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $handoffKey = queueHandoffKey($message, $subscription->name());
+    $prefixedKey = "prefix:$handoffKey";
+    $takeoverLock = null;
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->once()->andReturnUsing(static function () use ($store, $handoffKey, $prefixedKey, &$stored, &$takeoverLock): string {
+        unset($stored[$prefixedKey]);
+        $takeoverLock = $store->lock($handoffKey, 60, 'other-worker');
+        $takeoverLock->get();
+
+        return 'queued';
+    });
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $takeoverReleased = $takeoverLock?->release();
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($takeoverReleased)->toBeFalse();
+    expect($stored[$prefixedKey])->toBe('spoolrail:completed');
+});
+
+test('overwrites a takeover database lock on completion and survives takeover release', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 600);
+
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldNotReceive('report');
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $connection = configureSqliteLockStore('stolen_database_locks');
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $handoffKey = queueHandoffKey($message, $subscription->name());
+    $prefixedKey = "test:$handoffKey";
+    $takeoverLock = null;
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->once()->andReturnUsing(static function () use ($connection, $handoffKey, $prefixedKey, &$takeoverLock): string {
+        $connection->table('cache_locks')->where('key', $prefixedKey)->delete();
+        $takeoverLock = Cache::store('stolen_database_locks')->lock($handoffKey, 60, 'other-worker');
+        $takeoverLock->get();
+
+        return 'queued';
+    });
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $takeoverReleased = $takeoverLock?->release();
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($takeoverReleased)->toBeFalse();
+    expect($connection->table('cache_locks')->where('key', $prefixedKey)->value('owner'))->toBe('spoolrail:completed');
+});
+
+test('accepts an already completed database row during promotion without reporting', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 600);
+
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldNotReceive('report');
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $connection = configureSqliteLockStore('completed_database_locks');
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $key = 'test:'.queueHandoffKey($message, $subscription->name());
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->once()->andReturnUsing(static function () use ($connection, $key): string {
+        $connection->table('cache_locks')
+            ->where('key', $key)
+            ->update(['owner' => 'spoolrail:completed']);
+
+        return 'queued';
+    });
+
+    // --- Act ---
+    app(QueueHandoff::class)->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($connection->table('cache_locks')->where('key', $key)->value('owner'))->toBe('spoolrail:completed');
+});
+
+test('preserves a committed database promotion when the update response fails', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 600);
+
+    $reported = [];
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldReceive('report')->once()->andReturnUsing(static function (Throwable $exception) use (&$reported): void {
+        $reported[] = $exception;
+    });
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $pdo = sqliteLockPdo();
+    $failNextUpdate = false;
+    $connection = new class($pdo, $failNextUpdate) extends SQLiteConnection
+    {
+        public bool $failNextUpdate;
+
+        public function __construct(PDO $pdo, bool &$failNextUpdate)
+        {
+            parent::__construct($pdo, ':memory:', '', ['sticky' => false]);
+            $this->failNextUpdate = &$failNextUpdate;
+        }
+
+        public function update($query, $bindings = []): int
+        {
+            $affected = parent::update($query, $bindings);
+
+            if ($this->failNextUpdate) {
+                $this->failNextUpdate = false;
+
+                throw new RuntimeException('Database connection lost after commit.');
+            }
+
+            return $affected;
+        }
+    };
+    configureSqliteLockStore('throwing_database_locks', $connection);
+
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $key = 'test:'.queueHandoffKey($message, $subscription->name());
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->once()->andReturnUsing(static function () use (&$failNextUpdate): string {
+        $failNextUpdate = true;
+
+        return 'queued';
+    });
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $handoff->push($subscription, $message, $queue);
+    $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($reported)->toHaveCount(1);
+    expect($reported[0])->toBeInstanceOf(QueueHandoffException::class);
+    expect($reported[0]->getPrevious()?->getMessage())->toBe('Database connection lost after commit.');
+    expect($connection->table('cache_locks')->where('key', $key)->value('owner'))->toBe('spoolrail:completed');
+});
+
+function sqliteLockPdo(): PDO
+{
+    $pdo = new PDO('sqlite::memory:');
+    $pdo->exec('create table cache_locks ("key" varchar not null primary key, "owner" varchar not null, "expiration" integer not null)');
+
+    return $pdo;
+}
+
+function configureSqliteLockStore(string $storeName, ?SQLiteConnection $connection = null): SQLiteConnection
+{
+    $connection ??= new SQLiteConnection(sqliteLockPdo(), ':memory:', '', ['sticky' => false]);
+    $store = new DatabaseStore($connection, 'cache', 'test:', 'cache_locks', [0, 100]);
+
+    Cache::extend($storeName, fn (): Repository => Cache::repository($store));
+    config()->set("cache.stores.$storeName", ['driver' => $storeName]);
+    config()->set('spoolrail.handoff_idempotency.cache_store', $storeName);
+
+    return $connection;
+}
+
+function redisStore(RedisConnection $connection, string $prefix = 'prefix:'): RedisStore
+{
+    $factory = Mockery::mock(RedisFactory::class);
+    $factory->shouldReceive('connection')->andReturn($connection);
+
+    return new RedisStore($factory, $prefix);
+}
 
 /**
  * @param  array<string, mixed>  $values
