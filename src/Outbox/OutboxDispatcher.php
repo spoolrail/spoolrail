@@ -13,6 +13,8 @@ use Throwable;
 
 class OutboxDispatcher
 {
+    private const int WORKER_POLL_PAUSE_MICROSECONDS = 10_000;
+
     private bool $usesWorkers = false;
 
     private ?int $stopSignal = null;
@@ -167,16 +169,34 @@ class OutboxDispatcher
     private function waitForWorkers(): bool
     {
         $succeeded = true;
+        $running = $this->workers;
 
-        foreach ($this->workers as $worker) {
-            try {
-                if ($worker->wait() !== 0) {
+        while ($running !== []) {
+            $nextRunning = [];
+
+            foreach ($running as $worker) {
+                try {
+                    if ($worker->isRunning()) {
+                        $nextRunning[] = $worker;
+
+                        continue;
+                    }
+
+                    if ($worker->wait() !== 0) {
+                        $succeeded = false;
+                    }
+                } catch (Throwable $exception) {
+                    $this->report($exception);
                     $succeeded = false;
                 }
-            } catch (Throwable $exception) {
-                $this->report($exception);
-                $succeeded = false;
             }
+
+            if ($nextRunning === []) {
+                break;
+            }
+
+            $running = $nextRunning;
+            usleep(self::WORKER_POLL_PAUSE_MICROSECONDS);
         }
 
         return $succeeded;

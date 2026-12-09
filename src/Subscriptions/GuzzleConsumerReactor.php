@@ -7,6 +7,7 @@ namespace Spoolrail\Spoolrail\Subscriptions;
 use Closure;
 use GuzzleHttp\Handler\CurlMultiHandler;
 use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Promise\Utils;
 use Throwable;
 use UnexpectedValueException;
 
@@ -55,6 +56,7 @@ class GuzzleConsumerReactor
     {
         if ($this->pending !== []) {
             $this->handler->tick();
+            Utils::queue()->run();
 
             return;
         }

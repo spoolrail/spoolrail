@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 use GuzzleHttp\Handler\CurlMultiHandler;
 use GuzzleHttp\Promise\Promise;
+use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Promise\RejectedPromise;
 use GuzzleHttp\Promise\Utils;
+use GuzzleHttp\Psr7\Request;
 use Spoolrail\Spoolrail\Subscriptions\GuzzleConsumerReactor;
 
 test('cancels every pending consumer operation during shutdown', function (): void {
@@ -63,4 +65,30 @@ test('turns a non-exception promise rejection into a throwable failure', functio
     // --- Assert ---
     expect($failure)->toBeInstanceOf(UnexpectedValueException::class);
     expect($failure->getMessage())->toBe('The consumer operation failed without an exception.');
+});
+
+test('drains promise callbacks settled during a handler tick on the same wait call', function (): void {
+    // --- Arrange ---
+    $handler = new CurlMultiHandler(['select_timeout' => 0.05]);
+    $reactor = new GuzzleConsumerReactor($handler, 50);
+    $settled = false;
+    $promise = $handler(new Request('GET', 'http://127.0.0.1:1'), []);
+    $reactor->track(
+        $promise,
+        function () use (&$settled): void {
+            $settled = true;
+        },
+        function () use (&$settled): void {
+            $settled = true;
+        },
+    );
+
+    // --- Act ---
+    for ($ticks = 0; $ticks < 20 && $promise->getState() === PromiseInterface::PENDING; $ticks++) {
+        $reactor->wait();
+    }
+
+    // --- Assert ---
+    expect($promise->getState())->not->toBe(PromiseInterface::PENDING);
+    expect($settled)->toBeTrue();
 });
