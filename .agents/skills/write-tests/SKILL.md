@@ -50,7 +50,7 @@ Prefer explicit assertions that keep each subject and expectation easy to identi
 
 ## Execution
 
-Before running tests, ensure Docker services are up (`docker compose up -d --wait`).
+Before running tests, ensure Docker services are up (`docker compose up -d --wait`). Do not narrow test scope just to avoid Docker-backed suites.
 
 Run the smallest test scope that proves the change, then expand when risk increases.
 
