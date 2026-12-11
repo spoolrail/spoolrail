@@ -509,6 +509,128 @@ test('propagates settlement callback exceptions without discarding the shared Ra
     ))->toThrow(RuntimeException::class, 'Callback exploded.');
 });
 
+test('keeps the active consumer connection and settlement intact when a publish fails', function (): void {
+    // --- Arrange ---
+    $consumerCallback = null;
+    $consumerClosed = false;
+    $publisherClosed = false;
+
+    $consumerChannel = Mockery::mock(AMQPChannel::class);
+    $consumerConnection = Mockery::mock(AbstractConnection::class);
+    $publisherChannel = Mockery::mock(AMQPChannel::class);
+    $publisherConnection = Mockery::mock(AbstractConnection::class);
+    $connector = Mockery::mock(Connector::class);
+
+    $connector->expects('connect')
+        ->twice()
+        ->andReturn($consumerConnection, $publisherConnection);
+
+    $consumerConnection->expects('channel')->once()->andReturn($consumerChannel);
+    $consumerConnection->expects('close')
+        ->once()
+        ->andReturnUsing(function () use (&$consumerClosed): void {
+            $consumerClosed = true;
+        });
+    $consumerChannel->expects('basic_qos')->once()->with(0, 10, false);
+    $consumerChannel->expects('basic_consume')
+        ->once()
+        ->andReturnUsing(function (string $queue, mixed ...$arguments) use (&$consumerCallback): string {
+            $consumerCallback = $arguments[5];
+
+            return $queue;
+        });
+    $consumerChannel->expects('wait')->once()->andReturnUsing(
+        function () use (&$consumerCallback, $consumerChannel): void {
+            assert($consumerCallback instanceof Closure);
+
+            $message = new AMQPMessage('incoming');
+            $message->setChannel($consumerChannel);
+            $message->setDeliveryInfo(7, false, 'orders', '');
+            $consumerCallback($message);
+        },
+    );
+    $consumerChannel->expects('basic_ack')->once()->with(7, false);
+
+    $publisherConnection->expects('channel')->once()->andReturn($publisherChannel);
+    $publisherConnection->expects('close')
+        ->once()
+        ->andReturnUsing(function () use (&$publisherClosed): void {
+            $publisherClosed = true;
+        });
+    $publisherChannel->expects('confirm_select')->once();
+    $publisherChannel->expects('set_nack_handler')->once();
+    $publisherChannel->expects('basic_publish')->once();
+    $publisherChannel->expects('wait_for_pending_acks')
+        ->once()
+        ->andThrow(new AMQPProtocolChannelException(404, 'Exchange not found.', [60, 40]));
+
+    $driver = rabbitMqDriver($connector);
+    $delivered = null;
+    $driver->receive('order-imports', function (array $deliveries) use (&$delivered): void {
+        $delivered = $deliveries[0];
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $driver->publish('missing-topic', rabbitMqMessageBody(), []);
+    } catch (PublicationException $exception) {
+        $caught = $exception;
+    }
+
+    $consumerClosedAfterPublishFailure = $consumerClosed;
+    $publisherClosedAfterPublishFailure = $publisherClosed;
+    $acknowledged = false;
+
+    assert($delivered instanceof Delivery);
+    $driver->acknowledge($delivered, function () use (&$acknowledged): void {
+        $acknowledged = true;
+    }, static function (): void {});
+    $driver->receive('order-imports', static function (): void {}, static function (): void {});
+    $driver->close();
+
+    // --- Assert ---
+    expect($caught)->toBeInstanceOf(PublicationException::class);
+    expect($caught?->outcome)->toBe(PublicationOutcome::Rejected);
+    expect($publisherClosedAfterPublishFailure)->toBeTrue();
+    expect($consumerClosedAfterPublishFailure)->toBeFalse();
+    expect($acknowledged)->toBeTrue();
+    expect($consumerClosed)->toBeTrue();
+});
+
+test('closes both publisher and consumer connections when both were opened', function (): void {
+    $publisherChannel = Mockery::mock(AMQPChannel::class);
+    $publisherConnection = Mockery::mock(AbstractConnection::class);
+    $consumerChannel = Mockery::mock(AMQPChannel::class);
+    $consumerConnection = Mockery::mock(AbstractConnection::class);
+    $connector = Mockery::mock(Connector::class);
+
+    $connector->expects('connect')
+        ->twice()
+        ->andReturn($publisherConnection, $consumerConnection);
+
+    $publisherConnection->expects('channel')->once()->andReturn($publisherChannel);
+    $publisherConnection->expects('close')
+        ->once()
+        ->andThrow(new RuntimeException('Publisher close failed.'));
+    $publisherChannel->allows('confirm_select');
+    $publisherChannel->allows('set_nack_handler');
+    $publisherChannel->allows('basic_publish');
+    $publisherChannel->allows('wait_for_pending_acks');
+
+    $consumerConnection->expects('channel')->once()->andReturn($consumerChannel);
+    $consumerConnection->expects('close')->once();
+    $consumerChannel->allows('basic_qos');
+    $consumerChannel->allows('basic_consume');
+
+    $driver = rabbitMqDriver($connector);
+    $driver->publish('orders', rabbitMqMessageBody(), []);
+    $driver->receive('order-imports', static function (): void {}, static function (): void {});
+    $driver->close();
+});
+
 function rabbitMqDriver(
     Connector $connector,
     int $publisherConfirmTimeout = 60,
