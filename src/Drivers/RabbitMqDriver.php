@@ -36,9 +36,11 @@ use Throwable;
  */
 class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo, Driver
 {
-    private ?AbstractConnection $amqpConnection = null;
+    private ?AbstractConnection $publisherConnection = null;
 
     private ?AMQPChannel $publisherChannel = null;
+
+    private ?AbstractConnection $consumerConnection = null;
 
     private ?AMQPChannel $consumerChannel = null;
 
@@ -87,15 +89,15 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
                 $this->messageProperties($body, $headers),
             );
         } catch (ConfigurationException|InvalidMessageException|PublicationException $exception) {
-            $this->discardConnection();
+            $this->discardPublisherConnection();
 
             throw $exception;
         } catch (TopologyException $exception) {
-            $this->discardConnection();
+            $this->discardPublisherConnection();
 
             throw PublicationException::rejected($exception);
         } catch (Throwable $exception) {
-            $this->discardConnection();
+            $this->discardPublisherConnection();
 
             throw PublicationException::notSent($exception);
         }
@@ -112,11 +114,11 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
             $channel->basic_publish($message, $topic);
             $channel->wait_for_pending_acks($this->config->publisherConfirmTimeout());
         } catch (PublicationException $exception) {
-            $this->discardConnection();
+            $this->discardPublisherConnection();
 
             throw $exception;
         } catch (AMQPProtocolChannelException $exception) {
-            $this->discardConnection();
+            $this->discardPublisherConnection();
 
             if (in_array($exception->getCode(), [403, 404, 406], true)) {
                 throw PublicationException::rejected($exception);
@@ -124,7 +126,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
 
             throw PublicationException::outcomeUnknown($exception);
         } catch (Throwable $exception) {
-            $this->discardConnection();
+            $this->discardPublisherConnection();
 
             throw PublicationException::outcomeUnknown($exception);
         }
@@ -157,7 +159,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         try {
             $this->registerConsumer($subscription);
         } catch (Throwable $exception) {
-            $this->discardConnection();
+            $this->discardConsumerConnection();
 
             if ($exception instanceof SpoolrailException) {
                 throw $exception;
@@ -178,7 +180,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         try {
             $delivery->receipt->ack();
         } catch (Throwable $exception) {
-            $this->discardConnection();
+            $this->discardConsumerConnection();
 
             throw ConsumerException::settlementFailed($exception);
         }
@@ -197,7 +199,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         try {
             $delivery->receipt->nack(true);
         } catch (Throwable $exception) {
-            $this->discardConnection();
+            $this->discardConsumerConnection();
 
             throw ConsumerException::settlementFailed($exception);
         }
@@ -215,7 +217,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         } catch (AMQPTimeoutException) {
             // The scheduler uses this bounded idle return to revisit every lane.
         } catch (Throwable $exception) {
-            $this->discardConnection();
+            $this->discardConsumerConnection();
 
             throw ConsumerException::consumerStopped($exception);
         }
@@ -223,7 +225,8 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
 
     public function close(): void
     {
-        $this->discardConnection();
+        $this->discardPublisherConnection();
+        $this->discardConsumerConnection();
     }
 
     /**
@@ -264,7 +267,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
             return $this->publisherChannel;
         }
 
-        $channel = $this->amqpConnection()->channel();
+        $channel = $this->publisherConnection()->channel();
         $channel->confirm_select();
         $channel->set_nack_handler(static function (): never {
             throw PublicationException::rejected();
@@ -273,9 +276,9 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         return $this->publisherChannel = $channel;
     }
 
-    private function amqpConnection(): AbstractConnection
+    private function publisherConnection(): AbstractConnection
     {
-        return $this->amqpConnection ??= $this->connector->connect($this->config);
+        return $this->publisherConnection ??= $this->connector->connect($this->config);
     }
 
     private function registerConsumer(string $subscription): void
@@ -303,10 +306,15 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
             return $this->consumerChannel;
         }
 
-        $channel = $this->amqpConnection()->channel();
+        $channel = $this->consumerConnection()->channel();
         $channel->basic_qos(0, $this->config->prefetch(), false);
 
         return $this->consumerChannel = $channel;
+    }
+
+    private function consumerConnection(): AbstractConnection
+    {
+        return $this->consumerConnection ??= $this->connector->connect($this->config);
     }
 
     private function receiveMessage(string $subscription, AMQPMessage $message): void
@@ -400,14 +408,14 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
 
     private function discardIdlePublisherConnection(): void
     {
-        $connection = $this->amqpConnection;
+        $connection = $this->publisherConnection;
 
         if (! $this->publisherChannel instanceof AMQPChannel || ! $connection instanceof AbstractConnection) {
             return;
         }
 
         if ($this->isPublisherConnectionIdle($connection)) {
-            $this->discardConnection();
+            $this->discardPublisherConnection();
         }
     }
 
@@ -421,22 +429,35 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
             && microtime(true) - $lastActivity >= $heartbeat * 2;
     }
 
-    private function discardConnection(): void
+    private function discardPublisherConnection(): void
     {
-        $amqpConnection = $this->amqpConnection;
-        $this->amqpConnection = null;
+        $connection = $this->publisherConnection;
+        $this->publisherConnection = null;
         $this->publisherChannel = null;
+
+        $this->closeConnection($connection);
+    }
+
+    private function discardConsumerConnection(): void
+    {
+        $connection = $this->consumerConnection;
+        $this->consumerConnection = null;
         $this->consumerChannel = null;
         $this->pendingReceives = [];
         $this->bufferedMessages = [];
         $this->registeredConsumers = [];
 
-        if (! $amqpConnection instanceof AbstractConnection) {
+        $this->closeConnection($connection);
+    }
+
+    private function closeConnection(?AbstractConnection $connection): void
+    {
+        if (! $connection instanceof AbstractConnection) {
             return;
         }
 
         try {
-            $amqpConnection->close();
+            $connection->close();
         } catch (Throwable) {
             // Preserve the operation failure that made this connection unusable.
         }
