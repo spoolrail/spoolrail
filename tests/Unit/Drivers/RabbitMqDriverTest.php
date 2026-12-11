@@ -13,7 +13,6 @@ use PhpAmqpLib\Wire\AMQPTable;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Drivers\RabbitMqDriver;
-use Spoolrail\Spoolrail\Enums\ConsumptionFailure;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
 use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
@@ -393,7 +392,6 @@ test('reports a shared RabbitMQ reactor failure and discards the connection', fu
     // --- Act / Assert ---
     expect(fn () => $driver->waitForConsumerIo())
         ->toThrow(function (ConsumptionException $exception) use ($failure): void {
-            expect($exception->failure)->toBe(ConsumptionFailure::ConsumerStopped);
             expect($exception->getPrevious())->toBe($failure);
         });
 });

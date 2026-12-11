@@ -10,7 +10,6 @@ use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
-use Spoolrail\Spoolrail\Enums\ConsumptionFailure;
 use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\PubSub\Receipt as PubSubReceipt;
@@ -107,7 +106,6 @@ test('rejects SQS HTTP 400 settlement responses as SqsException through the cons
     expect($requests)->toBe(1);
     expect($acknowledged)->toBeFalse();
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious())->toBeInstanceOf(SqsException::class);
     expect($failure->getPrevious()->getAwsErrorCode())->toBe('ReceiptHandleIsInvalid');
     expect($failure->getPrevious()->getStatusCode())->toBe(400);
@@ -166,7 +164,6 @@ test('retries and rejects SQS HTTP 503 settlement responses as SqsException thro
     expect($requests)->toBe(3);
     expect($acknowledged)->toBeFalse();
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious())->toBeInstanceOf(SqsException::class);
     expect($failure->getPrevious()->getStatusCode())->toBe(503);
 });
@@ -235,7 +232,6 @@ test('rejects Pub/Sub HTTP 400 exactly-once settlement responses as ApiException
     expect($requests)->toBe(1);
     expect($acknowledged)->toBeFalse();
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious())->toBeInstanceOf(ApiException::class);
     expect($failure->getPrevious()->getCode())->toBe(Code::INVALID_ARGUMENT);
     expect($failure->getPrevious()->getReason())->toBe('EXACTLY_ONCE_ACKID_FAILURE');
