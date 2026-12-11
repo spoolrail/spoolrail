@@ -2,11 +2,17 @@
 
 declare(strict_types=1);
 
+use Google\ApiCore\Serializer;
 use Google\Cloud\Core\Exception\NotFoundException;
 use Google\Cloud\Core\Exception\ServiceException;
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\Subscription as PubSubSubscription;
 use Google\Cloud\PubSub\Topic;
+use Google\Cloud\PubSub\V1\BigQueryConfig;
+use Google\Cloud\PubSub\V1\BigtableConfig;
+use Google\Cloud\PubSub\V1\CloudStorageConfig;
+use Google\Cloud\PubSub\V1\PushConfig;
+use Google\Cloud\PubSub\V1\Subscription as PubSubSubscriptionMessage;
 use Google\Rpc\Code;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
 use Spoolrail\Spoolrail\Exceptions\TopologyException;
@@ -44,7 +50,7 @@ test('rejects a same-named subscription attached to another topic', function ():
     );
 });
 
-test('rejects a same-named subscription configured for push delivery', function (): void {
+test('rejects a same-named subscription configured for non-pull delivery', function (array $deliveryFields): void {
     // --- Arrange ---
     $topic = Mockery::mock(Topic::class);
     $topic->expects('info')->once()->andReturn([
@@ -52,13 +58,15 @@ test('rejects a same-named subscription configured for push delivery', function 
     ]);
 
     $subscription = Mockery::mock(PubSubSubscription::class);
-    $subscription->expects('info')->once()->andReturn([
-        'name' => 'projects/spoolrail/subscriptions/warehouse--warehouse-orders',
-        'topic' => 'projects/spoolrail/topics/orders',
-        'pushConfig' => ['pushEndpoint' => 'https://example.com/pubsub'],
-        'enableMessageOrdering' => true,
-        'enableExactlyOnceDelivery' => true,
-    ]);
+    $subscription->expects('info')->once()->andReturn((new Serializer)->encodeMessage(
+        new PubSubSubscriptionMessage([
+            'name' => 'projects/spoolrail/subscriptions/warehouse--warehouse-orders',
+            'topic' => 'projects/spoolrail/topics/orders',
+            'enable_message_ordering' => true,
+            'enable_exactly_once_delivery' => true,
+            ...$deliveryFields,
+        ]),
+    ));
 
     $client = Mockery::mock(PubSubClient::class);
     $client->expects('topic')->once()->andReturn($topic);
@@ -72,7 +80,13 @@ test('rejects a same-named subscription configured for push delivery', function 
         TopologyException::class,
         'must use pull delivery',
     );
-});
+})->with([
+    'push' => [['push_config' => new PushConfig(['push_endpoint' => 'https://example.com/pubsub'])]],
+    'BigQuery' => [['bigquery_config' => new BigQueryConfig(['table' => 'spoolrail.analytics.orders'])]],
+    'Cloud Storage' => [['cloud_storage_config' => new CloudStorageConfig(['bucket' => 'spoolrail-archive'])]],
+    'Bigtable' => [['bigtable_config' => new BigtableConfig(['table' => 'projects/spoolrail/instances/main/tables/orders'])]],
+    'detached' => [['detached' => true]],
+]);
 
 test('requests a fresh synchronization after a transient discovery failure', function (): void {
     // --- Arrange ---

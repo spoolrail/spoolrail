@@ -302,7 +302,7 @@ class Topology implements CanManageTopology
             return true;
         }
 
-        foreach (['bigQueryConfig', 'cloudStorageConfig', 'bigtableConfig'] as $config) {
+        foreach (['bigqueryConfig', 'cloudStorageConfig', 'bigtableConfig'] as $config) {
             if (isset($info[$config]) && is_array($info[$config]) && $info[$config] !== []) {
                 return true;
             }
