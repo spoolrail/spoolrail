@@ -80,6 +80,8 @@ class Topology implements CanManageTopology
         string $ownershipPrefix,
     ): array {
         try {
+            $this->ensureCallerMatchesOwningAccount();
+
             $queueNames = array_values(array_filter(
                 array_keys($this->ownedQueueUrls($ownershipPrefix)),
                 $this->matchesConfiguredQueueType(...),
@@ -169,7 +171,7 @@ class Topology implements CanManageTopology
         }
 
         if ($plan->createsResources()) {
-            $this->ensureResourcesWillBeCreatedInOwningAccount();
+            $this->ensureCallerMatchesOwningAccount();
         }
 
         return $plan;
@@ -370,7 +372,7 @@ class Topology implements CanManageTopology
         }
     }
 
-    private function ensureResourcesWillBeCreatedInOwningAccount(): void
+    private function ensureCallerMatchesOwningAccount(): void
     {
         $account = $this->sts->getCallerIdentity()->get('Account');
 

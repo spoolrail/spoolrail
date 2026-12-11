@@ -589,10 +589,13 @@ test('reports only undeclared queues inside the ownership namespace', function (
             ]);
         },
     ]);
+    $stsHandler = new MockHandler([
+        new Result(['Account' => '123456789012']),
+    ]);
     $topology = snsSqsTopology(
         new SnsClient(snsSqsTopologyClientOptions(new MockHandler)),
         $sqsHandler,
-        new MockHandler,
+        $stsHandler,
     );
 
     // --- Act ---
@@ -602,11 +605,39 @@ test('reports only undeclared queues inside the ownership namespace', function (
     );
 
     // --- Assert ---
+    expect($stsHandler->getLastCommand()->getName())->toBe('GetCallerIdentity');
     expect($listQueuesCommand['QueueNamePrefix'] ?? null)->toBe('application-a--');
     expect($queueNames)->toBe([
         'application-a--accounts.fifo',
         'application-a--returns.fifo',
     ]);
+});
+
+test('refuses to list undeclared queues with credentials from the wrong owning account', function (): void {
+    // --- Arrange ---
+    $sqsHandler = new MockHandler;
+    $stsHandler = new MockHandler([
+        new Result(['Account' => '999999999999']),
+    ]);
+    $topology = snsSqsTopology(
+        new SnsClient(snsSqsTopologyClientOptions(new MockHandler)),
+        $sqsHandler,
+        $stsHandler,
+    );
+
+    // --- Act ---
+    $action = fn (): array => $topology->undeclaredSubscriptionResourceNames(
+        [snsSqsSubscription('orders')],
+        'application-a',
+    );
+
+    // --- Assert ---
+    expect($action)->toThrow(
+        TopologyException::class,
+        'credentials for resource-owning account [123456789012]',
+    );
+    expect($stsHandler->getLastCommand()->getName())->toBe('GetCallerIdentity');
+    expect($sqsHandler->getLastCommand())->toBeNull();
 });
 
 test('masks 404 only on the final SNS deleteTopic call', function (): void {

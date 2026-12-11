@@ -192,7 +192,7 @@ class TopologyException extends RuntimeException implements SpoolrailException
     public static function awsAccountMismatch(string $expectedAccountId, string $actualAccountId): self
     {
         return new self(
-            "AWS topology creation requires credentials for resource-owning account [$expectedAccountId], but the current identity belongs to account [$actualAccountId]. Assume a role in the owning account before synchronizing.",
+            "AWS topology management requires credentials for resource-owning account [$expectedAccountId], but the current identity belongs to account [$actualAccountId]. Assume a role in the owning account before continuing.",
         );
     }
 
