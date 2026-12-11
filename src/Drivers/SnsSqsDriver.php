@@ -117,8 +117,31 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         Closure $received,
         Closure $fail,
     ): void {
+        if (isset($this->queueUrls[$subscription])) {
+            $this->receiveFromQueue($this->queueUrls[$subscription], $received, $fail);
+
+            return;
+        }
+
+        $this->resolveQueueUrl(
+            $subscription,
+            function (string $queueUrl) use ($received, $fail): void {
+                $this->receiveFromQueue($queueUrl, $received, $fail);
+            },
+            $fail,
+        );
+    }
+
+    /**
+     * @param  Closure(list<Delivery<Receipt>>): void  $received
+     * @param  Closure(Throwable): void  $fail
+     */
+    private function receiveFromQueue(
+        string $queueUrl,
+        Closure $received,
+        Closure $fail,
+    ): void {
         try {
-            $queueUrl = $this->queueUrl($subscription);
             $promise = $this->sqs->receiveMessageAsync($this->receiveRequest($queueUrl));
         } catch (Throwable $exception) {
             $fail($exception);
@@ -397,28 +420,48 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         return $status !== null && $status >= 400 && $status < 500 && $status !== 408;
     }
 
-    private function queueUrl(string $subscription): string
-    {
-        if (isset($this->queueUrls[$subscription])) {
-            return $this->queueUrls[$subscription];
+    /**
+     * @param  Closure(string): void  $resolved
+     * @param  Closure(Throwable): void  $fail
+     */
+    private function resolveQueueUrl(
+        string $subscription,
+        Closure $resolved,
+        Closure $fail,
+    ): void {
+        try {
+            $queueName = ResourceName::queue(
+                $this->ownershipPrefix->current(),
+                $subscription,
+                $this->config->fifo(),
+            );
+
+            $promise = $this->sqs->getQueueUrlAsync([
+                'QueueName' => $queueName,
+                'QueueOwnerAWSAccountId' => $this->config->accountId(),
+            ]);
+        } catch (Throwable $exception) {
+            $fail($exception);
+
+            return;
         }
 
-        $queueName = ResourceName::queue(
-            $this->ownershipPrefix->current(),
-            $subscription,
-            $this->config->fifo(),
+        $this->consumerReactor->track(
+            $promise,
+            function (ResultInterface $result) use ($subscription, $resolved, $fail): void {
+                $queueUrl = $result->get('QueueUrl');
+
+                if (! is_string($queueUrl) || $queueUrl === '') {
+                    $fail(new UnexpectedValueException('SQS GetQueueUrl returned no queue URL.'));
+
+                    return;
+                }
+
+                $this->queueUrls[$subscription] = $queueUrl;
+                $resolved($queueUrl);
+            },
+            $fail,
         );
-
-        $queueUrl = $this->sqs->getQueueUrl([
-            'QueueName' => $queueName,
-            'QueueOwnerAWSAccountId' => $this->config->accountId(),
-        ])->get('QueueUrl');
-
-        if (! is_string($queueUrl) || $queueUrl === '') {
-            throw new UnexpectedValueException('SQS GetQueueUrl returned no queue URL.');
-        }
-
-        return $this->queueUrls[$subscription] = $queueUrl;
     }
 
     /**
