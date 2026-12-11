@@ -120,3 +120,81 @@ test('refuses an unmanaged connection and a current prefix supplied as retired',
     expect(fn (): SubscriptionPruningPlan => $plan('managed', 'current-app'))
         ->toThrow(ConfigurationException::class, 'is current and cannot be supplied as a retired prefix');
 });
+
+test('protects declared subscriptions on sibling connections using the same driver', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.prefix', 'current-app');
+
+    $subscriptions = new SubscriptionRegistry;
+    $primary = $subscriptions->subscribe('orders', 'primary-orders', RecordingMessageHandler::class)
+        ->onConnection('primary');
+    $sibling = $subscriptions->subscribe('orders', 'sibling-orders', RecordingMessageHandler::class)
+        ->onConnection('sibling');
+    $subscriptions->subscribe('orders', 'other-driver-orders', RecordingMessageHandler::class)
+        ->onConnection('other');
+
+    $topology = Mockery::mock(CanManageTopology::class);
+    $topology->expects('undeclaredSubscriptionResourceNames')
+        ->once()
+        ->with([$primary, $sibling], 'current-app')
+        ->andReturn(['current-app--old-orders']);
+
+    $connection = Mockery::mock(Connection::class);
+    $connection->expects('topology')->once()->andReturn($topology);
+
+    $manager = Mockery::mock(SpoolrailManager::class);
+    $manager->expects('connection')->once()->with('primary')->andReturn($connection);
+    $manager->expects('defaultConnectionName')->once()->andReturn('primary');
+    $manager->expects('driverName')->once()->with('primary')->andReturn('rabbitmq');
+    $manager->expects('driverName')->once()->with('sibling')->andReturn('rabbitmq');
+    $manager->expects('driverName')->once()->with('other')->andReturn('snssqs');
+
+    $plan = new PlanSubscriptionPruning(
+        $manager,
+        $subscriptions,
+        app(OwnershipPrefix::class),
+    );
+
+    // --- Act ---
+    $pruningPlan = $plan('primary', null);
+
+    // --- Assert ---
+    expect($pruningPlan->ownershipPrefix)->toBe('current-app');
+    expect($pruningPlan->resourceNames)->toBe(['current-app--old-orders']);
+});
+
+test('refuses to prune when another declared subscription references an undefined connection', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.prefix', 'current-app');
+
+    $subscriptions = new SubscriptionRegistry;
+    $subscriptions->subscribe('orders', 'primary-orders', RecordingMessageHandler::class)
+        ->onConnection('primary');
+    $subscriptions->subscribe('orders', 'missing-orders', RecordingMessageHandler::class)
+        ->onConnection('missing');
+
+    $topology = Mockery::mock(CanManageTopology::class);
+    $topology->shouldNotReceive('undeclaredSubscriptionResourceNames');
+
+    $connection = Mockery::mock(Connection::class);
+    $connection->expects('topology')->once()->andReturn($topology);
+
+    $manager = Mockery::mock(SpoolrailManager::class);
+    $manager->expects('connection')->once()->with('primary')->andReturn($connection);
+    $manager->expects('defaultConnectionName')->once()->andReturn('primary');
+    $manager->expects('driverName')->once()->with('primary')->andReturn('rabbitmq');
+    $manager->expects('driverName')
+        ->once()
+        ->with('missing')
+        ->andThrow(ConfigurationException::undefinedConnection('missing'));
+
+    $plan = new PlanSubscriptionPruning(
+        $manager,
+        $subscriptions,
+        app(OwnershipPrefix::class),
+    );
+
+    // --- Act & Assert ---
+    expect(fn (): SubscriptionPruningPlan => $plan('primary', null))
+        ->toThrow(ConfigurationException::class, 'Spoolrail connection [missing] is not defined.');
+});
