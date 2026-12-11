@@ -9,6 +9,7 @@ use Google\Auth\Cache\MemoryCacheItemPool;
 use Google\Auth\Credentials\ServiceAccountCredentials;
 use Google\Auth\FetchAuthTokenCache;
 use Google\Auth\HttpHandler\Guzzle7HttpHandler;
+use Google\Cloud\PubSub\V1\Client\PublisherClient;
 use GuzzleHttp\Client;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\PromiseInterface;
@@ -102,6 +103,12 @@ readonly class ConnectionConfig
     public function clientOptions(): array
     {
         $options = $this->transportOptions();
+
+        if (! array_key_exists('credentials', $options)) {
+            $options['credentialsConfig'] = [
+                'defaultScopes' => PublisherClient::$serviceScopes,
+            ];
+        }
 
         return [
             'projectId' => $this->projectId(),

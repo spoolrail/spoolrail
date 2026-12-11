@@ -7,34 +7,47 @@ use Google\Auth\Credentials\ServiceAccountCredentials;
 use Google\Auth\FetchAuthTokenCache;
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\V1\AcknowledgeRequest;
+use Google\Cloud\PubSub\V1\Client\PublisherClient;
 use Google\Cloud\PubSub\V1\Client\SubscriberClient;
 use Google\Cloud\PubSub\V1\PullRequest;
 use Google\Rpc\Code;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\Psr7\Response;
+use Psr\Http\Message\RequestInterface;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\PubSub\ConnectionConfig;
 
 beforeEach(function (): void {
-    $previous = getenv('PUBSUB_EMULATOR_HOST');
+    $previousEmulator = getenv('PUBSUB_EMULATOR_HOST');
+    $previousCredentials = getenv('GOOGLE_APPLICATION_CREDENTIALS');
     putenv('PUBSUB_EMULATOR_HOST');
+    putenv('GOOGLE_APPLICATION_CREDENTIALS');
 
-    $this->beforeApplicationDestroyed(static function () use ($previous): void {
-        $previous === false ? putenv('PUBSUB_EMULATOR_HOST') : putenv("PUBSUB_EMULATOR_HOST=$previous");
+    $this->beforeApplicationDestroyed(static function () use ($previousEmulator, $previousCredentials): void {
+        $previousEmulator === false ? putenv('PUBSUB_EMULATOR_HOST') : putenv("PUBSUB_EMULATOR_HOST=$previousEmulator");
+        $previousCredentials === false ? putenv('GOOGLE_APPLICATION_CREDENTIALS') : putenv("GOOGLE_APPLICATION_CREDENTIALS=$previousCredentials");
     });
 });
 
-test('leaves authentication to ADC when credentials are not configured', function (): void {
+test('leaves authentication to ADC with Pub/Sub default scopes when credentials are not configured', function (): void {
     $config = new ConnectionConfig('pubsub', [
         'project_id' => 'spoolrail-production',
     ]);
     $options = $config->clientOptions();
+    $singleAttemptOptions = $config->singleAttemptClientOptions();
 
     expect($options)->toMatchArray([
         'projectId' => 'spoolrail-production',
         'transport' => 'rest',
+        'credentialsConfig' => [
+            'defaultScopes' => PublisherClient::$serviceScopes,
+        ],
     ]);
     expect($options)->not->toHaveKey('credentials');
+    expect($singleAttemptOptions['credentialsConfig'])->toBe([
+        'defaultScopes' => PublisherClient::$serviceScopes,
+    ]);
+    expect($singleAttemptOptions)->not->toHaveKey('credentials');
 });
 
 test('defaults the Pub/Sub receive batch size to ten', function (): void {
@@ -88,10 +101,13 @@ test('supplies configured service-account credentials to clients', function (): 
         ]);
 
         // --- Assert ---
-        $credentials = $config->clientOptions()['credentials'];
+        $options = $config->clientOptions();
+        $credentials = $options['credentials'];
 
         expect($credentials)->toBeInstanceOf(FetchAuthTokenCache::class);
         expect($credentials->getFetcher())->toBeInstanceOf(ServiceAccountCredentials::class);
+        expect($options)->not->toHaveKey('credentialsConfig');
+        expect($config->singleAttemptClientOptions())->not->toHaveKey('credentialsConfig');
     } finally {
         unlink($path);
     }
@@ -124,6 +140,127 @@ test('routes publishing and consumption through the CI emulator without authenti
         ->toBe('http://pubsub:8085/v1/projects/warehouse/subscriptions/orders:pull');
     expect($publisherHandler->getLastRequest()?->hasHeader('Authorization'))->toBeFalse();
     expect($subscriberHandler->getLastRequest()?->hasHeader('Authorization'))->toBeFalse();
+    expect($config->clientOptions())->not->toHaveKey('credentialsConfig');
+    expect($config->singleAttemptClientOptions())->not->toHaveKey('credentialsConfig');
+});
+
+test('requests Pub/Sub default scopes when publishing with Workload Identity Federation ADC', function (): void {
+    // --- Arrange ---
+    $subjectTokenPath = tempnam(sys_get_temp_dir(), 'spoolrail-pubsub-subject-');
+    file_put_contents($subjectTokenPath, 'oidc-subject-token');
+    $impersonationUrl = 'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/worker@warehouse.iam.gserviceaccount.com:generateAccessToken';
+    $credentialsPath = temporaryPubSubCredential([
+        'type' => 'external_account',
+        'audience' => '//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/ci/providers/github',
+        'subject_token_type' => 'urn:ietf:params:oauth:token-type:jwt',
+        'token_url' => 'https://sts.googleapis.com/v1/token',
+        'service_account_impersonation_url' => $impersonationUrl,
+        'credential_source' => [
+            'file' => $subjectTokenPath,
+        ],
+    ]);
+    putenv("GOOGLE_APPLICATION_CREDENTIALS=$credentialsPath");
+
+    $authRequests = [];
+    $authHttpHandler = static function (RequestInterface $request) use (&$authRequests, $impersonationUrl): Response {
+        $authRequests[] = $request;
+
+        if ((string) $request->getUri() === 'https://sts.googleapis.com/v1/token') {
+            return new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'access_token' => 'sts-access-token',
+                'expires_in' => 3600,
+                'token_type' => 'Bearer',
+            ], JSON_THROW_ON_ERROR));
+        }
+
+        if ((string) $request->getUri() === $impersonationUrl) {
+            return new Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'accessToken' => 'impersonated-access-token',
+                'expireTime' => gmdate('Y-m-d\TH:i:s\Z', time() + 3600),
+            ], JSON_THROW_ON_ERROR));
+        }
+
+        throw new RuntimeException("Unexpected auth request to {$request->getUri()}.");
+    };
+    $publisherHandler = new MockHandler([new Response(200, [], '{"messageIds":["wif-message"]}')]);
+
+    try {
+        $config = new ConnectionConfig('production', [
+            'project_id' => 'warehouse',
+        ]);
+        $options = $config->singleAttemptClientOptions();
+        $publisher = new PubSubClient([
+            ...$options,
+            'credentialsConfig' => [
+                ...($options['credentialsConfig'] ?? []),
+                'authHttpHandler' => $authHttpHandler,
+            ],
+            'transportConfig' => ['rest' => ['httpHandler' => $publisherHandler]],
+        ]);
+
+        // --- Act ---
+        $publisher->topic('orders')->publish(['data' => 'order-created']);
+
+        // --- Assert ---
+        expect($authRequests)->toHaveCount(2);
+        parse_str((string) $authRequests[0]->getBody(), $stsBody);
+        $impersonationBody = json_decode((string) $authRequests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR);
+
+        expect($stsBody['scope'] ?? null)->toBe(implode(' ', PublisherClient::$serviceScopes));
+        expect($impersonationBody['scope'] ?? null)->toBe(PublisherClient::$serviceScopes);
+        expect($publisherHandler->getLastRequest()?->getHeaderLine('Authorization'))->toBe('Bearer impersonated-access-token');
+    } finally {
+        unlink($credentialsPath);
+        unlink($subjectTokenPath);
+    }
+});
+
+test('signs scoped JWTs for ADC service accounts using a locational endpoint', function (): void {
+    // --- Arrange ---
+    openssl_pkey_export(openssl_pkey_new(['private_key_bits' => 2048]), $privateKey);
+    $credentialsPath = temporaryPubSubCredential([
+        'type' => 'service_account',
+        'client_email' => 'worker@warehouse.iam.gserviceaccount.com',
+        'private_key' => $privateKey,
+    ]);
+    putenv("GOOGLE_APPLICATION_CREDENTIALS=$credentialsPath");
+
+    $publisherHandler = new MockHandler([new Response(200, [], '{"messageIds":["regional-message"]}')]);
+    $authHttpHandler = static fn (): never => throw new RuntimeException('Unexpected OAuth2 token exchange.');
+
+    try {
+        $config = new ConnectionConfig('production', [
+            'project_id' => 'warehouse',
+            'endpoint' => 'europe-west1-pubsub.googleapis.com:443',
+        ]);
+        $options = $config->singleAttemptClientOptions();
+        $publisher = new PubSubClient([
+            ...$options,
+            'credentialsConfig' => [
+                ...($options['credentialsConfig'] ?? []),
+                'authHttpHandler' => $authHttpHandler,
+            ],
+            'transportConfig' => ['rest' => ['httpHandler' => $publisherHandler]],
+        ]);
+
+        // --- Act ---
+        $publisher->topic('orders')->publish(['data' => 'order-created']);
+
+        // --- Assert ---
+        $authorization = $publisherHandler->getLastRequest()?->getHeaderLine('Authorization');
+        expect($authorization)->toStartWith('Bearer ');
+        $jwtPayload = explode('.', substr((string) $authorization, 7))[1];
+        $claims = json_decode(
+            (string) base64_decode(strtr($jwtPayload, '-_', '+/'), true),
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+
+        expect($claims['scope'] ?? null)->toBe(implode(' ', PublisherClient::$serviceScopes));
+        expect($claims)->not->toHaveKey('aud');
+    } finally {
+        unlink($credentialsPath);
+    }
 });
 
 test('preserves authenticated HTTPS requests for production clients', function (): void {
@@ -399,7 +536,7 @@ test('rejects invalid connection settings', function (array $changes, string $me
 ]);
 
 /**
- * @param  array<string, string>  $credential
+ * @param  array<string, mixed>  $credential
  */
 function temporaryPubSubCredential(array $credential): string
 {
