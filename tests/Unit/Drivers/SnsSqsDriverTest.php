@@ -5,12 +5,15 @@ declare(strict_types=1);
 use Aws\CommandInterface;
 use Aws\Exception\AwsException;
 use Aws\Exception\CredentialsException;
+use Aws\Handler\Guzzle\GuzzleHandler;
 use Aws\MockHandler;
 use Aws\Result;
 use Aws\Sns\SnsClient;
 use Aws\Sqs\Exception\SqsException;
 use Aws\Sqs\SqsClient;
+use GuzzleHttp\Client;
 use GuzzleHttp\Handler\CurlMultiHandler;
+use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Response;
 use Ramsey\Uuid\Uuid;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
@@ -248,8 +251,8 @@ test('keeps a sibling SQS receive usable after one subscription returns an inval
     $billingQueueUrl = 'http://localhost:4566/123456789012/billing-orders.fifo';
     $sqsHandler = new MockHandler([
         new Result(['QueueUrl' => $warehouseQueueUrl]),
-        new Result(['Messages' => [['Body' => '', 'ReceiptHandle' => 'invalid']]]),
         new Result(['QueueUrl' => $billingQueueUrl]),
+        new Result(['Messages' => [['Body' => '', 'ReceiptHandle' => 'invalid']]]),
         new Result(['Messages' => [sqsDelivery('B-43')]]),
     ]);
     $driver = snsSqsDriver(new MockHandler, $sqsHandler);
@@ -280,6 +283,301 @@ test('keeps a sibling SQS receive usable after one subscription returns an inval
     expect($warehouseFailure)->toBeInstanceOf(UnexpectedValueException::class);
     expect($billingDeliveries)->toHaveCount(1);
     expect($billingDeliveries[0]->body)->toBe(snsSqsMessageBody('B-43'));
+});
+
+test('resolves SQS queue URLs asynchronously without blocking sibling receives', function (): void {
+    // --- Arrange ---
+    [$server, $address] = snsSqsLoopbackServer();
+    $driver = snsSqsLoopbackDriver($address);
+    $slowQueueUrl = "http://$address/123456789012/warehouse--slow-orders.fifo";
+    $fastQueueUrl = "http://$address/123456789012/warehouse--fast-orders.fifo";
+    $slowDeliveries = [];
+    $slowFailure = null;
+    $fastDeliveries = [];
+    $fastSecondDeliveries = [];
+    $fastFailure = null;
+    $getQueueUrlCounts = [];
+    /** @var array<int, array{socket: resource, buffer: string}> $connections */
+    $connections = [];
+    /** @var resource|null $heldSlowSocket */
+    $heldSlowSocket = null;
+    $slowHeldBeforeFast = false;
+    $slowSettledBeforeFast = null;
+
+    try {
+        // --- Act ---
+        $driver->receive(
+            'slow-orders',
+            function (array $deliveries) use (&$slowDeliveries): void {
+                $slowDeliveries = $deliveries;
+            },
+            function (Throwable $exception) use (&$slowFailure): void {
+                $slowFailure = $exception;
+            },
+        );
+
+        $holdDeadline = microtime(true) + 2.0;
+
+        while (! is_resource($heldSlowSocket) && $slowFailure === null && microtime(true) < $holdDeadline) {
+            $driver->waitForConsumerIo();
+
+            foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
+                $payload = json_decode($request['body'], true, flags: JSON_THROW_ON_ERROR);
+
+                if ($request['target'] === 'AmazonSQS.GetQueueUrl') {
+                    $queueName = (string) ($payload['QueueName'] ?? '');
+                    $getQueueUrlCounts[$queueName] = ($getQueueUrlCounts[$queueName] ?? 0) + 1;
+                    $heldSlowSocket = $request['socket'];
+                }
+            }
+        }
+
+        $slowHeldBeforeFast = is_resource($heldSlowSocket);
+
+        $driver->receive(
+            'fast-orders',
+            function (array $deliveries) use (&$fastDeliveries): void {
+                $fastDeliveries = $deliveries;
+            },
+            function (Throwable $exception) use (&$fastFailure): void {
+                $fastFailure = $exception;
+            },
+        );
+
+        $fastDeadline = microtime(true) + 2.0;
+
+        while ($fastDeliveries === [] && $fastFailure === null && $slowFailure === null && microtime(true) < $fastDeadline) {
+            $driver->waitForConsumerIo();
+
+            foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
+                $payload = json_decode($request['body'], true, flags: JSON_THROW_ON_ERROR);
+
+                if ($request['target'] === 'AmazonSQS.GetQueueUrl') {
+                    $queueName = (string) ($payload['QueueName'] ?? '');
+                    $getQueueUrlCounts[$queueName] = ($getQueueUrlCounts[$queueName] ?? 0) + 1;
+                    snsSqsRespondJson($request['socket'], ['QueueUrl' => $fastQueueUrl]);
+
+                    continue;
+                }
+
+                if ($request['target'] === 'AmazonSQS.ReceiveMessage') {
+                    snsSqsRespondJson($request['socket'], ['Messages' => [sqsDelivery('FAST-1', 'fast-handle')]]);
+                }
+            }
+        }
+
+        $slowSettledBeforeFast = $slowDeliveries !== [] || $slowFailure instanceof Throwable;
+
+        if (is_resource($heldSlowSocket)) {
+            snsSqsRespondJson($heldSlowSocket, ['QueueUrl' => $slowQueueUrl]);
+            $heldSlowSocket = null;
+        }
+
+        $slowDeadline = microtime(true) + 2.0;
+
+        while ($slowDeliveries === [] && $slowFailure === null && microtime(true) < $slowDeadline) {
+            $driver->waitForConsumerIo();
+
+            foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
+                if ($request['target'] === 'AmazonSQS.ReceiveMessage') {
+                    snsSqsRespondJson($request['socket'], ['Messages' => [sqsDelivery('SLOW-1', 'slow-handle')]]);
+                }
+            }
+        }
+
+        $driver->receive(
+            'fast-orders',
+            function (array $deliveries) use (&$fastSecondDeliveries): void {
+                $fastSecondDeliveries = $deliveries;
+            },
+            function (Throwable $exception) use (&$fastFailure): void {
+                $fastFailure = $exception;
+            },
+        );
+
+        $secondDeadline = microtime(true) + 2.0;
+
+        while ($fastSecondDeliveries === [] && $fastFailure === null && microtime(true) < $secondDeadline) {
+            $driver->waitForConsumerIo();
+
+            foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
+                $payload = json_decode($request['body'], true, flags: JSON_THROW_ON_ERROR);
+
+                if ($request['target'] === 'AmazonSQS.GetQueueUrl') {
+                    $queueName = (string) ($payload['QueueName'] ?? '');
+                    $getQueueUrlCounts[$queueName] = ($getQueueUrlCounts[$queueName] ?? 0) + 1;
+                    snsSqsRespondJson($request['socket'], ['QueueUrl' => $fastQueueUrl]);
+
+                    continue;
+                }
+
+                if ($request['target'] === 'AmazonSQS.ReceiveMessage') {
+                    snsSqsRespondJson($request['socket'], ['Messages' => [sqsDelivery('FAST-2', 'fast-handle-2')]]);
+                }
+            }
+        }
+    } finally {
+        $driver->close();
+
+        if (is_resource($heldSlowSocket)) {
+            fclose($heldSlowSocket);
+        }
+
+        foreach ($connections as $entry) {
+            fclose($entry['socket']);
+        }
+
+        fclose($server);
+    }
+
+    // --- Assert ---
+    expect($fastFailure)->toBeNull();
+    expect($slowFailure)->toBeNull();
+    expect($slowHeldBeforeFast)->toBeTrue();
+    expect($slowSettledBeforeFast)->toBeFalse();
+    expect($fastDeliveries)->toHaveCount(1);
+    expect($fastDeliveries[0]->body)->toBe(snsSqsMessageBody('FAST-1'));
+    expect($slowDeliveries)->toHaveCount(1);
+    expect($slowDeliveries[0]->body)->toBe(snsSqsMessageBody('SLOW-1'));
+    expect($fastSecondDeliveries)->toHaveCount(1);
+    expect($fastSecondDeliveries[0]->body)->toBe(snsSqsMessageBody('FAST-2'));
+    expect($getQueueUrlCounts)->toBe([
+        'warehouse--slow-orders.fifo' => 1,
+        'warehouse--fast-orders.fifo' => 1,
+    ]);
+});
+
+test('cancels an in-flight SQS queue URL lookup on close without invoking callbacks or starting a receive', function (): void {
+    // --- Arrange ---
+    [$server, $address] = snsSqsLoopbackServer();
+    $driver = snsSqsLoopbackDriver($address);
+    $queueUrl = "http://$address/123456789012/warehouse--warehouse-orders.fifo";
+    $receivedCalls = 0;
+    $failure = null;
+    $targets = [];
+    /** @var array<int, array{socket: resource, buffer: string}> $connections */
+    $connections = [];
+    /** @var resource|null $heldSocket */
+    $heldSocket = null;
+
+    try {
+        // --- Act ---
+        $driver->receive(
+            'warehouse-orders',
+            function () use (&$receivedCalls): void {
+                $receivedCalls++;
+            },
+            function (Throwable $exception) use (&$failure): void {
+                $failure = $exception;
+            },
+        );
+
+        $deadline = microtime(true) + 2.0;
+
+        while (! is_resource($heldSocket) && $receivedCalls === 0 && $failure === null && microtime(true) < $deadline) {
+            $driver->waitForConsumerIo();
+
+            foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
+                $targets[] = $request['target'];
+                $heldSocket = $request['socket'];
+            }
+        }
+
+        $driver->close();
+
+        if (is_resource($heldSocket)) {
+            snsSqsRespondJson($heldSocket, ['QueueUrl' => $queueUrl]);
+            $heldSocket = null;
+        }
+
+        for ($tick = 0; $tick < 5; $tick++) {
+            $driver->waitForConsumerIo();
+
+            foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
+                $targets[] = $request['target'];
+                fclose($request['socket']);
+            }
+        }
+    } finally {
+        $driver->close();
+
+        if (is_resource($heldSocket)) {
+            fclose($heldSocket);
+        }
+
+        foreach ($connections as $entry) {
+            fclose($entry['socket']);
+        }
+
+        fclose($server);
+    }
+
+    // --- Assert ---
+    expect($targets)->toBe(['AmazonSQS.GetQueueUrl']);
+    expect($receivedCalls)->toBe(0);
+    expect($failure)->toBeNull();
+});
+
+test('reports missing or failed SQS queue URL lookups without caching them', function (): void {
+    // --- Arrange ---
+    $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
+    $client = new SqsClient(snsSqsClientOptions());
+    $sqsFailure = new SqsException(
+        'The specified queue does not exist.',
+        $client->getCommand('GetQueueUrl'),
+        [
+            'response' => new Response(400),
+            'code' => 'AWS.SimpleQueueService.NonExistentQueue',
+        ],
+    );
+    $sqsHandler = new MockHandler([
+        new Result(['QueueUrl' => '']),
+        $sqsFailure,
+        new Result(['QueueUrl' => $queueUrl]),
+        new Result(['Messages' => [sqsDelivery('A-42')]]),
+    ]);
+    $driver = snsSqsDriver(new MockHandler, $sqsHandler);
+    $failures = [];
+    $deliveries = [];
+
+    // --- Act ---
+    $driver->receive(
+        'warehouse-orders',
+        static function (): void {},
+        function (Throwable $exception) use (&$failures): void {
+            $failures[] = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    $driver->receive(
+        'warehouse-orders',
+        static function (): void {},
+        function (Throwable $exception) use (&$failures): void {
+            $failures[] = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    $driver->receive(
+        'warehouse-orders',
+        function (array $received) use (&$deliveries): void {
+            $deliveries = $received;
+        },
+        function (Throwable $exception) use (&$failures): void {
+            $failures[] = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($failures)->toHaveCount(2);
+    expect($failures[0])->toBeInstanceOf(UnexpectedValueException::class);
+    expect($failures[0]->getMessage())->toBe('SQS GetQueueUrl returned no queue URL.');
+    expect($failures[1])->toBe($sqsFailure);
+    expect($deliveries)->toHaveCount(1);
+    expect($deliveries[0]->body)->toBe(snsSqsMessageBody('A-42'));
+    expect(count($sqsHandler))->toBe(0);
 });
 
 test('uses a fresh FIFO receive identity for each logical receive attempt', function (): void {
@@ -1107,4 +1405,145 @@ function sqsDelivery(
             ],
         ],
     ];
+}
+
+/**
+ * @return array{resource, string}
+ */
+function snsSqsLoopbackServer(): array
+{
+    $server = stream_socket_server('tcp://127.0.0.1:0', $errorNumber, $errorMessage);
+
+    if (! is_resource($server)) {
+        throw new RuntimeException("Could not start loopback server: $errorMessage ($errorNumber)");
+    }
+
+    stream_set_blocking($server, false);
+    $address = stream_socket_get_name($server, false);
+
+    if (! is_string($address)) {
+        fclose($server);
+
+        throw new RuntimeException('Could not determine loopback server address.');
+    }
+
+    return [$server, $address];
+}
+
+function snsSqsLoopbackDriver(string $address): SnsSqsDriver
+{
+    config()->set('spoolrail.prefix', 'warehouse');
+
+    $config = new ConnectionConfig('snssqs', [
+        'key' => 'test-key',
+        'secret' => 'test-secret',
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'endpoint' => "http://$address",
+        'request_timeout' => 1,
+    ]);
+    $httpHandler = new CurlMultiHandler(['select_timeout' => 0.005]);
+    $sqs = new SqsClient([
+        ...$config->clientOptions(),
+        'retries' => 0,
+        'http_handler' => new GuzzleHandler(new Client([
+            'handler' => HandlerStack::create($httpHandler),
+        ])),
+    ]);
+
+    return new SnsSqsDriver(
+        $config,
+        new SnsClient(snsSqsClientOptions(new MockHandler)),
+        $sqs,
+        Mockery::mock(CanManageTopology::class),
+        app(OwnershipPrefix::class),
+        $httpHandler,
+        5,
+    );
+}
+
+/**
+ * @param  resource  $server
+ * @param  array<int, array{socket: resource, buffer: string}>  $connections
+ * @return list<array{socket: resource, target: string, body: string}>
+ */
+function snsSqsAcceptCompleteRequests(mixed $server, array &$connections): array
+{
+    while (is_resource($connection = @stream_socket_accept($server, 0))) {
+        stream_set_blocking($connection, false);
+        $connections[get_resource_id($connection)] = [
+            'socket' => $connection,
+            'buffer' => '',
+        ];
+    }
+
+    $completed = [];
+
+    foreach ($connections as $id => $entry) {
+        $socket = $entry['socket'];
+        $buffer = $entry['buffer'];
+
+        while (is_string($chunk = fread($socket, 8_192)) && $chunk !== '') {
+            $buffer .= $chunk;
+        }
+
+        $connections[$id]['buffer'] = $buffer;
+        $headerEnd = strpos($buffer, "\r\n\r\n");
+
+        if ($headerEnd !== false) {
+            $headers = substr($buffer, 0, $headerEnd);
+            $contentLength = preg_match('/^content-length:\s*(\d+)\r?$/im', $headers, $matches) === 1
+                ? (int) $matches[1]
+                : 0;
+
+            if (strlen($buffer) >= $headerEnd + 4 + $contentLength) {
+                $target = preg_match('/^x-amz-target:\s*([^\r\n]+)/im', $headers, $targetMatches) === 1
+                    ? trim($targetMatches[1])
+                    : '';
+                $body = substr($buffer, $headerEnd + 4, $contentLength);
+                unset($connections[$id]);
+                $completed[] = [
+                    'socket' => $socket,
+                    'target' => $target,
+                    'body' => $body,
+                ];
+
+                continue;
+            }
+        }
+
+        if (feof($socket)) {
+            fclose($socket);
+            unset($connections[$id]);
+        }
+    }
+
+    return $completed;
+}
+
+/**
+ * @param  resource  $socket
+ * @param  array<string, mixed>  $payload
+ */
+function snsSqsRespondJson(mixed $socket, array $payload): void
+{
+    $body = json_encode($payload, JSON_THROW_ON_ERROR);
+    $length = strlen($body);
+    $remaining = "HTTP/1.1 200 OK\r\n"
+        ."Content-Type: application/x-amz-json-1.0\r\n"
+        ."Content-Length: $length\r\n"
+        ."Connection: close\r\n\r\n"
+        .$body;
+
+    while ($remaining !== '') {
+        $written = @fwrite($socket, $remaining);
+
+        if ($written === false || $written === 0) {
+            break;
+        }
+
+        $remaining = substr($remaining, $written);
+    }
+
+    fclose($socket);
 }
