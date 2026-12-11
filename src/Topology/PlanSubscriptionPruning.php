@@ -24,19 +24,15 @@ class PlanSubscriptionPruning
             ?? throw TopologyException::unsupportedConnection($connectionName);
 
         $targetPrefix = $this->targetPrefix($retiredPrefix);
-        $declaredSubscriptions = $retiredPrefix === null
-            ? $this->declaredSubscriptions($connectionName)
+        $protectedSubscriptions = $retiredPrefix === null
+            ? $this->protectedSubscriptions($connectionName)
             : [];
-
-        if ($retiredPrefix === null && $declaredSubscriptions === []) {
-            throw TopologyException::cannotPruneWithoutDeclaredSubscriptions($connectionName);
-        }
 
         return new SubscriptionPruningPlan(
             $topology,
             $targetPrefix,
             $topology->undeclaredSubscriptionResourceNames(
-                $declaredSubscriptions,
+                $protectedSubscriptions,
                 $targetPrefix,
             ),
         );
@@ -62,13 +58,34 @@ class PlanSubscriptionPruning
     /**
      * @return list<Subscription>
      */
-    private function declaredSubscriptions(string $connectionName): array
+    private function protectedSubscriptions(string $connectionName): array
     {
         $defaultConnectionName = $this->manager->defaultConnectionName();
+        $allSubscriptions = $this->subscriptions->all();
+        $connectionSubscriptions = array_values(array_filter(
+            $allSubscriptions,
+            static fn (Subscription $subscription): bool => $subscription->connectionName($defaultConnectionName) === $connectionName,
+        ));
+
+        if ($connectionSubscriptions === []) {
+            throw TopologyException::cannotPruneWithoutDeclaredSubscriptions($connectionName);
+        }
+
+        if (count($connectionSubscriptions) === count($allSubscriptions)) {
+            return $connectionSubscriptions;
+        }
+
+        $driverName = $this->manager->driverName($connectionName);
+        $driverNamesByConnection = [$connectionName => $driverName];
 
         return array_values(array_filter(
-            $this->subscriptions->all(),
-            static fn (Subscription $subscription): bool => $subscription->connectionName($defaultConnectionName) === $connectionName,
+            $allSubscriptions,
+            function (Subscription $subscription) use ($defaultConnectionName, $driverName, &$driverNamesByConnection): bool {
+                $subscriptionConnection = $subscription->connectionName($defaultConnectionName);
+                $driverNamesByConnection[$subscriptionConnection] ??= $this->manager->driverName($subscriptionConnection);
+
+                return $driverNamesByConnection[$subscriptionConnection] === $driverName;
+            },
         ));
     }
 }

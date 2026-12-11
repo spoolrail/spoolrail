@@ -55,6 +55,35 @@ test('deletes only undeclared subscriptions from an explicitly selected RabbitMQ
     expect($this->rabbitMqQueueExists($undeclaredQueueName))->toBeFalse();
 });
 
+test('keeps declared subscriptions belonging to a sibling RabbitMQ connection in the same broker namespace', function (): void {
+    // --- Arrange ---
+    $prefix = app(OwnershipPrefix::class)->current();
+    $primaryQueueName = "$prefix--rabbit-orders";
+    $siblingQueueName = "$prefix--secondary-orders";
+    $undeclaredQueueName = "$prefix--old-orders";
+
+    $this->addRabbitMqConnection('secondary');
+    Spoolrail::subscribe('orders', 'rabbit-orders', RecordingMessageHandler::class)
+        ->onConnection('rabbitmq');
+    Spoolrail::subscribe('orders', 'secondary-orders', RecordingMessageHandler::class)
+        ->onConnection('secondary');
+    $this->artisan('spoolrail:ensure-topology')->run();
+    $this->declareRabbitMqQueue($undeclaredQueueName);
+
+    // --- Act ---
+    $exitCode = $this->artisan(
+        'spoolrail:prune-subscriptions --connection=rabbitmq --force',
+    )
+        ->expectsOutputToContain("Deleted subscription resource [$undeclaredQueueName].")
+        ->run();
+
+    // --- Assert ---
+    expect($exitCode)->toBe(0);
+    expect($this->rabbitMqQueueExists($primaryQueueName))->toBeTrue();
+    expect($this->rabbitMqQueueExists($siblingQueueName))->toBeTrue();
+    expect($this->rabbitMqQueueExists($undeclaredQueueName))->toBeFalse();
+});
+
 test('deletes every RabbitMQ subscription under an explicit retired prefix without touching a longer active prefix', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.prefix', 'billing-v2');
