@@ -2,9 +2,19 @@
 
 declare(strict_types=1);
 
+use Aws\Sqs\Exception\SqsException;
+use Google\ApiCore\ApiException;
+use Google\Rpc\Code;
 use Illuminate\Contracts\Foundation\Application;
+use Spoolrail\Spoolrail\Contracts\CanClose;
+use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
+use Spoolrail\Spoolrail\Delivery;
+use Spoolrail\Spoolrail\Enums\ConsumptionFailure;
+use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
+use Spoolrail\Spoolrail\PubSub\Receipt as PubSubReceipt;
+use Spoolrail\Spoolrail\SnsSqs\Receipt as SnsSqsReceipt;
 
 test('lazily creates and caches a custom connection with its unchanged config', function (): void {
     // --- Arrange ---
@@ -44,3 +54,326 @@ test('lazily creates and caches a custom connection with its unchanged config', 
         'label' => 'registered',
     ]);
 });
+
+test('rejects SQS HTTP 400 settlement responses as SqsException through the consumer HTTP stack', function (): void {
+    // --- Arrange ---
+    [$server, $address] = loopbackHttpServer();
+    config()->set('spoolrail.consumer.idle_wait_milliseconds', 10);
+    config()->set('spoolrail.connections.snssqs', [
+        'driver' => 'snssqs',
+        'key' => 'test-key',
+        'secret' => 'test-secret',
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'endpoint' => "http://$address",
+    ]);
+
+    $driver = Spoolrail::connection('snssqs')->consumerDriver();
+    $acknowledged = false;
+    $failure = null;
+    $errorBody = json_encode([
+        '__type' => 'com.amazonaws.sqs#ReceiptHandleIsInvalid',
+        'message' => 'The input receipt handle is invalid.',
+    ], JSON_THROW_ON_ERROR);
+
+    try {
+        // --- Act ---
+        $driver->acknowledge(
+            new Delivery('{}', new SnsSqsReceipt("http://$address/123456789012/warehouse-orders.fifo", 'bad-handle')),
+            function () use (&$acknowledged): void {
+                $acknowledged = true;
+            },
+            function (Throwable $exception) use (&$failure): void {
+                $failure = $exception;
+            },
+        );
+
+        $requests = driveLoopbackUntilSettled(
+            $server,
+            $driver,
+            static function () use (&$acknowledged, &$failure): bool {
+                return $acknowledged || $failure instanceof Throwable;
+            },
+            static fn (): string => httpResponse(400, 'Bad Request', 'application/x-amz-json-1.0', $errorBody),
+        );
+    } finally {
+        if ($driver instanceof CanClose) {
+            $driver->close();
+        }
+        fclose($server);
+    }
+
+    // --- Assert ---
+    expect($requests)->toBe(1);
+    expect($acknowledged)->toBeFalse();
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($failure->getPrevious())->toBeInstanceOf(SqsException::class);
+    expect($failure->getPrevious()->getAwsErrorCode())->toBe('ReceiptHandleIsInvalid');
+    expect($failure->getPrevious()->getStatusCode())->toBe(400);
+});
+
+test('retries and rejects SQS HTTP 503 settlement responses as SqsException through the consumer HTTP stack', function (): void {
+    // --- Arrange ---
+    [$server, $address] = loopbackHttpServer();
+    config()->set('spoolrail.consumer.idle_wait_milliseconds', 10);
+    config()->set('spoolrail.connections.snssqs', [
+        'driver' => 'snssqs',
+        'key' => 'test-key',
+        'secret' => 'test-secret',
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'endpoint' => "http://$address",
+    ]);
+
+    $driver = Spoolrail::connection('snssqs')->consumerDriver();
+    $acknowledged = false;
+    $failure = null;
+    $errorBody = json_encode([
+        '__type' => 'com.amazonaws.sqs#ServiceUnavailable',
+        'message' => 'SQS is temporarily unavailable.',
+    ], JSON_THROW_ON_ERROR);
+
+    try {
+        // --- Act ---
+        $driver->acknowledge(
+            new Delivery('{}', new SnsSqsReceipt("http://$address/123456789012/warehouse-orders.fifo", 'handle-1')),
+            function () use (&$acknowledged): void {
+                $acknowledged = true;
+            },
+            function (Throwable $exception) use (&$failure): void {
+                $failure = $exception;
+            },
+        );
+
+        $requests = driveLoopbackUntilSettled(
+            $server,
+            $driver,
+            static function () use (&$acknowledged, &$failure): bool {
+                return $acknowledged || $failure instanceof Throwable;
+            },
+            static fn (): string => httpResponse(503, 'Service Unavailable', 'application/x-amz-json-1.0', $errorBody),
+            timeoutSeconds: 8.0,
+        );
+    } finally {
+        if ($driver instanceof CanClose) {
+            $driver->close();
+        }
+        fclose($server);
+    }
+
+    // --- Assert ---
+    expect($requests)->toBe(3);
+    expect($acknowledged)->toBeFalse();
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($failure->getPrevious())->toBeInstanceOf(SqsException::class);
+    expect($failure->getPrevious()->getStatusCode())->toBe(503);
+});
+
+test('rejects Pub/Sub HTTP 400 exactly-once settlement responses as ApiException through the consumer HTTP stack', function (): void {
+    // --- Arrange ---
+    [$server, $address] = loopbackHttpServer();
+    $previousEmulator = getenv('PUBSUB_EMULATOR_HOST');
+    putenv("PUBSUB_EMULATOR_HOST=$address");
+    config()->set('spoolrail.consumer.idle_wait_milliseconds', 10);
+    config()->set('spoolrail.connections.pubsub', [
+        'driver' => 'pubsub',
+        'project_id' => 'warehouse',
+    ]);
+
+    $driver = Spoolrail::connection('pubsub')->consumerDriver();
+    $acknowledged = false;
+    $failure = null;
+    $errorBody = json_encode([
+        'error' => [
+            'code' => 400,
+            'message' => 'Some ackIds failed.',
+            'status' => 'INVALID_ARGUMENT',
+            'details' => [[
+                '@type' => 'type.googleapis.com/google.rpc.ErrorInfo',
+                'reason' => 'EXACTLY_ONCE_ACKID_FAILURE',
+                'domain' => 'pubsub.googleapis.com',
+                'metadata' => [
+                    'ack-1' => 'PERMANENT_FAILURE_INVALID_ACK_ID',
+                ],
+            ]],
+        ],
+    ], JSON_THROW_ON_ERROR);
+
+    try {
+        // --- Act ---
+        $driver->acknowledge(
+            new Delivery('{}', new PubSubReceipt('projects/warehouse/subscriptions/orders', 'ack-1')),
+            function () use (&$acknowledged): void {
+                $acknowledged = true;
+            },
+            function (Throwable $exception) use (&$failure): void {
+                $failure = $exception;
+            },
+        );
+
+        $requests = driveLoopbackUntilSettled(
+            $server,
+            $driver,
+            static function () use (&$acknowledged, &$failure): bool {
+                return $acknowledged || $failure instanceof Throwable;
+            },
+            static fn (): string => httpResponse(400, 'Bad Request', 'application/json', $errorBody),
+        );
+    } finally {
+        if ($driver instanceof CanClose) {
+            $driver->close();
+        }
+        fclose($server);
+        $previousEmulator === false
+            ? putenv('PUBSUB_EMULATOR_HOST')
+            : putenv("PUBSUB_EMULATOR_HOST=$previousEmulator");
+    }
+
+    // --- Assert ---
+    expect($requests)->toBe(1);
+    expect($acknowledged)->toBeFalse();
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($failure->getPrevious())->toBeInstanceOf(ApiException::class);
+    expect($failure->getPrevious()->getCode())->toBe(Code::INVALID_ARGUMENT);
+    expect($failure->getPrevious()->getReason())->toBe('EXACTLY_ONCE_ACKID_FAILURE');
+    expect($failure->getPrevious()->getErrorInfoMetadata())->toBe([
+        'ack-1' => 'PERMANENT_FAILURE_INVALID_ACK_ID',
+    ]);
+});
+
+/**
+ * @return array{resource, string}
+ */
+function loopbackHttpServer(): array
+{
+    $server = stream_socket_server('tcp://127.0.0.1:0', $errorNumber, $errorMessage);
+
+    if (! is_resource($server)) {
+        throw new RuntimeException("Could not start loopback server: $errorMessage ($errorNumber)");
+    }
+
+    stream_set_blocking($server, false);
+    $address = stream_socket_get_name($server, false);
+
+    if (! is_string($address)) {
+        fclose($server);
+
+        throw new RuntimeException('Could not determine loopback server address.');
+    }
+
+    return [$server, $address];
+}
+
+/**
+ * @param  resource  $server
+ * @param  Driver<covariant mixed>  $driver
+ * @param  Closure(): bool  $isSettled
+ * @param  Closure(): string  $response
+ */
+function driveLoopbackUntilSettled(
+    mixed $server,
+    Driver $driver,
+    Closure $isSettled,
+    Closure $response,
+    float $timeoutSeconds = 2.0,
+): int {
+    $requests = 0;
+    /** @var array<int, array{socket: resource, buffer: string}> $connections */
+    $connections = [];
+    $deadline = microtime(true) + $timeoutSeconds;
+
+    try {
+        while (! $isSettled() && microtime(true) < $deadline) {
+            if ($driver instanceof CanWaitForConsumerIo) {
+                $driver->waitForConsumerIo();
+            }
+
+            while (is_resource($connection = @stream_socket_accept($server, 0))) {
+                stream_set_blocking($connection, false);
+                $connections[get_resource_id($connection)] = [
+                    'socket' => $connection,
+                    'buffer' => '',
+                ];
+            }
+
+            foreach ($connections as $id => $entry) {
+                $socket = $entry['socket'];
+                $buffer = $entry['buffer'];
+
+                while (is_string($chunk = fread($socket, 8_192)) && $chunk !== '') {
+                    $buffer .= $chunk;
+                }
+
+                $connections[$id]['buffer'] = $buffer;
+
+                if (loopbackHttpRequestComplete($buffer)) {
+                    writeAllToSocket($socket, $response());
+                    fclose($socket);
+                    unset($connections[$id]);
+                    $requests++;
+
+                    continue;
+                }
+
+                if (feof($socket)) {
+                    fclose($socket);
+                    unset($connections[$id]);
+                }
+            }
+        }
+    } finally {
+        foreach ($connections as $entry) {
+            fclose($entry['socket']);
+        }
+    }
+
+    return $requests;
+}
+
+function loopbackHttpRequestComplete(string $buffer): bool
+{
+    $headerEnd = strpos($buffer, "\r\n\r\n");
+
+    if ($headerEnd === false) {
+        return false;
+    }
+
+    $headers = substr($buffer, 0, $headerEnd);
+    $contentLength = preg_match('/^content-length:\s*(\d+)\r?$/im', $headers, $matches) === 1
+        ? (int) $matches[1]
+        : 0;
+
+    return strlen($buffer) >= $headerEnd + 4 + $contentLength;
+}
+
+/**
+ * @param  resource  $socket
+ */
+function writeAllToSocket(mixed $socket, string $payload): void
+{
+    $remaining = $payload;
+
+    while ($remaining !== '') {
+        $written = fwrite($socket, $remaining);
+
+        if ($written === false || $written === 0) {
+            return;
+        }
+
+        $remaining = substr($remaining, $written);
+    }
+}
+
+function httpResponse(int $status, string $reason, string $contentType, string $body): string
+{
+    $length = strlen($body);
+
+    return "HTTP/1.1 $status $reason\r\n"
+        ."Content-Type: $contentType\r\n"
+        ."Content-Length: $length\r\n"
+        ."Connection: close\r\n\r\n"
+        .$body;
+}

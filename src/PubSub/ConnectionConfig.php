@@ -8,7 +8,12 @@ use Google\ApiCore\InsecureCredentialsWrapper;
 use Google\Auth\Cache\MemoryCacheItemPool;
 use Google\Auth\Credentials\ServiceAccountCredentials;
 use Google\Auth\FetchAuthTokenCache;
+use Google\Auth\HttpHandler\Guzzle7HttpHandler;
+use GuzzleHttp\Client;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Promise\PromiseInterface;
 use JsonException;
+use Psr\Http\Message\RequestInterface;
 use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
 use Throwable;
 
@@ -116,15 +121,22 @@ readonly class ConnectionConfig
     }
 
     /**
+     * @param  callable(RequestInterface, array<array-key, mixed>): PromiseInterface  $httpHandler
      * @return array<string, mixed>
      */
     public function subscriberClientOptions(callable $httpHandler): array
     {
+        $client = new Client([
+            'handler' => HandlerStack::create($httpHandler),
+        ]);
+
         return [
             ...$this->transportOptions(),
             'disableRetries' => true,
             'transportConfig' => [
-                'rest' => ['httpHandler' => $httpHandler],
+                'rest' => [
+                    'httpHandler' => [new Guzzle7HttpHandler($client), 'async'],
+                ],
             ],
         ];
     }

@@ -14,10 +14,12 @@ use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
+use Spoolrail\Spoolrail\Contracts\CanBatchSettlement;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
+use Spoolrail\Spoolrail\Events\MessageConsumed;
 use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageEnvelopeException;
 use Spoolrail\Spoolrail\Exceptions\QueueHandoffException;
@@ -953,6 +955,426 @@ test('ignores unrelated connections and RabbitMQ heartbeat during consumer prefl
         ->not->toThrow(Throwable::class);
 });
 
+test('batches acknowledgments for an async queue when a lane buffer empties', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $driver = new BatchingRuntimeDriver;
+    $driver->batches['warehouse-orders'] = [[
+        runtimeDelivery('warehouse-1'),
+        runtimeDelivery('warehouse-2'),
+        runtimeDelivery('warehouse-3'),
+    ]];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumed = [];
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use (&$consumed, $consumer): void {
+        $consumed[] = $event->message->payload['reference'];
+
+        if (count($consumed) === 3) {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($consumed)->toBe(['warehouse-1', 'warehouse-2', 'warehouse-3']);
+    expect($driver->acknowledgeBatches)->toBe([['warehouse-1', 'warehouse-2', 'warehouse-3']]);
+    expect($driver->acknowledged)->toBe([]);
+});
+
+test('flushes acknowledgments mid-batch at the driver batch size and pauses handoffs until settled', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $driver = new BatchingRuntimeDriver;
+    $driver->batchSize = 2;
+    $driver->batches['warehouse-orders'] = [[
+        runtimeDelivery('warehouse-1'),
+        runtimeDelivery('warehouse-2'),
+        runtimeDelivery('warehouse-3'),
+        runtimeDelivery('warehouse-4'),
+        runtimeDelivery('warehouse-5'),
+    ]];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumedCount = 0;
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($driver, &$consumedCount, $consumer): void {
+        $reference = $event->message->payload['reference'];
+        $driver->events[] = "consumed:$reference";
+        $consumedCount++;
+
+        if ($consumedCount === 5) {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($driver->acknowledgeBatches)->toBe([
+        ['warehouse-1', 'warehouse-2'],
+        ['warehouse-3', 'warehouse-4'],
+        ['warehouse-5'],
+    ]);
+    $firstBatchSettledAt = array_search('acknowledgedBatch:warehouse-1,warehouse-2', $driver->events, true);
+    $thirdConsumedAt = array_search('consumed:warehouse-3', $driver->events, true);
+    expect($firstBatchSettledAt)->toBeInt();
+    expect($thirdConsumedAt)->toBeInt();
+    expect($thirdConsumedAt)->toBeGreaterThan($firstBatchSettledAt);
+});
+
+test('reports automatic discards only for confirmed deliveries in a partial batch acknowledgment failure', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $failure = new RuntimeException('Partial batch acknowledgment failure.');
+    $driver = new BatchingRuntimeDriver;
+    $driver->batchSize = 3;
+    $driver->batches = [
+        'warehouse-orders' => [[
+            new Delivery('{broken', 'corrupt-1', transportMessageId: 'transport-corrupt-1'),
+            runtimeDelivery('valid-1'),
+            new Delivery('null', 'corrupt-2', transportMessageId: 'transport-corrupt-2'),
+            runtimeDelivery('warehouse-tail'),
+        ]],
+        'billing-orders' => [[runtimeDelivery('billing-1')]],
+    ];
+    $driver->batchAcknowledgmentOutcomes[] = [['corrupt-1', 'valid-1'], $failure];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $loggedDiscards = [];
+    Log::partialMock()->shouldReceive('error')->once()->andReturnUsing(
+        static function (string $_message, array $context) use (&$loggedDiscards): void {
+            $loggedDiscards[] = $context['transport_message_id'];
+        },
+    );
+
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($consumer): void {
+        if ($event->message->payload['reference'] === 'billing-1') {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders']);
+
+    // --- Assert ---
+    expect($loggedDiscards)->toBe(['transport-corrupt-1']);
+    expect($driver->releaseBatches)->toBe([['warehouse-tail']]);
+    expect($this->consumerFailures)->toHaveCount(1);
+    expect($this->consumerFailures[0]->getPrevious())->toBe($failure);
+});
+
+test('sequences batch acknowledgment before batch release on a mid-batch handoff failure', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $driver = new BatchingRuntimeDriver;
+    $driver->batches = [
+        'warehouse-orders' => [[
+            runtimeDelivery('warehouse-1'),
+            runtimeDelivery('warehouse-2'),
+            new Delivery('{}', 'warehouse-invalid'),
+            runtimeDelivery('warehouse-4'),
+        ]],
+        'billing-orders' => [[runtimeDelivery('billing-1')]],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumed = [];
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use (&$consumed, $consumer): void {
+        $consumed[] = $event->message->payload['reference'];
+
+        if (count($consumed) === 3) {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders']);
+
+    // --- Assert ---
+    expect($driver->acknowledgeBatches)->toContain(['warehouse-1', 'warehouse-2']);
+    expect($driver->acknowledgeBatches)->toContain(['billing-1']);
+    expect($driver->releaseBatches)->toBe([['warehouse-invalid', 'warehouse-4']]);
+    $ackedAt = array_search('acknowledgedBatch:warehouse-1,warehouse-2', $driver->events, true);
+    $releaseStartedAt = array_search('releaseBatch:warehouse-invalid,warehouse-4', $driver->events, true);
+    expect($ackedAt)->toBeInt();
+    expect($releaseStartedAt)->toBeInt();
+    expect($releaseStartedAt)->toBeGreaterThan($ackedAt);
+    expect($this->consumerFailures)->toHaveCount(1);
+    expect($this->consumerFailures[0]->getPrevious())
+        ->toBeInstanceOf(InvalidMessageEnvelopeException::class);
+});
+
+test('preserves backoff and does not release handed-off deliveries when a mid-batch failure flush also fails', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $ackFailure = new RuntimeException('Broker ack failed.');
+    $driver = new BatchingRuntimeDriver;
+    $driver->batches['warehouse-orders'] = [
+        [
+            runtimeDelivery('warehouse-1'),
+            new Delivery('{}', 'warehouse-invalid'),
+            runtimeDelivery('warehouse-3'),
+        ],
+        [
+            runtimeDelivery('warehouse-recovered'),
+        ],
+    ];
+    $driver->batchAcknowledgmentOutcomes[] = [[], $ackFailure];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumer = app(ClockedSubscriptionConsumer::class);
+    $consumer->clock = 10.0;
+    $driver->onWait = static function () use ($driver, $consumer): void {
+        if ($driver->releaseBatches !== [] && $consumer->clock < 11.0) {
+            $consumer->clock = 11.0;
+        }
+    };
+
+    $consumed = [];
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use (&$consumed, $consumer): void {
+        $reference = $event->message->payload['reference'];
+        $consumed[] = $reference;
+
+        if ($reference === 'warehouse-recovered') {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($consumed)->toBe(['warehouse-1', 'warehouse-recovered']);
+    expect($driver->releaseBatches)->toBe([['warehouse-invalid', 'warehouse-3']]);
+    expect($driver->acknowledgeBatches)->toBe([['warehouse-1'], ['warehouse-recovered']]);
+    expect($this->consumerFailures)->toHaveCount(2);
+    expect($this->consumerFailures[0]->getPrevious())
+        ->toBeInstanceOf(InvalidMessageEnvelopeException::class);
+    expect($this->consumerFailures[1]->getPrevious())->toBe($ackFailure);
+});
+
+test('finishes cleanly when a batch release fails', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $releaseFailure = new RuntimeException('Batch release failed.');
+    $driver = new BatchingRuntimeDriver;
+    $driver->batches = [
+        'warehouse-orders' => [[
+            new Delivery('{}', 'warehouse-invalid'),
+            runtimeDelivery('warehouse-tail'),
+        ]],
+        'billing-orders' => [[runtimeDelivery('billing-1')]],
+    ];
+    $driver->batchReleaseFailures[] = $releaseFailure;
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($consumer): void {
+        if ($event->message->payload['reference'] === 'billing-1') {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders']);
+
+    // --- Assert ---
+    expect($driver->acknowledgeBatches)->toBe([['billing-1']]);
+    expect($driver->releaseBatches)->toBe([['warehouse-invalid', 'warehouse-tail']]);
+    expect($this->consumerFailures)->toHaveCount(2);
+    expect($this->consumerFailures[1]->getPrevious())->toBe($releaseFailure);
+});
+
+test('flushes each delivery immediately when consuming onto the sync queue', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'sync');
+    $driver = new BatchingRuntimeDriver;
+    $driver->batchSize = 10;
+    $driver->batches['warehouse-orders'] = [[
+        runtimeDelivery('warehouse-1'),
+        runtimeDelivery('warehouse-2'),
+    ]];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($driver, $consumer): void {
+        $reference = $event->message->payload['reference'];
+        $driver->events[] = "consumed:$reference";
+
+        if (count(RecordingMessageHandler::$messages) === 2) {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($driver->acknowledgeBatches)->toBe([['warehouse-1'], ['warehouse-2']]);
+    $firstAckedAt = array_search('acknowledgedBatch:warehouse-1', $driver->events, true);
+    $secondConsumedAt = array_search('consumed:warehouse-2', $driver->events, true);
+    expect($firstAckedAt)->toBeInt();
+    expect($secondConsumedAt)->toBeInt();
+    expect($secondConsumedAt)->toBeGreaterThan($firstAckedAt);
+});
+
+test('flushes overdue pending acknowledgments and yields to consumer I/O across busy lanes', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $driver = new BatchingRuntimeDriver;
+    $driver->batchSize = 10;
+    $driver->batches = [
+        'warehouse-orders' => [[
+            runtimeDelivery('warehouse-1'),
+            runtimeDelivery('warehouse-2'),
+            runtimeDelivery('warehouse-3'),
+            runtimeDelivery('warehouse-4'),
+        ]],
+        'billing-orders' => [[
+            runtimeDelivery('billing-1'),
+            runtimeDelivery('billing-2'),
+        ]],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumer = app(ClockedSubscriptionConsumer::class);
+    $consumed = 0;
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($driver, $consumer, &$consumed): void {
+        $reference = $event->message->payload['reference'];
+        $driver->events[] = "consumed:$reference";
+        $consumed++;
+        $consumer->clock += 0.6;
+
+        if ($consumed === 6) {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders']);
+
+    // --- Assert ---
+    $overdueFlushStartedAt = array_search('acknowledgeBatch:warehouse-1,warehouse-2', $driver->events, true);
+    $overdueFlushSettledAt = array_search('acknowledgedBatch:warehouse-1,warehouse-2', $driver->events, true);
+    $thirdConsumedAt = array_search('consumed:warehouse-3', $driver->events, true);
+    $billingFirstConsumedAt = array_search('consumed:billing-1', $driver->events, true);
+    expect($driver->acknowledgeBatches)->toContain(['warehouse-1', 'warehouse-2']);
+    expect($overdueFlushStartedAt)->toBeInt();
+    expect($overdueFlushSettledAt)->toBeInt();
+    expect($thirdConsumedAt)->toBeInt();
+    expect($billingFirstConsumedAt)->toBeInt();
+    expect($overdueFlushSettledAt)->toBeLessThan($thirdConsumedAt);
+    expect($billingFirstConsumedAt)->toBeLessThan($thirdConsumedAt);
+});
+
+test('yields to consumer I/O after a slow sync handoff before starting a ready sibling lane', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'sync');
+    $driver = new BatchingRuntimeDriver;
+    $driver->deliverReceivesTogether = true;
+    $driver->batches = [
+        'warehouse-orders' => [[runtimeDelivery('warehouse-1')]],
+        'billing-orders' => [[runtimeDelivery('billing-1')]],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumer = app(ClockedSubscriptionConsumer::class);
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($driver, $consumer): void {
+        $reference = $event->message->payload['reference'];
+        $driver->events[] = "consumed:$reference";
+
+        if ($reference === 'warehouse-1') {
+            $consumer->clock += 2.0;
+        }
+
+        if ($reference === 'billing-1') {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders']);
+
+    // --- Assert ---
+    $warehouseAckedAt = array_search('acknowledgedBatch:warehouse-1', $driver->events, true);
+    $billingConsumedAt = array_search('consumed:billing-1', $driver->events, true);
+    expect($warehouseAckedAt)->toBeInt();
+    expect($billingConsumedAt)->toBeInt();
+    expect($warehouseAckedAt)->toBeLessThan($billingConsumedAt);
+});
+
+test('drains pending acknowledgments and batch-releases late arrivals during graceful shutdown', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $driver = new BatchingRuntimeDriver;
+    $driver->batches = [
+        'warehouse-orders' => [[
+            runtimeDelivery('warehouse-1'),
+            runtimeDelivery('warehouse-2'),
+        ]],
+        'billing-orders' => [[
+            runtimeDelivery('billing-late-1'),
+            runtimeDelivery('billing-late-2'),
+        ]],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumed = [];
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use (&$consumed, $consumer): void {
+        $consumed[] = $event->message->payload['reference'];
+        $consumer->stop();
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders']);
+
+    // --- Assert ---
+    expect($consumed)->toBe(['warehouse-1', 'warehouse-2']);
+    expect($driver->acknowledgeBatches)->toBe([['warehouse-1', 'warehouse-2']]);
+    expect($driver->releaseBatches)->toBe([['billing-late-1', 'billing-late-2']]);
+    expect($driver->closed)->toBeTrue();
+});
+
 /** @implements Driver<string> */
 class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
 {
@@ -992,7 +1414,7 @@ class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
     private array $receives = [];
 
     /** @var list<string|Closure> */
-    private array $operations = [];
+    protected array $operations = [];
 
     public function publish(
         string $topic,
@@ -1159,6 +1581,119 @@ class SynchronousRuntimeDriver implements CanClose, Driver
     public function close(): void
     {
         $this->closed = true;
+    }
+}
+
+/**
+ * @implements CanBatchSettlement<string>
+ */
+class BatchingRuntimeDriver extends RuntimeDriver implements CanBatchSettlement
+{
+    /** @var positive-int */
+    public int $batchSize = 10;
+
+    /** @var list<list<string>> */
+    public array $acknowledgeBatches = [];
+
+    /** @var list<list<string>> */
+    public array $releaseBatches = [];
+
+    /** @var list<array{0: list<string>, 1: ?Throwable}> */
+    public array $batchAcknowledgmentOutcomes = [];
+
+    /** @var list<Throwable> */
+    public array $batchReleaseFailures = [];
+
+    /** @var (Closure(): void)|null */
+    public ?Closure $onWait = null;
+
+    public bool $deliverReceivesTogether = false;
+
+    public function settlementBatchSize(): int
+    {
+        return $this->batchSize;
+    }
+
+    public function acknowledgeBatch(array $deliveries, Closure $settled): void
+    {
+        $receipts = array_map(
+            static fn (Delivery $delivery): string => $delivery->receipt,
+            $deliveries,
+        );
+        $this->acknowledgeBatches[] = $receipts;
+        $label = implode(',', $receipts);
+        $this->events[] = "acknowledgeBatch:$label";
+
+        $this->operations[] = function () use ($deliveries, $label, $settled): void {
+            $outcome = array_shift($this->batchAcknowledgmentOutcomes);
+
+            if ($outcome !== null) {
+                [$confirmedReceipts, $failure] = $outcome;
+                $confirmed = array_values(array_filter(
+                    $deliveries,
+                    static fn (Delivery $delivery): bool => in_array($delivery->receipt, $confirmedReceipts, true),
+                ));
+                $this->events[] = "acknowledgedBatchFailed:$label";
+                $settled($confirmed, $failure);
+
+                return;
+            }
+
+            $this->events[] = "acknowledgedBatch:$label";
+            $settled($deliveries, null);
+        };
+    }
+
+    public function releaseBatch(array $deliveries, Closure $released, Closure $fail): void
+    {
+        $receipts = array_map(
+            static fn (Delivery $delivery): string => $delivery->receipt,
+            $deliveries,
+        );
+        $this->releaseBatches[] = $receipts;
+        $label = implode(',', $receipts);
+        $this->events[] = "releaseBatch:$label";
+
+        $this->operations[] = function () use ($label, $released, $fail): void {
+            if (($failure = array_shift($this->batchReleaseFailures)) instanceof Throwable) {
+                $this->events[] = "releaseBatchFailed:$label";
+                $fail($failure);
+
+                return;
+            }
+
+            $this->events[] = "releasedBatch:$label";
+            $released();
+        };
+    }
+
+    #[Override]
+    public function waitForConsumerIo(): void
+    {
+        if ($this->onWait instanceof Closure) {
+            ($this->onWait)();
+        }
+
+        if ($this->deliverReceivesTogether && isset($this->operations[0]) && is_string($this->operations[0])) {
+            while (isset($this->operations[0]) && is_string($this->operations[0])) {
+                parent::waitForConsumerIo();
+            }
+
+            return;
+        }
+
+        parent::waitForConsumerIo();
+    }
+}
+
+class ClockedSubscriptionConsumer extends SubscriptionConsumer
+{
+    public float $clock = 0.0;
+
+    #[Override]
+    protected function now(): float
+    {
+        return $this->clock;
     }
 }
 

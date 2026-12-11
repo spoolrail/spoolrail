@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\Log;
 use JsonException;
 use LogicException;
 use PDO;
+use Spoolrail\Spoolrail\Contracts\CanBatchSettlement;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
@@ -27,6 +28,8 @@ use Throwable;
 
 class SubscriptionConsumer
 {
+    private const float MAX_PENDING_ACKNOWLEDGMENT_AGE_SECONDS = 1.0;
+
     private bool $stopping = false;
 
     private int $nextLaneIndex = 0;
@@ -60,7 +63,10 @@ class SubscriptionConsumer
                 $driverName,
                 $connectionName,
                 $lanes,
+                $now,
             );
+            $afterHandoff = $handoffAttempted ? $this->now() : $now;
+            $acknowledgmentsFlushed = $this->flushAcknowledgments($driver, $lanes, $afterHandoff);
             $releasesStarted = $this->startReleases($driver, $lanes);
 
             if ($this->shouldStop($lanes, $stopWhenIdle)) {
@@ -68,10 +74,12 @@ class SubscriptionConsumer
 
                 return;
             }
-            if ($handoffAttempted) {
+            if ($this->hasOverdueAcknowledgmentInFlight($lanes, $afterHandoff)) {
+                $this->waitForProgress($driver, $idleWaitMilliseconds);
+
                 continue;
             }
-            if ($releasesStarted) {
+            if ($handoffAttempted || $acknowledgmentsFlushed || $releasesStarted) {
                 continue;
             }
 
@@ -192,6 +200,7 @@ class SubscriptionConsumer
         string $driverName,
         string $connectionName,
         array $lanes,
+        float $now,
     ): bool {
         $lane = $this->nextReadyLane($lanes);
 
@@ -206,6 +215,12 @@ class SubscriptionConsumer
         } catch (Throwable $exception) {
             $lane->failedBeforeAcknowledgment($this->now());
             $this->report($lane, $exception);
+
+            return true;
+        }
+
+        if ($driver instanceof CanBatchSettlement) {
+            $lane->queueAcknowledgment($delivery, $discarded, $now);
 
             return true;
         }
@@ -226,6 +241,93 @@ class SubscriptionConsumer
         );
 
         return true;
+    }
+
+    /**
+     * @param  Driver<covariant mixed>  $driver
+     * @param  list<SubscriptionLane>  $lanes
+     */
+    private function flushAcknowledgments(Driver $driver, array $lanes, float $now): bool
+    {
+        if (! $driver instanceof CanBatchSettlement) {
+            return false;
+        }
+
+        $batchSize = $driver->settlementBatchSize();
+        $progressed = false;
+
+        foreach ($lanes as $lane) {
+            if (! $lane->shouldFlushAcknowledgments(
+                $batchSize,
+                $now,
+                self::MAX_PENDING_ACKNOWLEDGMENT_AGE_SECONDS,
+            )) {
+                continue;
+            }
+
+            $progressed = true;
+            $entries = $lane->beginAcknowledgmentFlush();
+            $deliveries = array_column($entries, 'delivery');
+
+            $driver->acknowledgeBatch(
+                $deliveries,
+                function (array $acknowledged, ?Throwable $failure) use ($lane, $entries): void {
+                    if ($failure instanceof Throwable) {
+                        $lane->batchAcknowledgmentFailed($this->now());
+                        $this->reportBatchDiscards($lane, $entries, $acknowledged);
+                        $this->report($lane, $failure);
+
+                        return;
+                    }
+
+                    $lane->batchAcknowledged();
+                    $this->reportBatchDiscards($lane, $entries, $acknowledged);
+                },
+            );
+        }
+
+        return $progressed;
+    }
+
+    /**
+     * @param  list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageEnvelopeException}>  $entries
+     * @param  list<Delivery<mixed>>  $acknowledged
+     */
+    private function reportBatchDiscards(
+        SubscriptionLane $lane,
+        array $entries,
+        array $acknowledged,
+    ): void {
+        if ($acknowledged === []) {
+            return;
+        }
+
+        $acknowledgedIds = [];
+
+        foreach ($acknowledged as $delivery) {
+            $acknowledgedIds[spl_object_id($delivery)] = true;
+        }
+
+        foreach ($entries as $entry) {
+            if (
+                $entry['discarded'] instanceof InvalidMessageEnvelopeException
+                && isset($acknowledgedIds[spl_object_id($entry['delivery'])])
+            ) {
+                $this->reportDiscard($lane, $entry['delivery'], $entry['discarded']);
+            }
+        }
+    }
+
+    /** @param  list<SubscriptionLane>  $lanes */
+    private function hasOverdueAcknowledgmentInFlight(array $lanes, float $now): bool
+    {
+        return array_any(
+            $lanes,
+            static fn (SubscriptionLane $lane): bool => $lane->isAcknowledgmentInFlightOverdue(
+                $now,
+                self::MAX_PENDING_ACKNOWLEDGMENT_AGE_SECONDS,
+            ),
+        );
     }
 
     /** @param list<SubscriptionLane> $lanes */
@@ -261,14 +363,19 @@ class SubscriptionConsumer
             }
 
             $progressed = true;
-            $driver->release(
-                $lane->beginRelease(),
-                fn () => $lane->finishRelease(),
-                function (Throwable $exception) use ($lane): void {
-                    $lane->finishRelease();
-                    $this->report($lane, $exception);
-                },
-            );
+            $released = fn () => $lane->finishRelease();
+            $fail = function (Throwable $exception) use ($lane): void {
+                $lane->finishRelease();
+                $this->report($lane, $exception);
+            };
+
+            if ($driver instanceof CanBatchSettlement) {
+                $driver->releaseBatch($lane->beginBatchRelease(), $released, $fail);
+
+                continue;
+            }
+
+            $driver->release($lane->beginRelease(), $released, $fail);
         }
 
         return $progressed;

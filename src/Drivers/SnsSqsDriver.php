@@ -12,8 +12,10 @@ use Aws\Sqs\SqsClient;
 use Carbon\CarbonImmutable;
 use Closure;
 use GuzzleHttp\Handler\CurlMultiHandler;
+use GuzzleHttp\Promise\PromiseInterface;
 use InvalidArgumentException;
 use Ramsey\Uuid\Uuid;
+use Spoolrail\Spoolrail\Contracts\CanBatchSettlement;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
@@ -23,6 +25,7 @@ use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\SnsSqs\ConnectionConfig;
+use Spoolrail\Spoolrail\SnsSqs\PendingBatchSettlement;
 use Spoolrail\Spoolrail\SnsSqs\Receipt;
 use Spoolrail\Spoolrail\SnsSqs\ResourceName;
 use Spoolrail\Spoolrail\Subscriptions\GuzzleConsumerReactor;
@@ -32,14 +35,34 @@ use Throwable;
 use UnexpectedValueException;
 
 /**
+ * @implements CanBatchSettlement<Receipt>
  * @implements Driver<Receipt>
  */
-class SnsSqsDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo, Driver
+class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, CanWaitForConsumerIo, Driver
 {
     private const string DEFAULT_MESSAGE_GROUP = 'spoolrail';
 
+    private const int MAX_SETTLEMENT_BATCH_SIZE = 10;
+
+    private const int MAX_PARTIAL_FAILURE_RETRIES = 2;
+
+    private const float PARTIAL_FAILURE_BASE_DELAY_SECONDS = 0.05;
+
     /** @var array<string, string> */
     private array $queueUrls = [];
+
+    /**
+     * @var list<array{
+     *     due_at: float,
+     *     queue_url: string,
+     *     deliveries: non-empty-list<Delivery<Receipt>>,
+     *     operation: string,
+     *     send: Closure(string, non-empty-list<Delivery<Receipt>>): PromiseInterface,
+     *     settlement: PendingBatchSettlement,
+     *     attempt: int,
+     * }>
+     */
+    private array $settlementRetries = [];
 
     private GuzzleConsumerReactor $consumerReactor;
 
@@ -205,14 +228,65 @@ class SnsSqsDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
         );
     }
 
+    /** @return positive-int */
+    public function settlementBatchSize(): int
+    {
+        return self::MAX_SETTLEMENT_BATCH_SIZE;
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  Closure(list<Delivery<Receipt>>, ?Throwable): void  $settled
+     */
+    public function acknowledgeBatch(
+        array $deliveries,
+        Closure $settled,
+    ): void {
+        $this->settleBatch(
+            $deliveries,
+            'DeleteMessageBatch',
+            $this->deleteBatchChunk(...),
+            $settled,
+        );
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  Closure(): void  $released
+     * @param  Closure(Throwable): void  $fail
+     */
+    public function releaseBatch(
+        array $deliveries,
+        Closure $released,
+        Closure $fail,
+    ): void {
+        $this->settleBatch(
+            $deliveries,
+            'ChangeMessageVisibilityBatch',
+            $this->releaseBatchChunk(...),
+            static function (array $settled, ?Throwable $failure) use ($released, $fail): void {
+                if ($failure instanceof Throwable) {
+                    $fail($failure);
+
+                    return;
+                }
+
+                $released();
+            },
+        );
+    }
+
     public function waitForConsumerIo(): void
     {
-        $this->consumerReactor->wait();
+        $this->startDueSettlementRetries();
+        $this->consumerReactor->wait($this->nextSettlementRetryDelayMicroseconds());
+        $this->startDueSettlementRetries();
     }
 
     public function close(): void
     {
         $this->consumerReactor->cancelPending();
+        $this->settlementRetries = [];
     }
 
     /**
@@ -464,5 +538,360 @@ class SnsSqsDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo,
         }
 
         return $headers;
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  Closure(string, non-empty-list<Delivery<Receipt>>): PromiseInterface  $sendChunk
+     * @param  Closure(list<Delivery<Receipt>>, ?Throwable): void  $complete
+     */
+    private function settleBatch(
+        array $deliveries,
+        string $operation,
+        Closure $sendChunk,
+        Closure $complete,
+    ): void {
+        $chunks = $this->settlementChunks($deliveries);
+        $settlement = new PendingBatchSettlement(count($chunks), $complete);
+
+        foreach ($chunks as $chunk) {
+            $this->sendSettlementChunk(
+                $chunk['queue_url'],
+                $chunk['deliveries'],
+                $operation,
+                $sendChunk,
+                $settlement,
+                attempt: 0,
+            );
+        }
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @return non-empty-list<array{queue_url: string, deliveries: non-empty-list<Delivery<Receipt>>}>
+     */
+    private function settlementChunks(array $deliveries): array
+    {
+        /** @var array<string, non-empty-list<Delivery<Receipt>>> $grouped */
+        $grouped = [];
+
+        foreach ($deliveries as $delivery) {
+            $grouped[$delivery->receipt->queueUrl][] = $delivery;
+        }
+
+        $chunks = [];
+
+        foreach ($grouped as $queueUrl => $group) {
+            foreach (array_chunk($group, self::MAX_SETTLEMENT_BATCH_SIZE) as $chunk) {
+                $chunks[] = [
+                    'queue_url' => $queueUrl,
+                    'deliveries' => $chunk,
+                ];
+            }
+        }
+
+        /** @var non-empty-list<array{queue_url: string, deliveries: non-empty-list<Delivery<Receipt>>}> $chunks */
+        return $chunks;
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  Closure(string, non-empty-list<Delivery<Receipt>>): PromiseInterface  $sendChunk
+     */
+    private function sendSettlementChunk(
+        string $queueUrl,
+        array $deliveries,
+        string $operation,
+        Closure $sendChunk,
+        PendingBatchSettlement $settlement,
+        int $attempt,
+    ): void {
+        try {
+            $promise = $sendChunk($queueUrl, $deliveries);
+        } catch (Throwable $exception) {
+            $settlement->recordFailure(ConsumptionException::settlementFailed($exception));
+            $settlement->finishChunk();
+
+            return;
+        }
+
+        $this->consumerReactor->track(
+            $promise,
+            function (ResultInterface $result) use (
+                $queueUrl,
+                $deliveries,
+                $operation,
+                $sendChunk,
+                $settlement,
+                $attempt,
+            ): void {
+                $this->handleSettlementChunkResult(
+                    $result,
+                    $queueUrl,
+                    $deliveries,
+                    $operation,
+                    $sendChunk,
+                    $settlement,
+                    $attempt,
+                );
+            },
+            function (Throwable $exception) use ($settlement): void {
+                $settlement->recordFailure(ConsumptionException::settlementFailed($exception));
+                $settlement->finishChunk();
+            },
+        );
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  Closure(string, non-empty-list<Delivery<Receipt>>): PromiseInterface  $sendChunk
+     */
+    private function handleSettlementChunkResult(
+        ResultInterface $result,
+        string $queueUrl,
+        array $deliveries,
+        string $operation,
+        Closure $sendChunk,
+        PendingBatchSettlement $settlement,
+        int $attempt,
+    ): void {
+        $outcome = $this->parseSettlementChunkResult($result, $deliveries, $operation, $attempt);
+
+        if ($outcome['settled'] !== []) {
+            $settlement->recordSettled($outcome['settled']);
+        }
+
+        if ($outcome['failure'] instanceof Throwable) {
+            $settlement->recordFailure($outcome['failure']);
+        }
+
+        if ($outcome['retryable'] !== []) {
+            $settlement->startRetry();
+            $this->scheduleSettlementRetry(
+                $queueUrl,
+                $outcome['retryable'],
+                $operation,
+                $sendChunk,
+                $settlement,
+                $attempt,
+            );
+        }
+
+        $settlement->finishChunk();
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @return array{
+     *     settled: list<Delivery<Receipt>>,
+     *     retryable: list<Delivery<Receipt>>,
+     *     failure: ?ConsumptionException,
+     * }
+     */
+    private function parseSettlementChunkResult(
+        ResultInterface $result,
+        array $deliveries,
+        string $operation,
+        int $attempt,
+    ): array {
+        $handled = [];
+        $settled = [];
+        $retryable = [];
+        $failure = null;
+
+        foreach ($this->arrayList($result->get('Successful')) as $entry) {
+            $index = $this->batchEntryIndex($entry['Id'] ?? null, $deliveries);
+
+            if ($index === null || isset($handled[$index])) {
+                continue;
+            }
+
+            $handled[$index] = true;
+            $settled[] = $deliveries[$index];
+        }
+
+        foreach ($this->arrayList($result->get('Failed')) as $entry) {
+            $index = $this->batchEntryIndex($entry['Id'] ?? null, $deliveries);
+
+            if ($index === null || isset($handled[$index])) {
+                continue;
+            }
+
+            $handled[$index] = true;
+
+            if (($entry['SenderFault'] ?? true) === false && $attempt < self::MAX_PARTIAL_FAILURE_RETRIES) {
+                $retryable[] = $deliveries[$index];
+
+                continue;
+            }
+
+            $failure ??= $this->batchEntryFailure($operation, $entry);
+        }
+
+        if (count($handled) < count($deliveries)) {
+            $failure ??= ConsumptionException::settlementFailed(
+                new UnexpectedValueException("SQS $operation did not report the outcome of every delivery."),
+            );
+        }
+
+        return [
+            'settled' => $settled,
+            'retryable' => $retryable,
+            'failure' => $failure,
+        ];
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     */
+    private function deleteBatchChunk(string $queueUrl, array $deliveries): PromiseInterface
+    {
+        $entries = [];
+
+        foreach ($deliveries as $index => $delivery) {
+            $entries[] = [
+                'Id' => (string) $index,
+                'ReceiptHandle' => $delivery->receipt->handle,
+            ];
+        }
+
+        return $this->sqs->deleteMessageBatchAsync([
+            'QueueUrl' => $queueUrl,
+            'Entries' => $entries,
+        ]);
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     */
+    private function releaseBatchChunk(string $queueUrl, array $deliveries): PromiseInterface
+    {
+        $entries = [];
+
+        foreach ($deliveries as $index => $delivery) {
+            $entries[] = [
+                'Id' => (string) $index,
+                'ReceiptHandle' => $delivery->receipt->handle,
+                'VisibilityTimeout' => 0,
+            ];
+        }
+
+        return $this->sqs->changeMessageVisibilityBatchAsync([
+            'QueueUrl' => $queueUrl,
+            'Entries' => $entries,
+        ]);
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  Closure(string, non-empty-list<Delivery<Receipt>>): PromiseInterface  $sendChunk
+     */
+    private function scheduleSettlementRetry(
+        string $queueUrl,
+        array $deliveries,
+        string $operation,
+        Closure $sendChunk,
+        PendingBatchSettlement $settlement,
+        int $attempt,
+    ): void {
+        $delay = self::PARTIAL_FAILURE_BASE_DELAY_SECONDS * (2 ** $attempt);
+
+        $this->settlementRetries[] = [
+            'due_at' => $this->now() + $delay,
+            'queue_url' => $queueUrl,
+            'deliveries' => $deliveries,
+            'operation' => $operation,
+            'send' => $sendChunk,
+            'settlement' => $settlement,
+            'attempt' => $attempt + 1,
+        ];
+    }
+
+    private function startDueSettlementRetries(): void
+    {
+        if ($this->settlementRetries === []) {
+            return;
+        }
+
+        $now = $this->now();
+        $retries = $this->settlementRetries;
+        $this->settlementRetries = [];
+
+        foreach ($retries as $retry) {
+            if ($retry['due_at'] > $now) {
+                $this->settlementRetries[] = $retry;
+
+                continue;
+            }
+
+            $this->sendSettlementChunk(
+                $retry['queue_url'],
+                $retry['deliveries'],
+                $retry['operation'],
+                $retry['send'],
+                $retry['settlement'],
+                $retry['attempt'],
+            );
+        }
+    }
+
+    private function nextSettlementRetryDelayMicroseconds(): ?int
+    {
+        if ($this->settlementRetries === []) {
+            return null;
+        }
+
+        $dueAt = min(array_column($this->settlementRetries, 'due_at'));
+
+        return (int) max(0, ($dueAt - $this->now()) * 1_000_000);
+    }
+
+    /**
+     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     */
+    private function batchEntryIndex(mixed $id, array $deliveries): ?int
+    {
+        if (! is_string($id) || ! ctype_digit($id)) {
+            return null;
+        }
+
+        $index = (int) $id;
+
+        if ((string) $index !== $id || ! array_key_exists($index, $deliveries)) {
+            return null;
+        }
+
+        return $index;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $entry
+     */
+    private function batchEntryFailure(string $operation, array $entry): ConsumptionException
+    {
+        $code = $this->optionalString($entry, 'Code') ?? 'UnknownError';
+        $message = $this->optionalString($entry, 'Message');
+        $details = $message !== null && $message !== ''
+            ? "SQS $operation failed with [$code]: $message"
+            : "SQS $operation failed with [$code].";
+
+        return ConsumptionException::settlementFailed(new UnexpectedValueException($details));
+    }
+
+    /**
+     * @return list<array<array-key, mixed>>
+     */
+    private function arrayList(mixed $value): array
+    {
+        if (! is_array($value)) {
+            return [];
+        }
+
+        return array_values(array_filter($value, is_array(...)));
+    }
+
+    protected function now(): float
+    {
+        return microtime(true);
     }
 }

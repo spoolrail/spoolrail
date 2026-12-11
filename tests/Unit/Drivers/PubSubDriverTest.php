@@ -14,6 +14,7 @@ use GuzzleHttp\Handler\CurlMultiHandler;
 use GuzzleHttp\Handler\MockHandler as GuzzleMockHandler;
 use GuzzleHttp\Promise\RejectedPromise;
 use GuzzleHttp\Psr7\Response;
+use Psr\Http\Message\RequestInterface;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Drivers\PubSubDriver;
@@ -22,6 +23,7 @@ use Spoolrail\Spoolrail\Enums\PublicationOutcome;
 use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\PubSub\ConnectionConfig;
+use Spoolrail\Spoolrail\PubSub\Receipt;
 use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
 
 test('reports an explicit Pub/Sub refusal as rejected', function (): void {
@@ -551,6 +553,414 @@ test('releases a Pub/Sub delivery through its acknowledgment deadline', function
         ->toContain('"ackIds":["ack-id"]');
 });
 
+test('acknowledges a batch of Pub/Sub deliveries in one request', function (): void {
+    // --- Arrange ---
+    $requests = [];
+    $handler = new GuzzleMockHandler([
+        pubSubPullResponse(3),
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+    ]);
+    $driver = pubSubDriver(subscriberHandler: $handler, receiveBatchSize: 3);
+    $deliveries = [];
+    $driver->receive('warehouse-orders', function (array $received) use (&$deliveries): void {
+        $deliveries = $received;
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $calls = 0;
+    $settled = [];
+    $failure = null;
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
+            $calls++;
+            $settled = $confirmed;
+            $failure = $error;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($driver->settlementBatchSize())->toBe(100);
+    expect($calls)->toBe(1);
+    expect($failure)->toBeNull();
+    expect($settled)->toBe($deliveries);
+    expect($requests)->toHaveCount(1);
+    expect((string) $requests[0]->getUri())->toContain(':acknowledge');
+    expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR))
+        ->toBe([
+            'subscription' => 'projects/spoolrail/subscriptions/warehouse-warehouse-orders',
+            'ackIds' => ['ack-id', 'ack-id-2', 'ack-id-3'],
+        ]);
+});
+
+test('chunks batched acknowledgments to stay within the Pub/Sub request byte budget', function (): void {
+    // --- Arrange ---
+    $requests = [];
+    $recordOk = static function (RequestInterface $request) use (&$requests): Response {
+        $requests[] = $request;
+
+        return new Response(200, ['Content-Type' => 'application/json'], '{}');
+    };
+    $handler = new GuzzleMockHandler([$recordOk, $recordOk]);
+    $driver = pubSubDriver(subscriberHandler: $handler);
+    $subscriptionPath = 'projects/spoolrail/subscriptions/warehouse-warehouse-orders';
+    $ackOne = 'a'.str_repeat('1', 150_000);
+    $ackTwo = 'b'.str_repeat('2', 150_000);
+    $ackThree = 'c'.str_repeat('3', 150_000);
+    $deliveries = [
+        pubSubDelivery($subscriptionPath, $ackOne, 100.0),
+        pubSubDelivery($subscriptionPath, $ackTwo, 100.0),
+        pubSubDelivery($subscriptionPath, $ackThree, 100.0),
+    ];
+
+    // --- Act ---
+    $calls = 0;
+    $settled = [];
+    $failure = null;
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
+            $calls++;
+            $settled = $confirmed;
+            $failure = $error;
+        },
+    );
+    for ($tick = 0; $tick < 5 && $calls === 0; $tick++) {
+        $driver->waitForConsumerIo();
+    }
+
+    // --- Assert ---
+    expect($calls)->toBe(1);
+    expect($failure)->toBeNull();
+    expect($settled)->toBe($deliveries);
+    expect($requests)->toHaveCount(2);
+    expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
+        ->toBe([$ackOne, $ackTwo]);
+    expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
+        ->toBe([$ackThree]);
+});
+
+test('retries only transiently failed ack IDs from an exactly-once partial failure and settles absent IDs', function (): void {
+    // --- Arrange ---
+    $requests = [];
+    $handler = new GuzzleMockHandler([
+        pubSubPullResponse(3),
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return pubSubExactlyOnceAckIdFailureResponse([
+                'ack-id-2' => 'TRANSIENT_FAILURE_INTERNAL',
+            ]);
+        },
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+    ]);
+    $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10);
+    $driver->now = 100.0;
+    $deliveries = [];
+    $driver->receive('warehouse-orders', function (array $received) use (&$deliveries): void {
+        $deliveries = $received;
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $calls = 0;
+    $settled = [];
+    $failure = null;
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
+            $calls++;
+            $settled = $confirmed;
+            $failure = $error;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($calls)->toBe(0);
+    expect($requests)->toHaveCount(1);
+
+    $driver->now = 101.0;
+    $driver->waitForConsumerIo();
+
+    expect($calls)->toBe(1);
+    expect($failure)->toBeNull();
+    expect($settled)->toBe([$deliveries[0], $deliveries[2], $deliveries[1]]);
+    expect($requests)->toHaveCount(2);
+    expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
+        ->toBe(['ack-id-2']);
+    $driver->close();
+});
+
+test('reports confirmed deliveries alongside failure when an exactly-once batch mixes settled, transient, and permanent outcomes', function (): void {
+    // --- Arrange ---
+    $requests = [];
+    $handler = new GuzzleMockHandler([
+        pubSubPullResponse(3),
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return pubSubExactlyOnceAckIdFailureResponse([
+                'ack-id-2' => 'TRANSIENT_FAILURE_INTERNAL',
+                'ack-id-3' => 'PERMANENT_FAILURE_INVALID_ACK_ID',
+            ]);
+        },
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+    ]);
+    $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10);
+    $driver->now = 100.0;
+    $deliveries = [];
+    $driver->receive('warehouse-orders', function (array $received) use (&$deliveries): void {
+        $deliveries = $received;
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $calls = 0;
+    $settled = [];
+    $failure = null;
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
+            $calls++;
+            $settled = $confirmed;
+            $failure = $error;
+        },
+    );
+    $driver->waitForConsumerIo();
+    $driver->now = 101.0;
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($calls)->toBe(1);
+    expect($settled)->toBe([$deliveries[0], $deliveries[1]]);
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($failure->getPrevious()?->getCode())->toBe(Code::INVALID_ARGUMENT);
+    expect($requests)->toHaveCount(2);
+    expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
+        ->toBe(['ack-id-2']);
+    $driver->close();
+});
+
+test('stops retrying a transient exactly-once per-ack-ID failure that exceeds the acknowledgment deadline', function (): void {
+    // --- Arrange ---
+    $requests = [];
+    $handler = new GuzzleMockHandler([
+        pubSubPullResponse(2),
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return pubSubExactlyOnceAckIdFailureResponse([
+                'ack-id-2' => 'TRANSIENT_FAILURE_INTERNAL',
+            ]);
+        },
+    ]);
+    $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10);
+    $driver->now = 100.0;
+    $deliveries = [];
+    $driver->receive('warehouse-orders', function (array $received) use (&$deliveries): void {
+        $deliveries = $received;
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $calls = 0;
+    $settled = [];
+    $failure = null;
+    $driver->now = 109.0;
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
+            $calls++;
+            $settled = $confirmed;
+            $failure = $error;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($calls)->toBe(1);
+    expect($settled)->toBe([$deliveries[0]]);
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($requests)->toHaveCount(1);
+    $driver->close();
+});
+
+test('retries only deliveries within their acknowledgment deadline budget after a transient batch RPC error', function (): void {
+    // --- Arrange ---
+    $requests = [];
+    $handler = new GuzzleMockHandler([
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(503, ['Content-Type' => 'application/json'], json_encode([
+                'error' => [
+                    'code' => 503,
+                    'message' => 'Pub/Sub is temporarily unavailable.',
+                    'status' => 'UNAVAILABLE',
+                ],
+            ], JSON_THROW_ON_ERROR));
+        },
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+    ]);
+    $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10);
+    $subscriptionPath = 'projects/spoolrail/subscriptions/warehouse-warehouse-orders';
+    $expiredDelivery = pubSubDelivery($subscriptionPath, 'ack-expired', 100.0);
+    $freshDelivery = pubSubDelivery($subscriptionPath, 'ack-fresh', 105.0);
+
+    // --- Act ---
+    $calls = 0;
+    $settled = [];
+    $failure = null;
+    $driver->now = 109.0;
+    $driver->acknowledgeBatch(
+        [$expiredDelivery, $freshDelivery],
+        function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
+            $calls++;
+            $settled = $confirmed;
+            $failure = $error;
+        },
+    );
+    $driver->waitForConsumerIo();
+    $driver->now = 110.0;
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($calls)->toBe(1);
+    expect($settled)->toBe([$freshDelivery]);
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($failure->getPrevious()?->getCode())->toBe(Code::UNAVAILABLE);
+    expect($requests)->toHaveCount(2);
+    expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
+        ->toBe(['ack-fresh']);
+    $driver->close();
+});
+
+test('releases a batch of Pub/Sub deliveries in one modifyAckDeadline request', function (): void {
+    // --- Arrange ---
+    $requests = [];
+    $handler = new GuzzleMockHandler([
+        pubSubPullResponse(3),
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+    ]);
+    $driver = pubSubDriver(subscriberHandler: $handler, receiveBatchSize: 3);
+    $deliveries = [];
+    $driver->receive('warehouse-orders', function (array $received) use (&$deliveries): void {
+        $deliveries = $received;
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $releasedCalls = 0;
+    $failure = null;
+    $driver->releaseBatch(
+        $deliveries,
+        function () use (&$releasedCalls): void {
+            $releasedCalls++;
+        },
+        function (Throwable $exception) use (&$failure): void {
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($releasedCalls)->toBe(1);
+    expect($failure)->toBeNull();
+    expect($requests)->toHaveCount(1);
+    expect((string) $requests[0]->getUri())->toContain(':modifyAckDeadline');
+    expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR))
+        ->toBe([
+            'subscription' => 'projects/spoolrail/subscriptions/warehouse-warehouse-orders',
+            'ackIds' => ['ack-id', 'ack-id-2', 'ack-id-3'],
+        ]);
+});
+
+test('chunks batched releases within the Pub/Sub request byte budget and reports failures once', function (): void {
+    // --- Arrange ---
+    $requests = [];
+    $handler = new GuzzleMockHandler([
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(503, ['Content-Type' => 'application/json'], json_encode([
+                'error' => [
+                    'code' => 503,
+                    'message' => 'Pub/Sub is temporarily unavailable.',
+                    'status' => 'UNAVAILABLE',
+                ],
+            ], JSON_THROW_ON_ERROR));
+        },
+    ]);
+    $driver = pubSubDriver(subscriberHandler: $handler);
+    $subscriptionPath = 'projects/spoolrail/subscriptions/warehouse-warehouse-orders';
+    $ackOne = 'a'.str_repeat('1', 150_000);
+    $ackTwo = 'b'.str_repeat('2', 150_000);
+    $ackThree = 'c'.str_repeat('3', 150_000);
+    $deliveries = [
+        pubSubDelivery($subscriptionPath, $ackOne, 100.0),
+        pubSubDelivery($subscriptionPath, $ackTwo, 100.0),
+        pubSubDelivery($subscriptionPath, $ackThree, 100.0),
+    ];
+
+    // --- Act ---
+    $releasedCalls = 0;
+    $failures = [];
+    $driver->releaseBatch(
+        $deliveries,
+        function () use (&$releasedCalls): void {
+            $releasedCalls++;
+        },
+        function (Throwable $exception) use (&$failures): void {
+            $failures[] = $exception;
+        },
+    );
+    for ($tick = 0; $tick < 5 && $failures === []; $tick++) {
+        $driver->waitForConsumerIo();
+    }
+
+    // --- Assert ---
+    expect($releasedCalls)->toBe(0);
+    expect($failures)->toHaveCount(1);
+    expect($failures[0])->toBeInstanceOf(ConsumptionException::class);
+    expect($failures[0]->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($requests)->toHaveCount(2);
+    expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
+        ->toBe([$ackOne, $ackTwo]);
+    expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
+        ->toBe([$ackThree]);
+});
+
 function pubSubDriver(
     ?PubSubClient $publisher = null,
     ?GuzzleMockHandler $subscriberHandler = null,
@@ -644,5 +1054,35 @@ function pubSubPullResponse(int $messages = 2): Response
 
     return new Response(200, ['Content-Type' => 'application/json'], json_encode([
         'receivedMessages' => $received,
+    ], JSON_THROW_ON_ERROR));
+}
+
+/** @return Delivery<Receipt> */
+function pubSubDelivery(
+    string $subscriptionPath,
+    string $ackId,
+    float $receivedAt,
+): Delivery {
+    return new Delivery(
+        body: pubSubMessageBody(),
+        receipt: new Receipt($subscriptionPath, $ackId, $receivedAt),
+    );
+}
+
+/** @param array<string, string> $metadata */
+function pubSubExactlyOnceAckIdFailureResponse(array $metadata): Response
+{
+    return new Response(400, ['Content-Type' => 'application/json'], json_encode([
+        'error' => [
+            'code' => 400,
+            'message' => 'Some acknowledgment IDs failed.',
+            'status' => 'INVALID_ARGUMENT',
+            'details' => [[
+                '@type' => 'type.googleapis.com/google.rpc.ErrorInfo',
+                'reason' => 'EXACTLY_ONCE_ACKID_FAILURE',
+                'domain' => 'pubsub.googleapis.com',
+                'metadata' => $metadata,
+            ]],
+        ],
     ], JSON_THROW_ON_ERROR));
 }

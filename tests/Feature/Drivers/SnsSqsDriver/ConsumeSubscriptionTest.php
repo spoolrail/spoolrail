@@ -91,3 +91,41 @@ test('queues two SQS subscriptions through the database queue in one shared runt
     expect(DB::connection('testing')->table('jobs')->count())->toBe(2);
     expect($subscriptions)->toBe(['billing-orders', 'warehouse-orders']);
 });
+
+test('consumes a multi-message FIFO SQS batch in order through batched settlement', function (): void {
+    // --- Arrange ---
+    RecordingMessageHandler::reset();
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('snssqs');
+    $this->artisan('spoolrail:ensure-topology')->run();
+    $connection = Spoolrail::connection('snssqs');
+    $publishedIds = [];
+
+    foreach (['A-1', 'A-2', 'A-3', 'A-4'] as $reference) {
+        $publishedIds[] = $connection->publish(
+            'orders',
+            Message::make('order.created', ['reference' => $reference]),
+            orderingKey: 'order:42',
+        )->id;
+    }
+
+    $consumer = app(SubscriptionConsumer::class);
+    $queuedIds = [];
+    Event::listen(JobQueued::class, static function (JobQueued $event) use ($consumer, &$queuedIds): void {
+        if ($event->job instanceof HandleMessageJob) {
+            $queuedIds[] = $event->job->message->id;
+        }
+
+        if (count($queuedIds) === 4) {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($this->consumerFailures)->toBe([]);
+    expect($queuedIds)->toBe($publishedIds);
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(4);
+});
