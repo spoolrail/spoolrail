@@ -44,7 +44,7 @@ test('plans formerly valid prefix cleanup without deleting before application', 
     $topology->expects('undeclaredSubscriptionResourceNames')
         ->once()
         ->with([], $formerPrefix)
-        ->andReturn(["$formerPrefix-orders"]);
+        ->andReturn(["$formerPrefix--orders"]);
     $topology->shouldNotReceive('deleteSubscription');
 
     $connection = Mockery::mock(Connection::class);
@@ -62,7 +62,7 @@ test('plans formerly valid prefix cleanup without deleting before application', 
 
     // --- Assert ---
     expect($pruningPlan->ownershipPrefix)->toBe($formerPrefix);
-    expect($pruningPlan->resourceNames)->toBe(["$formerPrefix-orders"]);
+    expect($pruningPlan->resourceNames)->toBe(["$formerPrefix--orders"]);
 });
 
 test('refuses to discover undeclared resources when the selected connection has no declarations', function (): void {

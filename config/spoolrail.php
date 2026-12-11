@@ -23,7 +23,7 @@ return [
     |--------------------------------------------------------------------------
     |
     | This prefix namespaces receive-side resources owned by this application.
-    | Before consuming or managing subscriptions, choose up to 24 characters
+    | Before consuming or managing subscriptions, choose up to 23 characters
     | from the application's durable identity. It is recommended to keep this
     | value independent of APP_NAME because changing it requires migrating
     | subscriptions.

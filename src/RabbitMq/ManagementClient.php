@@ -77,7 +77,7 @@ class ManagementClient
                 'queues/'.$this->virtualHostSegment(),
                 $operation,
                 query: [
-                    'name' => '^'.preg_quote("$ownershipPrefix-", '/'),
+                    'name' => '^'.preg_quote("$ownershipPrefix--", '/'),
                     'use_regex' => 'true',
                     'pagination' => 'true',
                     'page' => (string) $page,

@@ -49,7 +49,7 @@ test('plans before creating high-throughput FIFO resources and a raw fanout rout
             $sqsCommands[] = [$command->getName(), $command->toArray()];
 
             return new Result([
-                'QueueUrl' => 'http://localhost:4566/123456789012/application-a-warehouse.fifo',
+                'QueueUrl' => 'http://localhost:4566/123456789012/application-a--warehouse.fifo',
             ]);
         },
     ]);
@@ -80,7 +80,7 @@ test('plans before creating high-throughput FIFO resources and a raw fanout rout
         'FifoThroughputScope' => 'MessageGroup',
     ]);
     expect($sqsCommands[0][0])->toBe('CreateQueue');
-    expect($sqsCommands[0][1]['QueueName'])->toBe('application-a-warehouse.fifo');
+    expect($sqsCommands[0][1]['QueueName'])->toBe('application-a--warehouse.fifo');
     expect($sqsCommands[0][1]['Attributes'])->toMatchArray([
         'FifoQueue' => 'true',
         'DeduplicationScope' => 'messageGroup',
@@ -91,7 +91,7 @@ test('plans before creating high-throughput FIFO resources and a raw fanout rout
     expect($snsCommands[1][1])->toMatchArray([
         'TopicArn' => 'arn:aws:sns:us-east-1:123456789012:orders.fifo',
         'Protocol' => 'sqs',
-        'Endpoint' => 'arn:aws:sqs:us-east-1:123456789012:application-a-warehouse.fifo',
+        'Endpoint' => 'arn:aws:sqs:us-east-1:123456789012:application-a--warehouse.fifo',
         'Attributes' => ['RawMessageDelivery' => 'true'],
         'ReturnSubscriptionArn' => true,
     ]);
@@ -104,7 +104,7 @@ test('plans before creating high-throughput FIFO resources and a raw fanout rout
     expect($policy['Statement'][0])->toMatchArray([
         'Sid' => 'SpoolrailSnsPublish',
         'Action' => 'sqs:SendMessage',
-        'Resource' => 'arn:aws:sqs:us-east-1:123456789012:application-a-warehouse.fifo',
+        'Resource' => 'arn:aws:sqs:us-east-1:123456789012:application-a--warehouse.fifo',
         'Condition' => [
             'ArnEquals' => [
                 'aws:SourceArn' => 'arn:aws:sns:us-east-1:123456789012:orders.fifo',
@@ -149,14 +149,14 @@ test('plans one shared topic with independent queues for multiple subscriptions'
             $sqsCommands[] = [$command->getName(), $command->toArray()];
 
             return new Result([
-                'QueueUrl' => 'http://localhost:4566/123456789012/application-a-warehouse.fifo',
+                'QueueUrl' => 'http://localhost:4566/123456789012/application-a--warehouse.fifo',
             ]);
         },
         function ($command) use (&$sqsCommands): Result {
             $sqsCommands[] = [$command->getName(), $command->toArray()];
 
             return new Result([
-                'QueueUrl' => 'http://localhost:4566/123456789012/application-a-billing.fifo',
+                'QueueUrl' => 'http://localhost:4566/123456789012/application-a--billing.fifo',
             ]);
         },
     ]);
@@ -179,24 +179,24 @@ test('plans one shared topic with independent queues for multiple subscriptions'
         $snsCommands[1][1]['Endpoint'],
         $snsCommands[2][1]['Endpoint'],
     ])->toBe([
-        'arn:aws:sqs:us-east-1:123456789012:application-a-warehouse.fifo',
-        'arn:aws:sqs:us-east-1:123456789012:application-a-billing.fifo',
+        'arn:aws:sqs:us-east-1:123456789012:application-a--warehouse.fifo',
+        'arn:aws:sqs:us-east-1:123456789012:application-a--billing.fifo',
     ]);
     expect(array_column($sqsCommands, 0))->toBe(['CreateQueue', 'CreateQueue']);
     expect([
         $sqsCommands[0][1]['QueueName'],
         $sqsCommands[1][1]['QueueName'],
     ])->toBe([
-        'application-a-warehouse.fifo',
-        'application-a-billing.fifo',
+        'application-a--warehouse.fifo',
+        'application-a--billing.fifo',
     ]);
 });
 
 test('adds a raw route to existing resources without replacing unrelated queue policy', function (): void {
     // --- Arrange ---
     $topicArn = 'arn:aws:sns:us-east-1:123456789012:orders.fifo';
-    $queueArn = 'arn:aws:sqs:us-east-1:123456789012:application-a-warehouse.fifo';
-    $queueUrl = 'http://localhost:4566/123456789012/application-a-warehouse.fifo';
+    $queueArn = 'arn:aws:sqs:us-east-1:123456789012:application-a--warehouse.fifo';
+    $queueUrl = 'http://localhost:4566/123456789012/application-a--warehouse.fifo';
     $existingStatement = [
         'Sid' => 'AllowMonitoring',
         'Effect' => 'Allow',
@@ -265,8 +265,8 @@ test('adds a raw route to existing resources without replacing unrelated queue p
 test('rejects an existing SNS route without raw message delivery', function (): void {
     // --- Arrange ---
     $topicArn = 'arn:aws:sns:us-east-1:123456789012:orders.fifo';
-    $queueArn = 'arn:aws:sqs:us-east-1:123456789012:application-a-warehouse.fifo';
-    $queueUrl = 'http://localhost:4566/123456789012/application-a-warehouse.fifo';
+    $queueArn = 'arn:aws:sqs:us-east-1:123456789012:application-a--warehouse.fifo';
+    $queueUrl = 'http://localhost:4566/123456789012/application-a--warehouse.fifo';
     $queuePolicy = json_encode([
         'Version' => '2012-10-17',
         'Statement' => [[
@@ -346,7 +346,7 @@ test('rejects normal-throughput FIFO topics without mutating them', function ():
 
 test('rejects normal-throughput FIFO queues without mutating them', function (): void {
     // --- Arrange ---
-    $queueUrl = 'http://localhost:4566/123456789012/application-a-warehouse.fifo';
+    $queueUrl = 'http://localhost:4566/123456789012/application-a--warehouse.fifo';
     $snsHandler = new MockHandler([
         new Result(['Attributes' => [
             'FifoTopic' => 'true',
@@ -357,7 +357,7 @@ test('rejects normal-throughput FIFO queues without mutating them', function ():
     $sqsHandler = new MockHandler([
         new Result(['QueueUrls' => [$queueUrl]]),
         new Result(['Attributes' => [
-            'QueueArn' => 'arn:aws:sqs:us-east-1:123456789012:application-a-warehouse.fifo',
+            'QueueArn' => 'arn:aws:sqs:us-east-1:123456789012:application-a--warehouse.fifo',
             'FifoQueue' => 'true',
             'DeduplicationScope' => 'queue',
             'FifoThroughputLimit' => 'perQueue',
@@ -482,7 +482,7 @@ test('passes through ConfigurationException during AWS synchronization planning'
 
     expect(fn (): TopologyPlan => $topology->planSync(
         [snsSqsSubscription('s'.str_repeat('u', 49))],
-        'p'.str_repeat('r', 24),
+        'p'.str_repeat('r', 23),
     ))->toThrow(ConfigurationException::class, '80-byte transport limit');
 });
 
@@ -501,7 +501,7 @@ test('treats a missing SQS queue as already deleted during subscription deletion
         new MockHandler,
     );
 
-    $topology->deleteSubscription('application-a-warehouse.fifo');
+    $topology->deleteSubscription('application-a--warehouse.fifo');
 
     expect(count($sqsHandler))->toBe(0);
 })->with([
@@ -512,8 +512,8 @@ test('treats a missing SQS queue as already deleted during subscription deletion
 test('treats concurrent queue and SNS route removals as idempotent during subscription deletion while keeping missingQueueRoute explicit', function (): void {
     // --- Arrange ---
     $topicArn = 'arn:aws:sns:us-east-1:123456789012:orders.fifo';
-    $queueArn = 'arn:aws:sqs:us-east-1:123456789012:application-a-warehouse.fifo';
-    $queueUrl = 'http://localhost:4566/123456789012/application-a-warehouse.fifo';
+    $queueArn = 'arn:aws:sqs:us-east-1:123456789012:application-a--warehouse.fifo';
+    $queueUrl = 'http://localhost:4566/123456789012/application-a--warehouse.fifo';
     $policy = json_encode([
         'Version' => '2012-10-17',
         'Statement' => [[
@@ -553,7 +553,7 @@ test('treats concurrent queue and SNS route removals as idempotent during subscr
     $topology = snsSqsTopology($sns, $sqsHandler, new MockHandler);
 
     // --- Act & Assert ---
-    $topology->deleteSubscription('application-a-warehouse.fifo');
+    $topology->deleteSubscription('application-a--warehouse.fifo');
 
     expect(count($snsHandler))->toBe(0);
     expect(count($sqsHandler))->toBe(0);
@@ -568,8 +568,45 @@ test('treats concurrent queue and SNS route removals as idempotent during subscr
         new MockHandler,
     );
 
-    expect(fn () => $unroutedTopology->deleteSubscription('application-a-warehouse.fifo'))
+    expect(fn () => $unroutedTopology->deleteSubscription('application-a--warehouse.fifo'))
         ->toThrow(TopologyException::class, 'has no Spoolrail SNS source in its policy');
+});
+
+test('reports only undeclared queues inside the ownership namespace', function (): void {
+    // --- Arrange ---
+    $listQueuesCommand = null;
+    $sqsHandler = new MockHandler([
+        function ($command) use (&$listQueuesCommand): Result {
+            $listQueuesCommand = $command->toArray();
+
+            return new Result([
+                'QueueUrls' => [
+                    'http://localhost:4566/123456789012/application-a-v2--orders.fifo',
+                    'http://localhost:4566/123456789012/application-a--returns.fifo',
+                    'http://localhost:4566/123456789012/application-a--orders.fifo',
+                    'http://localhost:4566/123456789012/application-a--accounts.fifo',
+                ],
+            ]);
+        },
+    ]);
+    $topology = snsSqsTopology(
+        new SnsClient(snsSqsTopologyClientOptions(new MockHandler)),
+        $sqsHandler,
+        new MockHandler,
+    );
+
+    // --- Act ---
+    $queueNames = $topology->undeclaredSubscriptionResourceNames(
+        [snsSqsSubscription('orders')],
+        'application-a',
+    );
+
+    // --- Assert ---
+    expect($listQueuesCommand['QueueNamePrefix'] ?? null)->toBe('application-a--');
+    expect($queueNames)->toBe([
+        'application-a--accounts.fifo',
+        'application-a--returns.fifo',
+    ]);
 });
 
 test('masks 404 only on the final SNS deleteTopic call', function (): void {

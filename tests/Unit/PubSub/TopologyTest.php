@@ -24,7 +24,7 @@ test('rejects a same-named subscription attached to another topic', function ():
 
     $subscription = Mockery::mock(PubSubSubscription::class);
     $subscription->expects('info')->once()->andReturn([
-        'name' => 'projects/spoolrail/subscriptions/warehouse-warehouse-orders',
+        'name' => 'projects/spoolrail/subscriptions/warehouse--warehouse-orders',
         'topic' => 'projects/spoolrail/topics/returns',
         'enableMessageOrdering' => true,
         'enableExactlyOnceDelivery' => true,
@@ -32,7 +32,7 @@ test('rejects a same-named subscription attached to another topic', function ():
 
     $client = Mockery::mock(PubSubClient::class);
     $client->expects('topic')->once()->andReturn($topic);
-    $client->expects('subscription')->once()->andReturn($subscription);
+    $client->expects('subscription')->once()->with('warehouse--warehouse-orders', 'orders')->andReturn($subscription);
 
     // --- Act & Assert ---
     expect(fn (): TopologyPlan => pubSubTopology($client)->planSync(
@@ -53,7 +53,7 @@ test('rejects a same-named subscription configured for push delivery', function 
 
     $subscription = Mockery::mock(PubSubSubscription::class);
     $subscription->expects('info')->once()->andReturn([
-        'name' => 'projects/spoolrail/subscriptions/warehouse-warehouse-orders',
+        'name' => 'projects/spoolrail/subscriptions/warehouse--warehouse-orders',
         'topic' => 'projects/spoolrail/topics/orders',
         'pushConfig' => ['pushEndpoint' => 'https://example.com/pubsub'],
         'enableMessageOrdering' => true,
@@ -62,7 +62,7 @@ test('rejects a same-named subscription configured for push delivery', function 
 
     $client = Mockery::mock(PubSubClient::class);
     $client->expects('topic')->once()->andReturn($topic);
-    $client->expects('subscription')->once()->andReturn($subscription);
+    $client->expects('subscription')->once()->with('warehouse--warehouse-orders', 'orders')->andReturn($subscription);
 
     // --- Act & Assert ---
     expect(fn (): TopologyPlan => pubSubTopology($client)->planSync(
@@ -152,13 +152,15 @@ test('masks Code::NOT_FOUND strictly on final topic delete and never on subscrip
 test('finds only undeclared application-owned subscriptions', function (): void {
     // --- Arrange ---
     $current = Mockery::mock(PubSubSubscription::class);
-    $current->expects('name')->andReturn('projects/spoolrail/subscriptions/warehouse-current-orders');
+    $current->expects('name')->andReturn('projects/spoolrail/subscriptions/warehouse--current-orders');
     $undeclared = Mockery::mock(PubSubSubscription::class);
-    $undeclared->expects('name')->andReturn('projects/spoolrail/subscriptions/warehouse-old-orders');
+    $undeclared->expects('name')->andReturn('projects/spoolrail/subscriptions/warehouse--old-orders');
+    $siblingPrefix = Mockery::mock(PubSubSubscription::class);
+    $siblingPrefix->expects('name')->andReturn('projects/spoolrail/subscriptions/warehouse-v2--orders');
     $foreign = Mockery::mock(PubSubSubscription::class);
-    $foreign->expects('name')->andReturn('projects/spoolrail/subscriptions/billing-orders');
+    $foreign->expects('name')->andReturn('projects/spoolrail/subscriptions/billing--orders');
     $client = Mockery::mock(PubSubClient::class);
-    $client->expects('subscriptions')->once()->andReturn([$current, $undeclared, $foreign]);
+    $client->expects('subscriptions')->once()->andReturn([$current, $undeclared, $siblingPrefix, $foreign]);
 
     // --- Act ---
     $resources = pubSubTopology($client)->undeclaredSubscriptionResourceNames(
@@ -167,7 +169,7 @@ test('finds only undeclared application-owned subscriptions', function (): void 
     );
 
     // --- Assert ---
-    expect($resources)->toBe(['warehouse-old-orders']);
+    expect($resources)->toBe(['warehouse--old-orders']);
 });
 
 function pubSubTopology(PubSubClient $client): Topology

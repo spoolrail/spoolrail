@@ -109,7 +109,7 @@ test('filters owned queues by a literal prefix with bounded low-cost pagination'
         return $request->method() === 'GET'
             && parse_url($request->url(), PHP_URL_PATH) === '/api/queues/%2F'
             && $query === [
-                'name' => '^warehouse\\-production\\-',
+                'name' => '^warehouse\\-production\\-\\-',
                 'use_regex' => 'true',
                 'pagination' => 'true',
                 'page' => '1',
@@ -122,8 +122,8 @@ test('filters owned queues by a literal prefix with bounded low-cost pagination'
 test('returns owned queues from every Management API page', function (): void {
     // --- Arrange ---
     $http = new Factory;
-    $firstPage = [['name' => 'warehouse-production-first']];
-    $secondPage = [['name' => 'warehouse-production-second']];
+    $firstPage = [['name' => 'warehouse-production--first']];
+    $secondPage = [['name' => 'warehouse-production--second']];
     $http->fake([
         '*' => $http->sequence()
             ->push([

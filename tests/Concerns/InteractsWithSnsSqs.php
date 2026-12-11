@@ -90,7 +90,7 @@ trait InteractsWithSnsSqs
         bool $fifo = true,
         ?string $ownershipPrefix = null,
     ): string {
-        return ($ownershipPrefix ?? config('spoolrail.prefix'))."-$subscription".($fifo ? '.fifo' : '');
+        return ($ownershipPrefix ?? config('spoolrail.prefix'))."--$subscription".($fifo ? '.fifo' : '');
     }
 
     protected function sqsQueueUrl(

@@ -317,7 +317,7 @@ class Topology implements CanManageTopology
     private function ownedSubscriptionResourceNames(string $ownershipPrefix): array
     {
         $owned = [];
-        $namespace = "$ownershipPrefix-";
+        $namespace = "$ownershipPrefix--";
 
         foreach ($this->client->subscriptions() as $subscription) {
             $physicalName = ResourceName::subscriptionId((string) $subscription->name());

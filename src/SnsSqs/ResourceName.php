@@ -34,7 +34,7 @@ class ResourceName
         string $subscription,
         bool $fifo,
     ): string {
-        $queue = "$ownershipPrefix-$subscription".($fifo ? '.fifo' : '');
+        $queue = "$ownershipPrefix--$subscription".($fifo ? '.fifo' : '');
 
         if (strlen($queue) > self::MAX_QUEUE_BYTES) {
             throw ConfigurationException::derivedSubscriptionNameTooLong(

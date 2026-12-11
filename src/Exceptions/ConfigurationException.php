@@ -148,14 +148,14 @@ class ConfigurationException extends InvalidArgumentException implements Spoolra
     public static function invalidOwnershipPrefix(): self
     {
         return new self(
-            'Spoolrail ownership prefix must contain at most 24 ASCII characters, begin with a letter, otherwise contain only letters, digits, hyphens, and underscores, and avoid transport-reserved beginnings.',
+            'Spoolrail ownership prefix must contain at most 23 ASCII characters, begin with a letter, otherwise contain only letters, digits, hyphens, and underscores without consecutive or trailing hyphens, and avoid transport-reserved beginnings.',
         );
     }
 
     public static function invalidFormerOwnershipPrefix(): self
     {
         return new self(
-            'Former Spoolrail ownership prefix must begin with an ASCII letter and contain only ASCII letters, digits, hyphens, and underscores.',
+            'Former Spoolrail ownership prefix must begin with an ASCII letter and contain only ASCII letters, digits, hyphens, and underscores without consecutive or trailing hyphens.',
         );
     }
 

@@ -103,7 +103,7 @@ class Topology implements CanManageTopology
         array $subscriptions,
         string $ownershipPrefix,
     ): array {
-        $ownershipNamespace = "$ownershipPrefix-";
+        $ownershipNamespace = "$ownershipPrefix--";
         $declaredQueueNames = array_map(
             static fn (Subscription $subscription): string => ResourceName::queue(
                 $ownershipPrefix,

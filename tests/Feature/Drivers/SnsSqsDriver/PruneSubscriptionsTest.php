@@ -9,37 +9,35 @@ use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
 
 uses(InteractsWithSnsSqs::class);
 
-test('deletes only AWS queues and subscriptions under a retired ownership prefix', function (): void {
+test('deletes only AWS queues and subscriptions under a retired ownership prefix without touching a longer active prefix', function (): void {
     // --- Arrange ---
-    Spoolrail::subscribe('orders', 'current-orders', RecordingMessageHandler::class)
+    config()->set('spoolrail.prefix', 'billing-v2');
+    Spoolrail::subscribe('orders', 'invoices', RecordingMessageHandler::class)
         ->onConnection('snssqs');
     $this->artisan('spoolrail:ensure-topology')->run();
 
     $retiredSubscription = new Subscription(
         'orders',
-        'old-orders',
+        'invoices',
         RecordingMessageHandler::class,
         static function (): void {},
     );
     Spoolrail::connection('snssqs')->topology()?->planSync(
         [$retiredSubscription],
-        'retired-application',
+        'billing',
     )->apply();
 
     // --- Act ---
     $exitCode = $this->artisan(
-        'spoolrail:prune-subscriptions --connection=snssqs --retired-prefix=retired-application --force',
+        'spoolrail:prune-subscriptions --connection=snssqs --retired-prefix=billing --force',
     )
-        ->expectsOutputToContain('Deleted subscription resource [retired-application-old-orders.fifo].')
+        ->expectsOutputToContain('Deleted subscription resource [billing--invoices.fifo].')
         ->run();
 
     // --- Assert ---
     expect($exitCode)->toBe(0);
-    expect($this->sqsQueueExists('current-orders'))->toBeTrue();
-    expect($this->sqsQueueExists(
-        'old-orders',
-        ownershipPrefix: 'retired-application',
-    ))->toBeFalse();
+    expect($this->sqsQueueExists('invoices', ownershipPrefix: 'billing-v2'))->toBeTrue();
+    expect($this->sqsQueueExists('invoices', ownershipPrefix: 'billing'))->toBeFalse();
 
     $endpoints = array_column(
         $this->sns->listSubscriptionsByTopic([
@@ -47,7 +45,10 @@ test('deletes only AWS queues and subscriptions under a retired ownership prefix
         ])->get('Subscriptions') ?? [],
         'Endpoint',
     );
+    expect($endpoints)->toContain(
+        "arn:aws:sqs:$this->awsRegion:$this->awsAccountId:billing-v2--invoices.fifo",
+    );
     expect($endpoints)->not->toContain(
-        "arn:aws:sqs:$this->awsRegion:$this->awsAccountId:retired-application-old-orders.fifo",
+        "arn:aws:sqs:$this->awsRegion:$this->awsAccountId:billing--invoices.fifo",
     );
 });

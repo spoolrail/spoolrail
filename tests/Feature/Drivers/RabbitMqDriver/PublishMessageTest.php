@@ -51,7 +51,7 @@ test('publishes through the next available RabbitMQ host to every subscription',
     $properties = [];
     $prefix = app(OwnershipPrefix::class)->current();
 
-    foreach (["$prefix-warehouse", "$prefix-analytics"] as $queue) {
+    foreach (["$prefix--warehouse", "$prefix--analytics"] as $queue) {
         $delivery = $this->drainRabbitMqDeliveries($queue, 1)[0];
         $deliveries[] = $envelope->decode($delivery['payload']);
         $properties[] = $delivery['properties'];

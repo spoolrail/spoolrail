@@ -13,7 +13,7 @@ class ResourceName
 
     public static function subscription(string $ownershipPrefix, string $logicalSubscription): string
     {
-        return "$ownershipPrefix-$logicalSubscription";
+        return "$ownershipPrefix--$logicalSubscription";
     }
 
     public static function topicPath(string $projectId, string $logicalTopic): string

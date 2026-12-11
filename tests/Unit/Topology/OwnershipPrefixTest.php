@@ -6,7 +6,7 @@ use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
 
 test('uses a valid configured ownership prefix without normalizing it', function (): void {
-    $prefix = 'W'.str_repeat('a', 23);
+    $prefix = 'W-'.str_repeat('a', 21);
     config()->set('spoolrail.prefix', $prefix);
 
     expect(app(OwnershipPrefix::class)->current())
@@ -31,7 +31,7 @@ test('requires an explicit ownership prefix for receive-side operations', functi
 });
 
 test('rejects an ownership prefix beyond the portable budget', function (): void {
-    config()->set('spoolrail.prefix', 'p'.str_repeat('r', 24));
+    config()->set('spoolrail.prefix', 'p'.str_repeat('r', 23));
 
     expect(fn () => app(OwnershipPrefix::class)->current())
         ->toThrow(ConfigurationException::class);
@@ -41,5 +41,23 @@ test('rejects a transport-reserved ownership prefix case-insensitively', functio
     config()->set('spoolrail.prefix', 'GoOg-warehouse');
 
     expect(fn () => app(OwnershipPrefix::class)->current())
+        ->toThrow(ConfigurationException::class);
+});
+
+test('rejects consecutive hyphens in current and former ownership prefixes', function (): void {
+    config()->set('spoolrail.prefix', 'billing--v2');
+
+    expect(fn () => app(OwnershipPrefix::class)->current())
+        ->toThrow(ConfigurationException::class);
+    expect(fn () => app(OwnershipPrefix::class)->validateFormer('billing--v2'))
+        ->toThrow(ConfigurationException::class);
+});
+
+test('rejects a trailing hyphen in current and former ownership prefixes', function (): void {
+    config()->set('spoolrail.prefix', 'billing-');
+
+    expect(fn () => app(OwnershipPrefix::class)->current())
+        ->toThrow(ConfigurationException::class);
+    expect(fn () => app(OwnershipPrefix::class)->validateFormer('billing-'))
         ->toThrow(ConfigurationException::class);
 });
