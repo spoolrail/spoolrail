@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Spoolrail\Spoolrail\Exceptions\InvalidSubscriptionException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
 use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
@@ -12,7 +12,7 @@ test('rejects blank subscription settings', function (Closure $configure, string
         ->subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class);
 
     expect(fn () => $configure($subscription))
-        ->toThrow(InvalidSubscriptionException::class, $message);
+        ->toThrow(ConfigurationException::class, $message);
 })->with([
     'broker connection' => [
         fn (Subscription $subscription): Subscription => $subscription->onConnection('   '),
@@ -37,5 +37,5 @@ test('rejects a queued-message drain name beyond the portable subscription limit
         ->subscribe('orders', 'warehouse-orders-v2', RecordingMessageHandler::class);
 
     expect(fn (): Subscription => $subscription->drainMessagesQueuedFor('s'.str_repeat('u', 50)))
-        ->toThrow(InvalidSubscriptionException::class);
+        ->toThrow(ConfigurationException::class);
 });

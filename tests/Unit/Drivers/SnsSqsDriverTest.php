@@ -17,7 +17,7 @@ use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Drivers\SnsSqsDriver;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
-use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\SnsSqs\ConnectionConfig;
 use Spoolrail\Spoolrail\SnsSqs\Receipt;
@@ -186,6 +186,14 @@ test('reports an uncertain transport failure without a hidden retry', function (
     expect(count($handler))->toBe(0);
 });
 
+test('passes through ConfigurationException for over-limit topics without wrapping in PublicationException', function (): void {
+    $handler = new MockHandler;
+    $driver = snsSqsDriver($handler);
+
+    expect(fn () => $driver->publish('t'.str_repeat('o', 251), snsSqsMessageBody(), []))
+        ->toThrow(ConfigurationException::class, '256-byte transport limit');
+});
+
 test('receives a native SQS batch through a long poll and settles each delivery independently', function (): void {
     // --- Arrange ---
     $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
@@ -240,7 +248,7 @@ test('keeps a sibling SQS receive usable after one subscription returns an inval
     $billingQueueUrl = 'http://localhost:4566/123456789012/billing-orders.fifo';
     $sqsHandler = new MockHandler([
         new Result(['QueueUrl' => $warehouseQueueUrl]),
-        new Result(['Messages' => [['ReceiptHandle' => 'invalid']]]),
+        new Result(['Messages' => [['Body' => '', 'ReceiptHandle' => 'invalid']]]),
         new Result(['QueueUrl' => $billingQueueUrl]),
         new Result(['Messages' => [sqsDelivery('B-43')]]),
     ]);
@@ -269,7 +277,7 @@ test('keeps a sibling SQS receive usable after one subscription returns an inval
     }
 
     // --- Assert ---
-    expect($warehouseFailure)->toBeInstanceOf(ConsumptionException::class);
+    expect($warehouseFailure)->toBeInstanceOf(UnexpectedValueException::class);
     expect($billingDeliveries)->toHaveCount(1);
     expect($billingDeliveries[0]->body)->toBe(snsSqsMessageBody('B-43'));
 });
@@ -442,10 +450,8 @@ test('reports independent SQS settlement failures through their delivery callbac
     // --- Assert ---
     expect($completed)->toBe(0);
     expect($failures)->toHaveCount(2);
-    expect($failures[0])->toBeInstanceOf(ConsumptionException::class);
-    expect($failures[0]->getPrevious())->toBe($acknowledgmentFailure);
-    expect($failures[1])->toBeInstanceOf(ConsumptionException::class);
-    expect($failures[1]->getPrevious())->toBe($releaseFailure);
+    expect($failures[0])->toBe($acknowledgmentFailure);
+    expect($failures[1])->toBe($releaseFailure);
 });
 
 test('acknowledges a batch with positional entry IDs even when deliveries share a transport ID', function (): void {
@@ -684,8 +690,8 @@ test('reports permanent partial acknowledgment failures without retrying while p
     expect($calls)->toBe(1);
     expect($commands)->toHaveCount(1);
     expect($settledDeliveries)->toBe([$deliveries[0]]);
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious()?->getMessage())->toContain('ReceiptHandleIsInvalid');
+    expect($failure)->toBeInstanceOf(UnexpectedValueException::class);
+    expect($failure->getMessage())->toContain('ReceiptHandleIsInvalid');
 });
 
 test('reports partial acknowledgment progress when transient partial retries are exhausted', function (): void {
@@ -764,8 +770,8 @@ test('reports partial acknowledgment progress when transient partial retries are
     expect($calls)->toBe(1);
     expect($commands)->toHaveCount(3);
     expect($settledDeliveries)->toBe([$deliveries[0]]);
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious()?->getMessage())->toContain('InternalError');
+    expect($failure)->toBeInstanceOf(UnexpectedValueException::class);
+    expect($failure->getMessage())->toContain('InternalError');
 });
 
 test('reports a whole-request batch acknowledgment error as a settlement failure', function (): void {
@@ -799,8 +805,7 @@ test('reports a whole-request batch acknowledgment error as a settlement failure
     // --- Assert ---
     expect($calls)->toBe(1);
     expect($settledDeliveries)->toBe([]);
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious())->toBe($sqsFailure);
+    expect($failure)->toBe($sqsFailure);
 });
 
 test('releases a batch with zero visibility timeout and chunks beyond ten entries', function (): void {
@@ -974,8 +979,8 @@ test('reports a permanent partial release failure without retrying', function ()
     // --- Assert ---
     expect($releasedCalls)->toBe(0);
     expect($commands)->toHaveCount(1);
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious()?->getMessage())->toContain('ReceiptHandleIsInvalid');
+    expect($failure)->toBeInstanceOf(UnexpectedValueException::class);
+    expect($failure->getMessage())->toContain('ReceiptHandleIsInvalid');
 });
 
 /**

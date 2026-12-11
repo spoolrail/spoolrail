@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\SnsSqs\ConnectionConfig;
 use Spoolrail\Spoolrail\SnsSqs\ResourceName;
 
@@ -23,6 +24,16 @@ test('fits portable logical names at the AWS transport limits', function (): voi
     expect(strlen($physicalTopic))->toBe(256);
     expect($physicalQueue)->toBe("$prefix-$subscription.fifo");
     expect(strlen($physicalQueue))->toBe(80);
+});
+
+test('rejects over-limit AWS topic and queue names with domain exceptions', function (): void {
+    $overLimitTopic = 't'.str_repeat('o', 251);
+    $overLimitSubscription = 's'.str_repeat('u', 50);
+
+    expect(fn (): string => ResourceName::topic($overLimitTopic, true))
+        ->toThrow(ConfigurationException::class, '256-byte transport limit');
+    expect(fn (): string => ResourceName::queue('p'.str_repeat('r', 23), $overLimitSubscription, true))
+        ->toThrow(ConfigurationException::class, '80-byte transport limit');
 });
 
 test('derives partition region and owner aware ARNs', function (string $region, string $partition): void {

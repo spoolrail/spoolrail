@@ -10,8 +10,8 @@ use Aws\Sqs\SqsClient;
 use Aws\Sts\StsClient;
 use GuzzleHttp\Psr7\Response;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
-use Spoolrail\Spoolrail\Exceptions\SnsSqsTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\SnsSqs\ConnectionConfig;
 use Spoolrail\Spoolrail\SnsSqs\QueuePolicy;
 use Spoolrail\Spoolrail\SnsSqs\Topology;
@@ -311,7 +311,7 @@ test('rejects an existing SNS route without raw message delivery', function (): 
 
     // --- Assert ---
     expect($action)->toThrow(
-        SnsSqsTopologyException::class,
+        TopologyException::class,
         'must enable raw message delivery',
     );
     expect($snsHandler->getLastCommand()->getName())->toBe('GetSubscriptionAttributes');
@@ -339,7 +339,7 @@ test('rejects normal-throughput FIFO topics without mutating them', function ():
     $action = fn (): TopologyPlan => $topology->planSync([snsSqsSubscription()], 'application-a');
 
     // --- Assert ---
-    expect($action)->toThrow(SnsSqsTopologyException::class, 'FifoThroughputScope');
+    expect($action)->toThrow(TopologyException::class, 'FifoThroughputScope');
     expect($snsHandler->getLastCommand()->getName())->toBe('GetTopicAttributes');
     expect($sqsHandler->getLastCommand()->getName())->toBe('ListQueues');
 });
@@ -373,7 +373,7 @@ test('rejects normal-throughput FIFO queues without mutating them', function ():
     $action = fn (): TopologyPlan => $topology->planSync([snsSqsSubscription()], 'application-a');
 
     // --- Assert ---
-    expect($action)->toThrow(SnsSqsTopologyException::class, 'DeduplicationScope');
+    expect($action)->toThrow(TopologyException::class, 'DeduplicationScope');
     expect($snsHandler->getLastCommand()->getName())->toBe('ListSubscriptionsByTopic');
     expect($sqsHandler->getLastCommand()->getName())->toBe('GetQueueAttributes');
 });
@@ -400,7 +400,7 @@ test('refuses to create resources with credentials from the wrong owning account
 
     // --- Assert ---
     expect($action)->toThrow(
-        SnsSqsTopologyException::class,
+        TopologyException::class,
         'credentials for resource-owning account [123456789012]',
     );
     expect($snsHandler->getLastCommand()->getName())->toBe('GetTopicAttributes');
@@ -431,13 +431,14 @@ test('requests a topology retry when AWS discovery is rate limited', function ()
 
     try {
         $topology->planSync([snsSqsSubscription()], 'application-a');
-    } catch (TopologySyncRequiresRetryException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
     // --- Assert ---
-    expect($caught?->getPrevious())->toBeInstanceOf(SnsSqsTopologyException::class);
-    expect($caught?->getPrevious()?->getPrevious())->toBe($failure);
+    expect($caught)->toBeInstanceOf(TopologyException::class);
+    expect($caught?->retryable)->toBeTrue();
+    expect($caught?->getPrevious())->toBe($failure);
     expect(count($sqsHandler))->toBe(0);
 });
 
@@ -460,14 +461,137 @@ test('requests a topology retry when AWS discovery loses its response', function
 
     try {
         $topology->planSync([snsSqsSubscription()], 'application-a');
-    } catch (TopologySyncRequiresRetryException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
     // --- Assert ---
-    expect($caught?->getPrevious())->toBeInstanceOf(SnsSqsTopologyException::class);
-    expect($caught?->getPrevious()?->getPrevious())->toBe($failure);
+    expect($caught)->toBeInstanceOf(TopologyException::class);
+    expect($caught?->retryable)->toBeTrue();
+    expect($caught?->getPrevious())->toBe($failure);
     expect(count($sqsHandler))->toBe(0);
+});
+
+test('passes through ConfigurationException during AWS synchronization planning', function (): void {
+    $sqsHandler = new MockHandler([new Result(['QueueUrls' => []])]);
+    $topology = snsSqsTopology(
+        new SnsClient(snsSqsTopologyClientOptions(new MockHandler)),
+        $sqsHandler,
+        new MockHandler,
+    );
+
+    expect(fn (): TopologyPlan => $topology->planSync(
+        [snsSqsSubscription('s'.str_repeat('u', 49))],
+        'p'.str_repeat('r', 24),
+    ))->toThrow(ConfigurationException::class, '80-byte transport limit');
+});
+
+test('treats a missing SQS queue as already deleted during subscription deletion', function (string $errorCode): void {
+    $sqsClient = new SqsClient(snsSqsTopologyClientOptions(new MockHandler));
+    $sqsHandler = new MockHandler([
+        new AwsException(
+            'The specified queue does not exist.',
+            $sqsClient->getCommand('GetQueueUrl'),
+            ['response' => new Response(400), 'code' => $errorCode],
+        ),
+    ]);
+    $topology = snsSqsTopology(
+        new SnsClient(snsSqsTopologyClientOptions(new MockHandler)),
+        $sqsHandler,
+        new MockHandler,
+    );
+
+    $topology->deleteSubscription('application-a-warehouse.fifo');
+
+    expect(count($sqsHandler))->toBe(0);
+})->with([
+    'NonExistentQueue' => 'AWS.SimpleQueueService.NonExistentQueue',
+    'QueueDoesNotExist' => 'QueueDoesNotExist',
+]);
+
+test('treats concurrent queue and SNS route removals as idempotent during subscription deletion while keeping missingQueueRoute explicit', function (): void {
+    // --- Arrange ---
+    $topicArn = 'arn:aws:sns:us-east-1:123456789012:orders.fifo';
+    $queueArn = 'arn:aws:sqs:us-east-1:123456789012:application-a-warehouse.fifo';
+    $queueUrl = 'http://localhost:4566/123456789012/application-a-warehouse.fifo';
+    $policy = json_encode([
+        'Version' => '2012-10-17',
+        'Statement' => [[
+            'Sid' => 'SpoolrailSnsPublish',
+            'Effect' => 'Allow',
+            'Principal' => ['Service' => 'sns.amazonaws.com'],
+            'Action' => 'sqs:SendMessage',
+            'Resource' => $queueArn,
+            'Condition' => ['ArnEquals' => ['aws:SourceArn' => $topicArn]],
+        ]],
+    ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+
+    $snsHandler = new MockHandler;
+    $sns = new SnsClient(snsSqsTopologyClientOptions($snsHandler));
+    $snsHandler->append(
+        new Result(['Subscriptions' => [[
+            'SubscriptionArn' => 'arn:aws:sns:subscription',
+            'Protocol' => 'sqs',
+            'Endpoint' => $queueArn,
+        ]]]),
+        new AwsException(
+            'Subscription not found.',
+            $sns->getCommand('Unsubscribe'),
+            ['response' => new Response(404), 'code' => 'NotFound'],
+        ),
+    );
+    $sqsCommandClient = new SqsClient(snsSqsTopologyClientOptions(new MockHandler));
+    $sqsHandler = new MockHandler([
+        new Result(['QueueUrl' => $queueUrl]),
+        new Result(['Attributes' => ['QueueArn' => $queueArn, 'Policy' => $policy]]),
+        new AwsException(
+            'Queue does not exist.',
+            $sqsCommandClient->getCommand('DeleteQueue'),
+            ['response' => new Response(400), 'code' => 'QueueDoesNotExist'],
+        ),
+    ]);
+    $topology = snsSqsTopology($sns, $sqsHandler, new MockHandler);
+
+    // --- Act & Assert ---
+    $topology->deleteSubscription('application-a-warehouse.fifo');
+
+    expect(count($snsHandler))->toBe(0);
+    expect(count($sqsHandler))->toBe(0);
+
+    $unroutedSqs = new MockHandler([
+        new Result(['QueueUrl' => $queueUrl]),
+        new Result(['Attributes' => ['QueueArn' => $queueArn]]),
+    ]);
+    $unroutedTopology = snsSqsTopology(
+        new SnsClient(snsSqsTopologyClientOptions(new MockHandler)),
+        $unroutedSqs,
+        new MockHandler,
+    );
+
+    expect(fn () => $unroutedTopology->deleteSubscription('application-a-warehouse.fifo'))
+        ->toThrow(TopologyException::class, 'has no Spoolrail SNS source in its policy');
+});
+
+test('masks 404 only on the final SNS deleteTopic call', function (): void {
+    $snsHandler = new MockHandler;
+    $sns = new SnsClient(snsSqsTopologyClientOptions($snsHandler));
+    $snsHandler->append(
+        new Result(['Attributes' => [
+            'FifoTopic' => 'true',
+            'FifoThroughputScope' => 'MessageGroup',
+        ]]),
+        new Result(['Subscriptions' => []]),
+        new AwsException(
+            'Topic already deleted.',
+            $sns->getCommand('DeleteTopic'),
+            ['response' => new Response(404), 'code' => 'NotFound'],
+        ),
+    );
+    $topology = snsSqsTopology($sns, new MockHandler, new MockHandler);
+
+    $topology->deleteTopic('orders');
+
+    expect(count($snsHandler))->toBe(0);
 });
 
 /**

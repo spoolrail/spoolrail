@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 
 test('resolves and caches each configured ArrayDriver connection', function (): void {
@@ -18,7 +18,7 @@ test('resolves and caches each configured ArrayDriver connection', function (): 
 
 test('rejects an undefined connection', function (): void {
     expect(fn () => Spoolrail::connection('missing'))
-        ->toThrow(InvalidConfigException::class, 'Spoolrail connection [missing] is not defined.');
+        ->toThrow(ConfigurationException::class, 'Spoolrail connection [missing] is not defined.');
 });
 
 test('rejects an invalid default connection', function (): void {
@@ -26,7 +26,7 @@ test('rejects an invalid default connection', function (): void {
 
     expect(fn () => Spoolrail::connection())
         ->toThrow(
-            InvalidConfigException::class,
+            ConfigurationException::class,
             'Spoolrail default connection must be a non-empty string.',
         );
 });
@@ -36,7 +36,7 @@ test('rejects a connection whose config is not an array', function (): void {
 
     expect(fn () => Spoolrail::connection('invalid'))
         ->toThrow(
-            InvalidConfigException::class,
+            ConfigurationException::class,
             'Spoolrail connection [invalid] config must be an array.',
         );
 });
@@ -48,7 +48,7 @@ test('rejects a connection without a declared driver', function (): void {
 
     expect(fn () => Spoolrail::connection('invalid'))
         ->toThrow(
-            InvalidConfigException::class,
+            ConfigurationException::class,
             'Spoolrail connection [invalid] must define a non-empty string [driver].',
         );
 });
@@ -59,5 +59,5 @@ test('rejects an unsupported driver', function (): void {
     ]);
 
     expect(fn () => Spoolrail::connection('invalid'))
-        ->toThrow(InvalidConfigException::class, 'Spoolrail driver [missing] is not supported.');
+        ->toThrow(ConfigurationException::class, 'Spoolrail driver [missing] is not supported.');
 });

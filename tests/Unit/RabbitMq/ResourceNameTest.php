@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\RabbitMq\ResourceName;
 
 test('derives a queue name from the ownership prefix and logical subscription', function (): void {
@@ -17,7 +18,7 @@ test('accepts a complete queue name at the transport limit and rejects the next 
 
     expect(strlen($queueName))->toBe(ResourceName::MAX_BYTES);
     expect(fn (): string => ResourceName::queue('app', $overLimit))
-        ->toThrow(function (LengthException $exception) use ($overLimit): void {
+        ->toThrow(function (ConfigurationException $exception) use ($overLimit): void {
             expect($exception->getMessage())
                 ->toContain("Logical subscription [$overLimit]")
                 ->toContain("RabbitMQ queue [app-$overLimit]")
@@ -34,7 +35,7 @@ test('accepts a topic at the transport limit and rejects the next byte', functio
 
     expect($topic)->toBe($atLimit);
     expect(fn (): string => ResourceName::topic($overLimit))
-        ->toThrow(function (LengthException $exception) use ($overLimit): void {
+        ->toThrow(function (ConfigurationException $exception) use ($overLimit): void {
             expect($exception->getMessage())
                 ->toContain("Logical topic [$overLimit]")
                 ->toContain('255-byte transport limit');

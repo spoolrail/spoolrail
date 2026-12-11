@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Subscriptions;
 
 use Closure;
-use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\Log;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
+use Spoolrail\Spoolrail\Support\ThrottledReporter;
 use Throwable;
 
 class ConsumerSupervisor
@@ -25,7 +25,7 @@ class ConsumerSupervisor
         private StartConsumerProcess $startProcess,
         private TerminationSignal $terminationSignal,
         private ConsumerConfig $config,
-        private ExceptionHandler $exceptions,
+        private ThrottledReporter $reporter,
     ) {}
 
     /**
@@ -71,6 +71,7 @@ class ConsumerSupervisor
         $this->startProcess->ensureSupported();
         $processCount = $this->config->processes();
         $this->config->idleWaitMilliseconds();
+        $this->config->exceptionCooldown();
 
         foreach ($subscriptionNames as $subscriptionName) {
             $this->consumer->ensureCanConsume($subscriptionName);
@@ -121,10 +122,15 @@ class ConsumerSupervisor
         try {
             $process = ($this->startProcess)($consumer->subscriptionNames, $writeOutput);
         } catch (Throwable $exception) {
-            $this->report(ConsumerException::consumerProcessCouldNotStart(
-                $consumer->subscriptionNames,
-                $exception,
-            ));
+            $this->report(
+                'start',
+                hash('xxh128', implode(',', $consumer->subscriptionNames)),
+                ThrottledReporter::rootCauseClass($exception),
+                ConsumerException::consumerProcessCouldNotStart(
+                    $consumer->subscriptionNames,
+                    $exception,
+                ),
+            );
             $consumer->markAsFailed($this->now());
 
             return;
@@ -154,7 +160,12 @@ class ConsumerSupervisor
         }
 
         if (($exception = $process->unreportedFailure()) instanceof ConsumerException) {
-            $this->report($exception);
+            $this->report(
+                'exit',
+                hash('xxh128', implode(',', $consumer->subscriptionNames)),
+                hash('xxh128', $exception->getMessage()),
+                $exception,
+            );
         }
 
         $consumer->markAsFailed($this->now());
@@ -165,7 +176,12 @@ class ConsumerSupervisor
         try {
             $current = $this->terminationSignal->current();
         } catch (Throwable $exception) {
-            $this->report(ConsumerException::terminationSignalCouldNotBeRead($exception));
+            $this->report(
+                'termination',
+                'signal',
+                ThrottledReporter::rootCauseClass($exception),
+                ConsumerException::terminationSignalCouldNotBeRead($exception),
+            );
 
             return;
         }
@@ -260,13 +276,17 @@ class ConsumerSupervisor
         }
     }
 
-    private function report(ConsumerException $exception): void
-    {
-        try {
-            $this->exceptions->report($exception);
-        } catch (Throwable) {
-            // Reporting must not prevent the supervisor from recovering a worker.
-        }
+    private function report(
+        string $category,
+        string $scopeKey,
+        string $causeKey,
+        ConsumerException $exception,
+    ): void {
+        $this->reporter->reportException(
+            "spoolrail:consumer:supervisor:$category:$scopeKey:$causeKey",
+            $this->config->exceptionCooldown(),
+            $exception,
+        );
     }
 
     protected function now(): float

@@ -5,16 +5,17 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Subscriptions;
 
 use Illuminate\Contracts\Config\Repository as Config;
-use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Queue\Queue;
 use Spoolrail\Spoolrail\Events\MessageConsumed;
 use Spoolrail\Spoolrail\Events\MessageConsuming;
 use Spoolrail\Spoolrail\Events\MessageConsumptionFailed;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
-use Spoolrail\Spoolrail\Exceptions\QueueHandoffException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Jobs\HandleMessageJob;
 use Spoolrail\Spoolrail\Jobs\HandlerQueuePolicy;
 use Spoolrail\Spoolrail\Message;
+use Spoolrail\Spoolrail\Support\ConfigValue;
+use Spoolrail\Spoolrail\Support\ThrottledReporter;
 use Throwable;
 
 class QueueHandoff
@@ -25,7 +26,8 @@ class QueueHandoff
         private HandlerQueuePolicy $handlerQueuePolicy,
         private HandoffLockStore $locks,
         private Config $config,
-        private ExceptionHandler $exceptions,
+        private ConsumerConfig $consumerConfig,
+        private ThrottledReporter $reporter,
     ) {}
 
     public function ensureConfigured(): void
@@ -33,7 +35,7 @@ class QueueHandoff
         $this->locks->ensureConfigured($this->expiry());
     }
 
-    public function push(Subscription $subscription, Message $message, Queue $queue): void
+    public function push(Subscription $subscription, Message $message, Queue $queue): HandoffOutcome
     {
         $expiry = $this->expiry();
         $lock = $this->locks->acquire(
@@ -44,8 +46,8 @@ class QueueHandoff
             $message->id,
         );
 
-        if (! $lock instanceof HandoffLock) {
-            return;
+        if ($lock instanceof HandoffOutcome) {
+            return $lock;
         }
 
         try {
@@ -61,6 +63,8 @@ class QueueHandoff
 
             $this->complete($lock, $subscription, $message);
             $this->dispatch(new MessageConsumed($message));
+
+            return HandoffOutcome::Queued;
         } finally {
             $this->release($lock);
         }
@@ -68,10 +72,12 @@ class QueueHandoff
 
     public function expiry(): int
     {
-        $expiry = $this->config->get('spoolrail.handoff_idempotency.expiry', 600);
+        $expiry = ConfigValue::parseInt(
+            $this->config->get('spoolrail.handoff_idempotency.expiry', 600),
+        );
 
-        if (! is_int($expiry) || $expiry < 1) {
-            throw InvalidConfigException::invalidHandoffIdempotencyExpiry();
+        if ($expiry === null || $expiry < 1) {
+            throw ConfigurationException::invalidHandoffIdempotencyExpiry();
         }
 
         return $expiry;
@@ -84,13 +90,19 @@ class QueueHandoff
                 return;
             }
 
-            $this->report(QueueHandoffException::couldNotRetainCompletionLock($subscription->name(), $message->id));
-        } catch (Throwable $exception) {
-            $this->report(QueueHandoffException::couldNotRetainCompletionLock(
+            $this->reportCompletionFailure(
                 $subscription->name(),
-                $message->id,
-                $exception,
-            ));
+                ConsumerException::couldNotRetainCompletionLock($subscription->name(), $message->id),
+            );
+        } catch (Throwable $exception) {
+            $this->reportCompletionFailure(
+                $subscription->name(),
+                ConsumerException::couldNotRetainCompletionLock(
+                    $subscription->name(),
+                    $message->id,
+                    $exception,
+                ),
+            );
         }
     }
 
@@ -103,13 +115,21 @@ class QueueHandoff
         }
     }
 
-    private function report(Throwable $exception): void
+    private function reportCompletionFailure(string $subscription, ConsumerException $exception): void
     {
         try {
-            $this->exceptions->report($exception);
+            $cooldown = $this->consumerConfig->exceptionCooldown();
         } catch (Throwable) {
-            // Bookkeeping failures must not prevent broker acknowledgment after queue handoff.
+            $cooldown = 0;
         }
+
+        $rootCauseClass = ThrottledReporter::rootCauseClass($exception);
+
+        $this->reporter->reportException(
+            "spoolrail:consumer:handoff-completion:$subscription:$rootCauseClass",
+            $cooldown,
+            $exception,
+        );
     }
 
     private function pushJob(Subscription $subscription, Message $message, Queue $queue): void

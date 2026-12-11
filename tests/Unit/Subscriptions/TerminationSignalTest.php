@@ -8,7 +8,7 @@ use Illuminate\Cache\NullStore;
 use Illuminate\Cache\Repository as CacheRepository;
 use Illuminate\Config\Repository as ConfigRepository;
 use Illuminate\Filesystem\Filesystem;
-use Spoolrail\Spoolrail\Exceptions\ConsumerException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Subscriptions\TerminationSignal;
 use Symfony\Component\Process\Process;
 
@@ -59,7 +59,7 @@ test('rejects a cache store that cannot share the termination generation', funct
 
     expect(fn (): ?string => $signal->current())
         ->toThrow(
-            ConsumerException::class,
+            ConfigurationException::class,
             "Spoolrail consumer termination requires a cross-process default cache store; [$name] is not supported.",
         );
 })->with([

@@ -2,8 +2,7 @@
 
 declare(strict_types=1);
 
-use Spoolrail\Spoolrail\Exceptions\RabbitMqTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologyPreflightException;
+use Illuminate\Console\Command;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
@@ -54,19 +53,14 @@ test('reports every RabbitMQ preflight failure before applying a valid plan', fu
         ->onConnection('tertiary');
 
     // --- Act ---
-    $failure = null;
-
-    try {
-        $this->artisan('spoolrail:ensure-topology')->run();
-    } catch (TopologyPreflightException $exception) {
-        $failure = $exception;
-    }
+    $exitCode = $this->artisan('spoolrail:ensure-topology')
+        ->expectsOutputToContain('Spoolrail topology preflight failed.')
+        ->expectsOutputToContain('[secondary] RabbitMQ exchange [secondary-orders] is incompatible')
+        ->expectsOutputToContain('[tertiary] RabbitMQ exchange [tertiary-orders] is incompatible')
+        ->run();
 
     // --- Assert ---
-    expect($failure)->toBeInstanceOf(TopologyPreflightException::class);
-    expect(array_keys($failure?->failuresByConnection ?? []))->toBe(['secondary', 'tertiary']);
-    expect($failure?->failuresByConnection['secondary'] ?? null)->toBeInstanceOf(RabbitMqTopologyException::class);
-    expect($failure?->failuresByConnection['tertiary'] ?? null)->toBeInstanceOf(RabbitMqTopologyException::class);
+    expect($exitCode)->toBe(Command::FAILURE);
     expect($this->rabbitMqQueueExists("$prefix-rabbit-orders"))->toBeFalse();
 });
 

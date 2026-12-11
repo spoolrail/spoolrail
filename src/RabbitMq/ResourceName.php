@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\RabbitMq;
 
-use LengthException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 
 class ResourceName
 {
@@ -15,8 +15,12 @@ class ResourceName
         $queueName = "$ownershipPrefix-$subscription";
 
         if (strlen($queueName) > self::MAX_BYTES) {
-            throw new LengthException(
-                "Logical subscription [$subscription] with ownership prefix [$ownershipPrefix] derives RabbitMQ queue [$queueName], which exceeds the ".self::MAX_BYTES.'-byte transport limit.',
+            throw ConfigurationException::derivedSubscriptionNameTooLong(
+                $subscription,
+                $ownershipPrefix,
+                'RabbitMQ queue',
+                $queueName,
+                self::MAX_BYTES,
             );
         }
 
@@ -26,8 +30,11 @@ class ResourceName
     public static function topic(string $topic): string
     {
         if (strlen($topic) > self::MAX_BYTES) {
-            throw new LengthException(
-                "Logical topic [$topic] is also its RabbitMQ exchange name and exceeds the ".self::MAX_BYTES.'-byte transport limit.',
+            throw ConfigurationException::derivedTopicNameTooLong(
+                $topic,
+                'RabbitMQ exchange',
+                $topic,
+                self::MAX_BYTES,
             );
         }
 

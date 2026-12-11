@@ -26,9 +26,10 @@ use Illuminate\Support\Facades\Event;
 use Spoolrail\Spoolrail\Events\MessageConsumed;
 use Spoolrail\Spoolrail\Events\MessageConsuming;
 use Spoolrail\Spoolrail\Events\MessageConsumptionFailed;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
-use Spoolrail\Spoolrail\Exceptions\QueueHandoffException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Message;
+use Spoolrail\Spoolrail\Subscriptions\HandoffOutcome;
 use Spoolrail\Spoolrail\Subscriptions\QueueHandoff;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
 use Spoolrail\Spoolrail\Tests\Concerns\InteractsWithDatabaseQueue;
@@ -50,7 +51,7 @@ test('rejects a cache store without atomic locks', function (): void {
 
     expect(fn () => app(QueueHandoff::class)->ensureConfigured())
         ->toThrow(
-            InvalidConfigException::class,
+            ConfigurationException::class,
             'Spoolrail Queue handoff idempotency requires a cache store backed by Laravel atomic locks, and the [lockless] cache store is not supported. Configure [spoolrail.handoff_idempotency.cache_store] with a supported store.',
         );
 });
@@ -60,7 +61,7 @@ test('rejects the non-persistent null cache driver', function (): void {
     config()->set('spoolrail.handoff_idempotency.cache_store', 'discard_handoffs');
 
     expect(fn () => app(QueueHandoff::class)->ensureConfigured())
-        ->toThrow(InvalidConfigException::class);
+        ->toThrow(ConfigurationException::class);
 });
 
 test('supports a failover cache store backed by a lockable store', function (): void {
@@ -125,7 +126,7 @@ test('rejects a memoized cache store wrapping a lockless store', function (): vo
     config()->set('spoolrail.handoff_idempotency.cache_store', 'memoized_lockless');
 
     expect(fn () => app(QueueHandoff::class)->ensureConfigured())
-        ->toThrow(InvalidConfigException::class);
+        ->toThrow(ConfigurationException::class);
 });
 
 test('rejects cache locks without ownership inspection', function (): void {
@@ -137,7 +138,7 @@ test('rejects cache locks without ownership inspection', function (): void {
     config()->set('spoolrail.handoff_idempotency.cache_store', 'contract_only_locks');
 
     expect(fn () => app(QueueHandoff::class)->ensureConfigured())
-        ->toThrow(InvalidConfigException::class);
+        ->toThrow(ConfigurationException::class);
 });
 
 test('rejects cache stores that return no-op locks', function (): void {
@@ -151,7 +152,7 @@ test('rejects cache stores that return no-op locks', function (): void {
     config()->set('spoolrail.handoff_idempotency.cache_store', 'noop_locks');
 
     expect(fn () => app(QueueHandoff::class)->ensureConfigured())
-        ->toThrow(InvalidConfigException::class);
+        ->toThrow(ConfigurationException::class);
 });
 
 test('rejects a non-positive handoff idempotency expiry', function (): void {
@@ -159,7 +160,7 @@ test('rejects a non-positive handoff idempotency expiry', function (): void {
 
     expect(fn () => app(QueueHandoff::class)->ensureConfigured())
         ->toThrow(
-            InvalidConfigException::class,
+            ConfigurationException::class,
             'Spoolrail Queue handoff idempotency expiry must be a positive integer.',
         );
 });
@@ -391,7 +392,7 @@ test('reports completion bookkeeping failure without reclassifying or aborting a
 
     // --- Assert ---
     expect($reported)->toHaveCount(1);
-    expect($reported[0])->toBeInstanceOf(QueueHandoffException::class);
+    expect($reported[0])->toBeInstanceOf(ConsumerException::class);
     expect(array_map(static fn (object $event): string => $event::class, $events))->toBe([
         MessageConsuming::class,
         MessageConsumed::class,
@@ -459,12 +460,56 @@ test('reports a store exception during completion retention and isolates reporte
 
     // --- Assert ---
     expect($reported)->toHaveCount(1);
-    expect($reported[0])->toBeInstanceOf(QueueHandoffException::class);
+    expect($reported[0])->toBeInstanceOf(ConsumerException::class);
     expect($reported[0]->getPrevious())->toBe($storeFailure);
     expect(array_map(static fn (object $event): string => $event::class, $events))->toBe([
         MessageConsuming::class,
         MessageConsumed::class,
     ]);
+});
+
+test('throttles completion lock retention failures across distinct messages for the same subscription and cause', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.consumer.exception_cooldown', 60);
+
+    $store = Mockery::mock(ArrayStore::class)->makePartial();
+    $store->shouldReceive('lock')->andReturnUsing(
+        static function (string $name, int $seconds = 0, ?string $owner = null) use ($store): ArrayLock {
+            if (! str_ends_with($name, ':completed') || $owner === null) {
+                return new ArrayLock($store, $name, $seconds, $owner);
+            }
+
+            return new class($store, $name, $seconds, $owner) extends ArrayLock
+            {
+                public function acquire(): bool
+                {
+                    throw new RuntimeException('Redis disconnected.');
+                }
+            };
+        },
+    );
+
+    Cache::extend('throttled_handoff_completion', fn (): Repository => Cache::repository($store));
+    config()->set('cache.stores.throttled_handoff_completion', ['driver' => 'throttled_handoff_completion']);
+    config()->set('spoolrail.handoff_idempotency.cache_store', 'throttled_handoff_completion');
+
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->expects('report')->once()->with(Mockery::type(ConsumerException::class));
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')->twice()->andReturn('queued');
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $handoff = app(QueueHandoff::class);
+
+    // --- Act ---
+    $first = $handoff->push($subscription, Message::make('order.created', ['id' => 1]), $queue);
+    $second = $handoff->push($subscription, Message::make('order.created', ['id' => 2]), $queue);
+
+    // --- Assert ---
+    expect($first)->toBe(HandoffOutcome::Queued);
+    expect($second)->toBe(HandoffOutcome::Queued);
 });
 
 test('accepts a handoff after a contended attempt lock expires', function (): void {
@@ -480,22 +525,16 @@ test('accepts a handoff after a contended attempt lock expires', function (): vo
     Cache::lock(queueHandoffKey($message, $subscription->name()).':attempt', 60)->get();
 
     // --- Act ---
-    $failure = null;
-
-    try {
-        $handoff->push($subscription, $message, $queue);
-    } catch (Throwable $exception) {
-        $failure = $exception;
-    }
-
+    $outcomeWhileLocked = $handoff->push($subscription, $message, $queue);
     $queuedWhileLocked = DB::connection('testing')->table('jobs')->count();
 
     $this->travel(61)->seconds();
-    $handoff->push($subscription, $message, $queue);
+    $outcomeAfterExpiry = $handoff->push($subscription, $message, $queue);
 
     // --- Assert ---
-    expect($failure)->toBeInstanceOf(QueueHandoffException::class);
+    expect($outcomeWhileLocked)->toBe(HandoffOutcome::InProgress);
     expect($queuedWhileLocked)->toBe(0);
+    expect($outcomeAfterExpiry)->toBe(HandoffOutcome::Queued);
     expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
 });
 
@@ -545,7 +584,8 @@ test('rejects a completion lock with an unknown owner', function (): void {
     $handoff->push($subscription, $message, $queue);
 
     // --- Assert ---
-    expect($failure)->toBeInstanceOf(QueueHandoffException::class);
+    expect($failure)->toBeInstanceOf(ConsumerException::class);
+    expect($failure?->getMessage())->toContain('unexpected owner');
     expect($queuedWhileUncertain)->toBe(0);
     expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
 });
@@ -590,23 +630,19 @@ test('caps the attempt lock lifetime at 60 seconds while keeping completion for 
         // Expected initial push failure while attempt lock leaks.
     }
 
-    $blockedAtFiftyNineSeconds = null;
     $this->travel(59)->seconds();
-
-    try {
-        $handoff->push($subscription, $message, $queue);
-    } catch (Throwable $exception) {
-        $blockedAtFiftyNineSeconds = $exception;
-    }
+    $outcomeAtFiftyNineSeconds = $handoff->push($subscription, $message, $queue);
 
     $this->travel(2)->seconds();
-    $handoff->push($subscription, $message, $queue);
+    $outcomeAtSixtyOneSeconds = $handoff->push($subscription, $message, $queue);
 
     $this->travel(599)->seconds();
-    $handoff->push($subscription, $message, $queue);
+    $outcomeAtSixSixtySeconds = $handoff->push($subscription, $message, $queue);
 
     // --- Assert ---
-    expect($blockedAtFiftyNineSeconds)->toBeInstanceOf(QueueHandoffException::class);
+    expect($outcomeAtFiftyNineSeconds)->toBe(HandoffOutcome::InProgress);
+    expect($outcomeAtSixtyOneSeconds)->toBe(HandoffOutcome::Queued);
+    expect($outcomeAtSixSixtySeconds)->toBe(HandoffOutcome::AlreadyCompleted);
 });
 
 test('allows another handoff after a failed completion lock expires', function (): void {
@@ -652,7 +688,7 @@ test('allows another handoff after a failed completion lock expires', function (
 
     // --- Assert ---
     expect($reported)->toHaveCount(1);
-    expect($reported[0])->toBeInstanceOf(QueueHandoffException::class);
+    expect($reported[0])->toBeInstanceOf(ConsumerException::class);
     expect($queuedAfterFailedCompletion)->toBe(1);
     expect(DB::connection('testing')->table('jobs')->count())->toBe(2);
 });
@@ -700,16 +736,10 @@ test('rejects a contended attempt lock after an earlier completion lock expires'
     Cache::lock(queueHandoffKey($message, $subscription->name()).':attempt', 60)->get();
 
     // --- Act ---
-    $failure = null;
-
-    try {
-        $handoff->push($subscription, $message, $queue);
-    } catch (Throwable $exception) {
-        $failure = $exception;
-    }
+    $outcome = $handoff->push($subscription, $message, $queue);
 
     // --- Assert ---
-    expect($failure)->toBeInstanceOf(QueueHandoffException::class);
+    expect($outcome)->toBe(HandoffOutcome::InProgress);
     expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
 });
 
@@ -1044,7 +1074,7 @@ test('fails closed before queuing when reading a Memcached completion lock error
 
     // --- Assert ---
     expect($caught)->toBeInstanceOf(RuntimeException::class);
-    expect($caught)->not->toBeInstanceOf(QueueHandoffException::class);
+    expect($caught)->not->toBeInstanceOf(ConsumerException::class);
 });
 
 test('reads a generic completion lock owner once during handoff inspection', function (): void {
@@ -1134,7 +1164,7 @@ test('reads a generic completion lock owner once during handoff inspection', fun
     expect($readsWhenAbsent)->toBe(1);
     expect($readsWhenCompleted)->toBe(1);
     expect($readsWhenUnknownOwner)->toBe(1);
-    expect($caught)->toBeInstanceOf(QueueHandoffException::class);
+    expect($caught)->toBeInstanceOf(ConsumerException::class);
     expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
 });
 
@@ -1459,7 +1489,7 @@ test('preserves a committed database promotion when the update response fails', 
 
     // --- Assert ---
     expect($reported)->toHaveCount(1);
-    expect($reported[0])->toBeInstanceOf(QueueHandoffException::class);
+    expect($reported[0])->toBeInstanceOf(ConsumerException::class);
     expect($reported[0]->getPrevious()?->getMessage())->toBe('Database connection lost after commit.');
     expect($connection->table('cache_locks')->where('key', $key)->value('owner'))->toBe('spoolrail:completed');
 });

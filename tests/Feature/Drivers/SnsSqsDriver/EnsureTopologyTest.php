@@ -2,8 +2,9 @@
 
 declare(strict_types=1);
 
-use Spoolrail\Spoolrail\Exceptions\SnsSqsTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologyPreflightException;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Str;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
@@ -110,16 +111,14 @@ test('rejects a standard application queue before creating FIFO replacement topo
         ->onConnection('snssqs');
 
     // --- Act ---
-    try {
-        $this->artisan('spoolrail:ensure-topology')->run();
-    } catch (TopologyPreflightException $exception) {
-        $caught = $exception;
-    }
+    $exitCode = Artisan::call('spoolrail:ensure-topology');
+    $output = Str::squish(Artisan::output());
 
     // --- Assert ---
-    expect($caught?->failuresByConnection['snssqs'] ?? null)
-        ->toBeInstanceOf(SnsSqsTopologyException::class);
-    expect($caught?->failuresByConnection['snssqs']->getMessage() ?? '')
+    expect($exitCode)->toBe(Command::FAILURE);
+    expect($output)
+        ->toContain('Spoolrail topology preflight failed.')
+        ->toContain('[snssqs]')
         ->toContain('Changing [fifo] selects replacement topology');
     expect($this->sns->listTopics()->get('Topics'))->toBe([]);
 });

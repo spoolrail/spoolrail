@@ -9,7 +9,6 @@ use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Queue\InteractsWithQueue;
 use ReflectionClass;
 use Spoolrail\Spoolrail\Contracts\MessageHandler;
-use Spoolrail\Spoolrail\Exceptions\InvalidSubscriptionException;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
 use Spoolrail\Spoolrail\TransportContext;
@@ -148,14 +147,10 @@ class HandleMessageJob
      */
     private function resolveHandlerClass(): ?string
     {
-        try {
-            return Container::getInstance()
-                ->get(SubscriptionRegistry::class)
-                ->resolveForQueuedMessage($this->transport()->subscription)
-                ->handlerClass();
-        } catch (InvalidSubscriptionException) {
-            return null;
-        }
+        return Container::getInstance()
+            ->get(SubscriptionRegistry::class)
+            ->findForQueuedMessage($this->transport()->subscription)
+            ?->handlerClass();
     }
 
     private function transport(): TransportContext

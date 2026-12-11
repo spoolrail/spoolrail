@@ -7,8 +7,7 @@ use Aws\MockHandler;
 use Aws\Sns\SnsClient;
 use Aws\Sqs\SqsClient;
 use GuzzleHttp\Psr7\Response;
-use Spoolrail\Spoolrail\Exceptions\SnsSqsTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\SnsSqs\PendingTopology;
 
 test('requests a topology retry when an AWS apply result is ambiguous', function (): void {
@@ -35,13 +34,14 @@ test('requests a topology retry when an AWS apply result is ambiguous', function
 
     try {
         $plan->apply();
-    } catch (TopologySyncRequiresRetryException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
     // --- Assert ---
-    expect($caught?->getPrevious())->toBeInstanceOf(SnsSqsTopologyException::class);
-    expect($caught?->getPrevious()?->getPrevious())->toBe($failure);
+    expect($caught)->toBeInstanceOf(TopologyException::class);
+    expect($caught?->retryable)->toBeTrue();
+    expect($caught?->getPrevious())->toBe($failure);
 });
 
 test('fails an AWS topology apply immediately after a permanent refusal', function (): void {
@@ -68,11 +68,13 @@ test('fails an AWS topology apply immediately after a permanent refusal', functi
 
     try {
         $plan->apply();
-    } catch (SnsSqsTopologyException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
     // --- Assert ---
+    expect($caught)->toBeInstanceOf(TopologyException::class);
+    expect($caught?->retryable)->toBeFalse();
     expect($caught?->getPrevious())->toBe($failure);
     expect($caught?->getMessage())->toContain('creating SNS topic [orders.fifo]');
 });

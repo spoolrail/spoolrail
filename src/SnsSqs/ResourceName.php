@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\SnsSqs;
 
 use Aws\Endpoint\PartitionEndpointProvider;
-use LengthException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 
 class ResourceName
 {
@@ -18,8 +18,11 @@ class ResourceName
         $topic = $fifo ? "$logicalTopic.fifo" : $logicalTopic;
 
         if (strlen($topic) > self::MAX_TOPIC_BYTES) {
-            throw new LengthException(
-                "Logical topic [$logicalTopic] derives AWS SNS topic [$topic], which exceeds the ".self::MAX_TOPIC_BYTES.'-byte transport limit.',
+            throw ConfigurationException::derivedTopicNameTooLong(
+                $logicalTopic,
+                'AWS SNS topic',
+                $topic,
+                self::MAX_TOPIC_BYTES,
             );
         }
 
@@ -34,8 +37,12 @@ class ResourceName
         $queue = "$ownershipPrefix-$subscription".($fifo ? '.fifo' : '');
 
         if (strlen($queue) > self::MAX_QUEUE_BYTES) {
-            throw new LengthException(
-                "Logical subscription [$subscription] with ownership prefix [$ownershipPrefix] derives AWS SQS queue [$queue], which exceeds the ".self::MAX_QUEUE_BYTES.'-byte transport limit.',
+            throw ConfigurationException::derivedSubscriptionNameTooLong(
+                $subscription,
+                $ownershipPrefix,
+                'AWS SQS queue',
+                $queue,
+                self::MAX_QUEUE_BYTES,
             );
         }
 

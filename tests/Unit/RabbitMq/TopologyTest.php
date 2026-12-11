@@ -4,9 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
-use Spoolrail\Spoolrail\Exceptions\RabbitMqManagementException;
-use Spoolrail\Spoolrail\Exceptions\RabbitMqTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
 use Spoolrail\Spoolrail\RabbitMq\ManagementClient;
 use Spoolrail\Spoolrail\RabbitMq\Topology;
@@ -98,7 +96,7 @@ test('rejects a stream default queue type before planning creation', function ()
 
     // --- Assert ---
     expect($action)
-        ->toThrow(RabbitMqTopologyException::class, 'default queue type [stream]');
+        ->toThrow(TopologyException::class, 'default queue type [stream]');
     $http->assertNotSent(
         static fn (Request $request): bool => $request->method() !== 'GET',
     );
@@ -151,7 +149,7 @@ test('rejects an unsupported broker before planning any mutations', function ():
 
     // --- Assert ---
     expect($action)->toThrow(
-        RabbitMqTopologyException::class,
+        TopologyException::class,
         'RabbitMQ [4.2.9] is not supported; Spoolrail requires RabbitMQ 4.3 or later.',
     );
     $http->assertNotSent(
@@ -170,7 +168,7 @@ test('rejects broker metadata without a version before planning any mutations', 
 
     // --- Assert ---
     expect($action)->toThrow(
-        RabbitMqManagementException::class,
+        TopologyException::class,
         'RabbitMQ connection [events] Management API returned an invalid response while reading the broker version.',
     );
     $http->assertNotSent(
@@ -189,13 +187,14 @@ test('requests a topology retry when RabbitMQ discovery is rate limited', functi
 
     try {
         $topology->planSync([rabbitMqSubscription()], 'application-a');
-    } catch (TopologySyncRequiresRetryException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
     // --- Assert ---
-    expect($caught?->getPrevious())->toBeInstanceOf(RabbitMqManagementException::class);
-    expect($caught?->getPrevious()?->status)->toBe(429);
+    expect($caught)->toBeInstanceOf(TopologyException::class);
+    expect($caught?->retryable)->toBeTrue();
+    expect($caught?->getMessage())->toContain('HTTP 429');
     expect($http->recorded())->toHaveCount(1);
 });
 
@@ -213,13 +212,14 @@ test('requests a topology retry when RabbitMQ discovery loses its response', fun
 
     try {
         $topology->planSync([rabbitMqSubscription()], 'application-a');
-    } catch (TopologySyncRequiresRetryException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
     // --- Assert ---
-    expect($caught?->getPrevious())->toBeInstanceOf(RabbitMqManagementException::class);
-    expect($caught?->getPrevious()?->getPrevious()?->getMessage())->toContain('Connection reset.');
+    expect($caught)->toBeInstanceOf(TopologyException::class);
+    expect($caught?->retryable)->toBeTrue();
+    expect($caught?->getPrevious()?->getMessage())->toContain('Connection reset.');
     expect($http->recorded())->toHaveCount(1);
 });
 
@@ -245,7 +245,7 @@ test('rejects an existing transient queue', function (): void {
     $action = fn () => $topology->planSync([rabbitMqSubscription()], 'application-a');
 
     // --- Assert ---
-    expect($action)->toThrow(RabbitMqTopologyException::class, '[durable] must be true');
+    expect($action)->toThrow(TopologyException::class, '[durable] must be true');
 });
 
 test('rejects an existing queue with an unsupported type', function (): void {
@@ -270,7 +270,7 @@ test('rejects an existing queue with an unsupported type', function (): void {
     $action = fn () => $topology->planSync([rabbitMqSubscription()], 'application-a');
 
     // --- Assert ---
-    expect($action)->toThrow(RabbitMqTopologyException::class, 'queue type must be classic or quorum');
+    expect($action)->toThrow(TopologyException::class, 'queue type must be classic or quorum');
 });
 
 test('rejects a wrong or additional queue binding', function (array $bindings): void {
@@ -296,7 +296,7 @@ test('rejects a wrong or additional queue binding', function (array $bindings): 
     $action = fn () => $topology->planSync([rabbitMqSubscription()], 'application-a');
 
     // --- Assert ---
-    expect($action)->toThrow(RabbitMqTopologyException::class, 'must have only one non-default exchange binding');
+    expect($action)->toThrow(TopologyException::class, 'must have only one non-default exchange binding');
 })->with([
     'wrong topic' => [[
         [
@@ -392,7 +392,7 @@ test('rejects an existing quorum queue without a verifiable unlimited delivery l
 
     // --- Assert ---
     expect($action)->toThrow(
-        RabbitMqTopologyException::class,
+        TopologyException::class,
         'RabbitMQ quorum queue [application-a-warehouse] does not have a verifiable unlimited delivery limit.',
     );
 });
@@ -415,7 +415,7 @@ test('rejects a finite regular or operator policy', function (string $endpoint):
     $action = fn () => $topology->planSync([rabbitMqSubscription()], 'application-a');
 
     // --- Assert ---
-    expect($action)->toThrow(RabbitMqTopologyException::class, 'finite delivery limit of 20');
+    expect($action)->toThrow(TopologyException::class, 'finite delivery limit of 20');
 })->with([
     'regular policy' => ['policies'],
     'operator policy' => ['operator-policies'],
@@ -436,7 +436,7 @@ test('rejects a finite delivery limit from any combined source', function (
     $action = fn () => $topology->planSync([rabbitMqSubscription()], 'application-a');
 
     // --- Assert ---
-    expect($action)->toThrow(RabbitMqTopologyException::class, 'finite delivery limit of 20');
+    expect($action)->toThrow(TopologyException::class, 'finite delivery limit of 20');
 })->with([
     'regular policy with unlimited operator policy' => [
         [],
@@ -498,7 +498,7 @@ test('rejects a finite regular policy before creating a missing quorum queue', f
     $action = fn () => $topology->planSync([rabbitMqSubscription()], 'application-a');
 
     // --- Assert ---
-    expect($action)->toThrow(RabbitMqTopologyException::class, 'finite delivery limit of 20');
+    expect($action)->toThrow(TopologyException::class, 'finite delivery limit of 20');
     $http->assertNotSent(
         static fn (Request $request): bool => $request->method() !== 'GET',
     );
@@ -559,7 +559,7 @@ test('rejects conflicting equal-priority policy winners', function (): void {
     $action = fn () => $topology->planSync([rabbitMqSubscription()], 'application-a');
 
     // --- Assert ---
-    expect($action)->toThrow(RabbitMqTopologyException::class, 'finite delivery limit of 20');
+    expect($action)->toThrow(TopologyException::class, 'finite delivery limit of 20');
 });
 
 test('rejects a matching policy whose regular expression cannot be evaluated', function (): void {
@@ -583,7 +583,7 @@ test('rejects a matching policy whose regular expression cannot be evaluated', f
 
     // --- Assert ---
     expect($action)->toThrow(
-        RabbitMqTopologyException::class,
+        TopologyException::class,
         'RabbitMQ policy [malformed] cannot be evaluated safely.',
     );
 });
@@ -704,12 +704,12 @@ test('does not retry a rate-limited destructive topology request', function (): 
 
     try {
         $topology->deleteSubscription('warehouse-orders');
-    } catch (RabbitMqManagementException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
     // --- Assert ---
-    expect($caught?->status)->toBe(429);
+    expect($caught?->getMessage())->toContain('HTTP 429');
     expect($http->recorded())->toHaveCount(1);
 });
 
@@ -723,7 +723,7 @@ test('refuses to delete a missing topic', function (): void {
     $action = fn () => $topology->deleteTopic('orders');
 
     // --- Assert ---
-    expect($action)->toThrow(RabbitMqTopologyException::class, 'does not exist');
+    expect($action)->toThrow(TopologyException::class, 'does not exist');
     $http->assertNotSent(
         static fn (Request $request): bool => $request->method() === 'DELETE',
     );
@@ -752,7 +752,7 @@ test('refuses to delete a topic with an incoming exchange binding', function ():
     $action = fn () => $topology->deleteTopic('orders');
 
     // --- Assert ---
-    expect($action)->toThrow(RabbitMqTopologyException::class, 'while it has bindings');
+    expect($action)->toThrow(TopologyException::class, 'while it has bindings');
     $http->assertNotSent(
         static fn (Request $request): bool => $request->method() === 'DELETE',
     );

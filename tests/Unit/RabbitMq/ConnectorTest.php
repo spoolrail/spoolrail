@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 use PhpAmqpLib\Connection\AbstractConnection;
-use Spoolrail\Spoolrail\Exceptions\RabbitMqTopologyException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
 use Spoolrail\Spoolrail\RabbitMq\Connector;
 
@@ -68,7 +68,7 @@ test('rejects a detected RabbitMQ version older than 4.3', function (): void {
 
     expect(fn () => (new Connector)->ensureVersionIsSupported($amqpConnection))
         ->toThrow(
-            RabbitMqTopologyException::class,
+            TopologyException::class,
             'RabbitMQ [4.2.9] is not supported; Spoolrail requires RabbitMQ 4.3 or later.',
         );
 });

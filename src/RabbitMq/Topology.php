@@ -6,9 +6,7 @@ namespace Spoolrail\Spoolrail\RabbitMq;
 
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
-use Spoolrail\Spoolrail\Exceptions\RabbitMqManagementException;
-use Spoolrail\Spoolrail\Exceptions\RabbitMqTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
 
 class Topology implements CanManageTopology
@@ -22,22 +20,6 @@ class Topology implements CanManageTopology
      * @param  list<Subscription>  $subscriptions
      */
     public function planSync(array $subscriptions, string $ownershipPrefix): TopologyPlan
-    {
-        try {
-            return $this->buildPlan($subscriptions, $ownershipPrefix);
-        } catch (RabbitMqManagementException $exception) {
-            if ($exception->shouldRetry()) {
-                throw TopologySyncRequiresRetryException::afterFailure($exception);
-            }
-
-            throw $exception;
-        }
-    }
-
-    /**
-     * @param  list<Subscription>  $subscriptions
-     */
-    private function buildPlan(array $subscriptions, string $ownershipPrefix): TopologyPlan
     {
         $requiredBindings = array_map(
             static fn (Subscription $subscription): array => [
@@ -162,7 +144,7 @@ class Topology implements CanManageTopology
         $exchange = $this->managementClient->exchange($topic);
 
         if ($exchange === null) {
-            throw RabbitMqTopologyException::topicMissing($topic);
+            throw TopologyException::topicNotFound('RabbitMQ', $topic);
         }
 
         $this->ensureExchangeIsCompatible($topic, $exchange);
@@ -171,7 +153,7 @@ class Topology implements CanManageTopology
             $this->managementClient->bindingsFromExchange($topic) !== []
             || $this->managementClient->bindingsToExchange($topic) !== []
         ) {
-            throw RabbitMqTopologyException::topicHasBindings($topic);
+            throw TopologyException::topicInUse('RabbitMQ', $topic, 'bindings');
         }
 
         $this->managementClient->deleteExchangeIfUnused($topic);
@@ -182,14 +164,14 @@ class Topology implements CanManageTopology
         $version = $this->managementClient->overview()['rabbitmq_version'] ?? null;
 
         if (! is_string($version)) {
-            throw RabbitMqManagementException::invalidResponse(
+            throw TopologyException::rabbitMqManagementInvalidResponse(
                 $this->config->connectionName,
                 'reading the broker version',
             );
         }
 
         if (version_compare($version, Version::MINIMUM, '<')) {
-            throw RabbitMqTopologyException::unsupportedVersion($version);
+            throw TopologyException::unsupportedRabbitMqVersion($version, Version::MINIMUM);
         }
     }
 
@@ -198,9 +180,9 @@ class Topology implements CanManageTopology
         $type = $this->managementClient->virtualHost()['default_queue_type'] ?? null;
 
         if (! in_array($type, ['classic', 'quorum'], true)) {
-            throw RabbitMqTopologyException::unsupportedDefaultQueueType(
-                is_string($type) ? $type : 'unknown',
-            );
+            $reportedType = is_string($type) ? $type : 'unknown';
+
+            throw TopologyException::incompatibleRabbitMqDefaultQueueType($reportedType);
         }
 
         return $type;
@@ -234,9 +216,11 @@ class Topology implements CanManageTopology
         $setting = $this->firstIncompatibleSetting($exchange, $requirements);
 
         if ($setting !== null) {
-            throw RabbitMqTopologyException::incompatibleExchange(
+            throw TopologyException::incompatibleRabbitMqSetting(
+                'exchange',
                 $exchangeName,
-                "[$setting] must be ".var_export($requirements[$setting], true),
+                $setting,
+                $requirements[$setting],
             );
         }
     }
@@ -262,7 +246,7 @@ class Topology implements CanManageTopology
         ]);
 
         if ($finiteLimit !== null) {
-            throw RabbitMqTopologyException::finiteDeliveryLimit($queueName, $finiteLimit);
+            throw TopologyException::rabbitMqQuorumQueueHasFiniteDeliveryLimit($queueName, $finiteLimit);
         }
 
         return ['x-delivery-limit' => -1];
@@ -288,19 +272,18 @@ class Topology implements CanManageTopology
         $setting = $this->firstIncompatibleSetting($queue, $requirements);
 
         if ($setting !== null) {
-            throw RabbitMqTopologyException::incompatibleQueue(
+            throw TopologyException::incompatibleRabbitMqSetting(
+                'queue',
                 $queueName,
-                "[$setting] must be ".var_export($requirements[$setting], true),
+                $setting,
+                $requirements[$setting],
             );
         }
 
         $type = $queue['type'] ?? null;
 
         if (! in_array($type, ['classic', 'quorum'], true)) {
-            throw RabbitMqTopologyException::incompatibleQueue(
-                $queueName,
-                'queue type must be classic or quorum',
-            );
+            throw TopologyException::incompatibleRabbitMqQueueType($queueName);
         }
 
         if ($type === 'quorum') {
@@ -353,14 +336,14 @@ class Topology implements CanManageTopology
         $finiteLimit = $this->firstFiniteDeliveryLimit($limits);
 
         if ($finiteLimit !== null) {
-            throw RabbitMqTopologyException::finiteDeliveryLimit($queueName, $finiteLimit);
+            throw TopologyException::rabbitMqQuorumQueueHasFiniteDeliveryLimit($queueName, $finiteLimit);
         }
 
         if (in_array(-1, $limits, true)) {
             return;
         }
 
-        throw RabbitMqTopologyException::indeterminateDeliveryLimit($queueName);
+        throw TopologyException::rabbitMqQuorumQueueMissingUnlimitedDeliveryLimit($queueName);
     }
 
     private function bindingNeedsCreation(string $queueName, string $exchangeName): bool
@@ -375,7 +358,7 @@ class Topology implements CanManageTopology
         }
 
         if (count($bindings) !== 1) {
-            throw RabbitMqTopologyException::incompatibleBindings($queueName, $exchangeName);
+            throw TopologyException::incompatibleRabbitMqQueueBindings($queueName, $exchangeName);
         }
 
         $binding = $bindings[0];
@@ -387,7 +370,7 @@ class Topology implements CanManageTopology
         ];
 
         if (array_intersect_key($binding, $requirements) !== $requirements) {
-            throw RabbitMqTopologyException::incompatibleBindings($queueName, $exchangeName);
+            throw TopologyException::incompatibleRabbitMqQueueBindings($queueName, $exchangeName);
         }
 
         return false;
@@ -472,9 +455,7 @@ class Topology implements CanManageTopology
         $match = @preg_match('~'.str_replace('~', '\~', $pattern).'~', $queueName);
 
         if ($match === false) {
-            throw RabbitMqTopologyException::invalidPolicy(
-                $this->policyName($policy),
-            );
+            throw TopologyException::rabbitMqPolicyCannotBeEvaluated($this->policyName($policy));
         }
 
         return $match === 1;

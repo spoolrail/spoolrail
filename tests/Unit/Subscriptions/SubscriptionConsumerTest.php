@@ -20,9 +20,9 @@ use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Events\MessageConsumed;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
-use Spoolrail\Spoolrail\Exceptions\InvalidMessageEnvelopeException;
-use Spoolrail\Spoolrail\Exceptions\QueueHandoffException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\ConsumerException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
@@ -123,7 +123,7 @@ test("releases a failed lane's batch while a healthy sibling continues", functio
     expect($driver->acknowledged)->toBe(['billing-1', 'billing-2']);
     expect($this->consumerFailures)->toHaveCount(1);
     expect($this->consumerFailures[0]->getPrevious())
-        ->toBeInstanceOf(InvalidMessageEnvelopeException::class);
+        ->toBeInstanceOf(InvalidMessageException::class);
 });
 
 test('discards corrupt JSON and scalar envelopes before continuing the batch', function (): void {
@@ -482,7 +482,7 @@ test('continues the batch when reporting a successful discard throws', function 
 
 test('preserves queue failures without treating them as invalid source envelopes', function (): void {
     // --- Arrange ---
-    $failure = InvalidMessageEnvelopeException::invalidId();
+    $failure = InvalidMessageException::invalidId();
     $driver = new RuntimeDriver;
     $driver->batches['warehouse-orders'] = [[runtimeDelivery('warehouse-valid')]];
     registerRuntimeDriver($driver);
@@ -675,7 +675,7 @@ test('continues releasing a failed batch after one release fails', function (): 
     expect($this->consumerFailures[1]->getPrevious())->toBe($releaseFailure);
 });
 
-test('lets a shared reactor failure terminate the grouped consumer', function (): void {
+test('wraps a shared reactor failure in ConsumerException when terminating the grouped consumer', function (): void {
     // --- Arrange ---
     $driver = new RuntimeDriver;
     $driver->reactorFailure = new RuntimeException('Shared reactor failed.');
@@ -686,10 +686,114 @@ test('lets a shared reactor failure terminate the grouped consumer', function ()
         ->onConnection('runtime');
     $consumer = app(SubscriptionConsumer::class);
 
-    // --- Act / Assert ---
-    expect(fn () => $consumer->consume(['warehouse-orders', 'billing-orders']))
-        ->toThrow(RuntimeException::class, 'Shared reactor failed.');
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $consumer->consume(['warehouse-orders', 'billing-orders']);
+    } catch (Throwable $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBeInstanceOf(ConsumerException::class);
+    expect($caught?->getPrevious())->toBe($driver->reactorFailure);
     expect($this->consumerFailures)->toBe([]);
+});
+
+test('propagates PHP errors uncaught from the consume loop', function (): void {
+    // --- Arrange ---
+    $error = new TypeError('Unexpected internal type mismatch.');
+    $driver = new RuntimeDriver;
+    $driver->reactorFailure = $error;
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    $consumer = app(SubscriptionConsumer::class);
+
+    // --- Act & Assert ---
+    expect(fn () => $consumer->consume(['warehouse-orders']))
+        ->toThrow($error);
+    expect($this->consumerFailures)->toBe([]);
+});
+
+test('defers an in-progress handoff without acknowledging or reporting an exception', function (): void {
+    // --- Arrange ---
+    $delivery = runtimeDelivery('warehouse-1');
+    $message = (new MessageEnvelope)->decode($delivery->body);
+    $handoffKey = 'spoolrail:handoff:'.hash('xxh128', "warehouse-orders:$message->id");
+    Cache::lock("$handoffKey:attempt", 60)->get();
+
+    $driver = new RuntimeDriver;
+    $driver->batches = [
+        'warehouse-orders' => [[
+            $delivery,
+            runtimeDelivery('warehouse-tail'),
+        ]],
+        'billing-orders' => [[runtimeDelivery('billing-1')]],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    Log::spy();
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(JobProcessed::class, static function () use ($consumer): void {
+        $consumer->stop();
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders']);
+
+    // --- Assert ---
+    expect($driver->acknowledged)->toBe(['billing-1']);
+    expect($driver->released)->toBe(['warehouse-1', 'warehouse-tail']);
+    expect($this->consumerFailures)->toBe([]);
+    Log::shouldHaveReceived('warning')->once();
+});
+
+test('throttles repeated subscription failures by root cause class', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.consumer.exception_cooldown', 60);
+    $driver = new RuntimeDriver;
+    $driver->receiveFailures['warehouse-orders'] = [
+        new RuntimeException('First failure.'),
+        new RuntimeException('Second failure.'),
+        new InvalidArgumentException('Different root cause.'),
+    ];
+    $driver->batches['warehouse-orders'] = [[runtimeDelivery('warehouse-recovered')]];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumer = app(AdvancingSubscriptionConsumer::class);
+    Event::listen(JobProcessed::class, $consumer->stop(...));
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($this->consumerFailures)->toHaveCount(2);
+    expect($this->consumerFailures[0]->getPrevious())->toBeInstanceOf(RuntimeException::class);
+    expect($this->consumerFailures[1]->getPrevious())->toBeInstanceOf(InvalidArgumentException::class);
+});
+
+test('rejects mixed connections and invalid exception cooldown during resolution', function (): void {
+    config()->set('spoolrail.connections.other', ['driver' => 'array']);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('other');
+
+    expect(fn () => app(SubscriptionConsumer::class)->consume(['warehouse-orders', 'billing-orders']))
+        ->toThrow(ConfigurationException::class, 'A consumer process cannot mix Spoolrail connections.');
+
+    config()->set('spoolrail.consumer.exception_cooldown', -1);
+
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+        ->toThrow(ConfigurationException::class, 'consumer setting [exception_cooldown] must be a non-negative integer');
 });
 
 test('releases a batch returned after shutdown while draining prior work', function (): void {
@@ -838,7 +942,7 @@ test('acknowledges a queued delivery and continues the batch when completion loc
     expect($driver->acknowledged)->toBe(['warehouse-1', 'warehouse-2']);
     expect($driver->released)->toBe([]);
     expect($this->consumerFailures)->toHaveCount(1);
-    expect($this->consumerFailures[0])->toBeInstanceOf(QueueHandoffException::class);
+    expect($this->consumerFailures[0])->toBeInstanceOf(ConsumerException::class);
     expect($this->consumerFailures[0]->getPrevious()?->getMessage())->toBe('Cache store disconnected.');
 });
 
@@ -857,7 +961,7 @@ test('rejects an AWS consumer when handoff idempotency expiry does not exceed vi
     // --- Act / Assert ---
     expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
         ->toThrow(
-            InvalidConfigException::class,
+            ConfigurationException::class,
             "Spoolrail Queue handoff idempotency expiry ($expiry seconds) must be greater than connection [snssqs] setting [visibility_timeout] ($visibilityTimeout seconds).",
         );
 })->with([
@@ -902,7 +1006,7 @@ test('rejects a Google Pub/Sub consumer when handoff idempotency expiry does not
     // --- Act / Assert ---
     expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
         ->toThrow(
-            InvalidConfigException::class,
+            ConfigurationException::class,
             "Spoolrail Queue handoff idempotency expiry ($expiry seconds) must be greater than connection [pubsub] setting [acknowledgment_deadline] ($acknowledgmentDeadline seconds).",
         );
 })->with([
@@ -1120,7 +1224,7 @@ test('sequences batch acknowledgment before batch release on a mid-batch handoff
     expect($releaseStartedAt)->toBeGreaterThan($ackedAt);
     expect($this->consumerFailures)->toHaveCount(1);
     expect($this->consumerFailures[0]->getPrevious())
-        ->toBeInstanceOf(InvalidMessageEnvelopeException::class);
+        ->toBeInstanceOf(InvalidMessageException::class);
 });
 
 test('preserves backoff and does not release handed-off deliveries when a mid-batch failure flush also fails', function (): void {
@@ -1170,7 +1274,7 @@ test('preserves backoff and does not release handed-off deliveries when a mid-ba
     expect($driver->acknowledgeBatches)->toBe([['warehouse-1'], ['warehouse-recovered']]);
     expect($this->consumerFailures)->toHaveCount(2);
     expect($this->consumerFailures[0]->getPrevious())
-        ->toBeInstanceOf(InvalidMessageEnvelopeException::class);
+        ->toBeInstanceOf(InvalidMessageException::class);
     expect($this->consumerFailures[1]->getPrevious())->toBe($ackFailure);
 });
 

@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Console\Command;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Tests\Concerns\InteractsWithRabbitMq;
 use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
@@ -76,9 +77,11 @@ test('deletes every RabbitMQ subscription under an explicit retired prefix', fun
 test('refuses to delete the current ownership prefix as retired', function (): void {
     $prefix = app(OwnershipPrefix::class)->current();
 
-    $action = fn () => $this->artisan(
+    $exitCode = $this->artisan(
         "spoolrail:prune-subscriptions --connection=rabbitmq --retired-prefix=$prefix",
-    )->run();
+    )
+        ->expectsOutputToContain("Ownership prefix [$prefix] is current and cannot be supplied as a retired prefix.")
+        ->run();
 
-    expect($action)->toThrow(InvalidArgumentException::class);
+    expect($exitCode)->toBe(Command::FAILURE);
 });

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Spoolrail\Spoolrail\Exceptions\SnsSqsTopologyException;
+use Illuminate\Console\Command;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Tests\Concerns\InteractsWithSnsSqs;
 use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
@@ -16,12 +16,14 @@ test('deletes an AWS topic only after its receive route has been explicitly reti
     $this->artisan('spoolrail:ensure-topology')->run();
 
     // --- Act ---
-    $whileSubscribed = fn () => $this->artisan(
+    $whileSubscribed = $this->artisan(
         'spoolrail:delete-topic orders --connection=snssqs',
-    )->run();
+    )
+        ->expectsOutputToContain('while it has subscriptions')
+        ->run();
 
     // --- Assert ---
-    expect($whileSubscribed)->toThrow(SnsSqsTopologyException::class, 'while it has subscriptions');
+    expect($whileSubscribed)->toBe(Command::FAILURE);
 
     Spoolrail::connection('snssqs')->topology()?->deleteSubscription(
         $this->sqsQueueName('warehouse-orders'),

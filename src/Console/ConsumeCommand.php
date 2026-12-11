@@ -5,11 +5,12 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Console;
 
 use Illuminate\Console\Command;
-use Illuminate\Contracts\Debug\ExceptionHandler;
-use LogicException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
+use Spoolrail\Spoolrail\Subscriptions\ConsumerConfig;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerProcess;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionConsumer;
+use Spoolrail\Spoolrail\Support\ThrottledReporter;
 use Throwable;
 
 class ConsumeCommand extends Command
@@ -22,13 +23,14 @@ class ConsumeCommand extends Command
 
     public function handle(
         SubscriptionConsumer $consumer,
-        ExceptionHandler $exceptions,
+        ConsumerConfig $config,
+        ThrottledReporter $reporter,
     ): int {
         /** @var list<string> $subscriptionNames */
         $subscriptionNames = $this->argument('subscriptions');
 
         if ($subscriptionNames === []) {
-            throw new LogicException('A consumer process requires at least one subscription.');
+            throw ConfigurationException::missingConsumerSubscriptions();
         }
 
         $this->trap(
@@ -43,14 +45,26 @@ class ConsumeCommand extends Command
 
             return self::SUCCESS;
         } catch (Throwable $exception) {
-            $consumerException = ConsumerException::consumerProcessFailed($subscriptionNames, $exception);
+            $cause = $exception instanceof ConsumerException && $exception->getPrevious() instanceof Throwable
+                ? $exception->getPrevious()
+                : $exception;
+            $consumerException = ConsumerException::consumerProcessFailed($subscriptionNames, $cause);
         }
 
         try {
-            $exceptions->report($consumerException);
+            $cooldown = $config->exceptionCooldown();
         } catch (Throwable) {
-            // Reporting must not prevent the supervisor from restarting this worker.
+            $cooldown = 0;
         }
+
+        $subscriptionsHash = hash('xxh128', implode(',', $subscriptionNames));
+        $rootCauseClass = ThrottledReporter::rootCauseClass($exception);
+
+        $reporter->reportException(
+            "spoolrail:consumer:process:$subscriptionsHash:$rootCauseClass",
+            $cooldown,
+            $consumerException,
+        );
 
         return ConsumerProcess::REPORTED_FAILURE_EXIT_CODE;
     }

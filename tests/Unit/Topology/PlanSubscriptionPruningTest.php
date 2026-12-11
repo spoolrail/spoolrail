@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 use Spoolrail\Spoolrail\Connection;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
-use Spoolrail\Spoolrail\Exceptions\SubscriptionPruningException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\SpoolrailManager;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
 use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
@@ -32,7 +32,7 @@ test('requires an ownership prefix before discovering owned receive-side resourc
     );
 
     expect(fn (): SubscriptionPruningPlan => $plan('managed', null))
-        ->toThrow(InvalidConfigException::class);
+        ->toThrow(ConfigurationException::class);
 });
 
 test('plans formerly valid prefix cleanup without deleting before application', function (): void {
@@ -92,7 +92,31 @@ test('refuses to discover undeclared resources when the selected connection has 
 
     // --- Act & Assert ---
     expect(fn (): SubscriptionPruningPlan => $plan('managed', null))->toThrow(
-        SubscriptionPruningException::class,
+        TopologyException::class,
         'Spoolrail connection [managed] has no declared subscriptions, so pruning its current ownership prefix was refused.',
     );
+});
+
+test('refuses an unmanaged connection and a current prefix supplied as retired', function (): void {
+    config()->set('spoolrail.prefix', 'current-app');
+
+    $unmanagedConnection = Mockery::mock(Connection::class);
+    $unmanagedConnection->expects('topology')->once()->andReturnNull();
+    $managedConnection = Mockery::mock(Connection::class);
+    $managedConnection->expects('topology')->once()->andReturn(Mockery::mock(CanManageTopology::class));
+
+    $manager = Mockery::mock(SpoolrailManager::class);
+    $manager->expects('connection')->once()->with('array')->andReturn($unmanagedConnection);
+    $manager->expects('connection')->once()->with('managed')->andReturn($managedConnection);
+
+    $plan = new PlanSubscriptionPruning(
+        $manager,
+        new SubscriptionRegistry,
+        app(OwnershipPrefix::class),
+    );
+
+    expect(fn (): SubscriptionPruningPlan => $plan('array', null))
+        ->toThrow(TopologyException::class, 'does not provide package-managed topology');
+    expect(fn (): SubscriptionPruningPlan => $plan('managed', 'current-app'))
+        ->toThrow(ConfigurationException::class, 'is current and cannot be supplied as a retired prefix');
 });

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Spoolrail\Spoolrail\Exceptions\PubSubTopologyException;
+use Illuminate\Console\Command;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
 use Spoolrail\Spoolrail\Tests\Concerns\InteractsWithPubSub;
@@ -47,12 +47,11 @@ test('refuses to delete a topic while it has subscriptions', function (): void {
     $this->artisan('spoolrail:ensure-topology')->run();
 
     // --- Act & Assert ---
-    expect(fn () => $this->artisan(
-        'spoolrail:delete-topic orders --connection=pubsub',
-    )->run())->toThrow(
-        PubSubTopologyException::class,
-        'while it has subscriptions',
-    );
+    $exitCode = $this->artisan('spoolrail:delete-topic orders --connection=pubsub')
+        ->expectsOutputToContain('while it has subscriptions')
+        ->run();
+
+    expect($exitCode)->toBe(Command::FAILURE);
     expect($this->pubSubTopic('orders')->exists())->toBeTrue();
     expect($this->pubSubSubscription('warehouse-orders')->exists())->toBeTrue();
 });

@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Console;
 
 use Illuminate\Console\Command;
-use Spoolrail\Spoolrail\Exceptions\ConsumerException;
+use Illuminate\Contracts\Debug\ExceptionHandler;
+use Spoolrail\Spoolrail\Console\Concerns\RendersSpoolrailErrors;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\SpoolrailException;
 use Spoolrail\Spoolrail\SpoolrailManager;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerSupervisor;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
@@ -14,6 +17,8 @@ use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
 
 class SpoolrailCommand extends Command
 {
+    use RendersSpoolrailErrors;
+
     protected $signature = 'spoolrail {subscription?} {--connection=}';
 
     protected $description = 'Consume Spoolrail subscriptions';
@@ -23,20 +28,27 @@ class SpoolrailCommand extends Command
         SubscriptionRegistry $subscriptions,
         SubscriptionConsumer $consumer,
         ConsumerSupervisor $supervisor,
+        ExceptionHandler $exceptions,
     ): int {
-        $subscriptionName = $this->subscriptionArgument();
+        try {
+            $subscriptionName = $this->subscriptionArgument();
 
-        if ($subscriptionName !== null) {
-            return $this->consumeSubscription(
-                $subscriptionName,
-                $manager,
-                $subscriptions,
-                $consumer,
-                $supervisor,
-            );
+            if ($subscriptionName !== null) {
+                return $this->consumeSubscription(
+                    $subscriptionName,
+                    $manager,
+                    $subscriptions,
+                    $consumer,
+                    $supervisor,
+                );
+            }
+
+            return $this->consumeConnection($manager, $subscriptions, $supervisor);
+        } catch (SpoolrailException $exception) {
+            $this->reportAndRenderSpoolrailError($exceptions, $exception);
+
+            return self::FAILURE;
         }
-
-        return $this->consumeConnection($manager, $subscriptions, $supervisor);
     }
 
     private function consumeSubscription(
@@ -47,7 +59,9 @@ class SpoolrailCommand extends Command
         ConsumerSupervisor $supervisor,
     ): int {
         if ($this->connectionOption() !== null) {
-            throw ConsumerException::connectionOptionWithSubscription();
+            $this->components->error('The [--connection] option cannot be used when a subscription is selected.');
+
+            return self::FAILURE;
         }
 
         $subscription = $subscriptions->findOrFail($subscriptionName);
@@ -71,7 +85,11 @@ class SpoolrailCommand extends Command
         $connectionName = $this->connectionOption() ?? $defaultConnectionName;
 
         if ($manager->driverName($connectionName) === 'array') {
-            throw ConsumerException::arrayConnectionCannotBeSupervised();
+            $this->components->error(
+                'Spoolrail cannot supervise every subscription on the in-process [array] connection. Select one subscription explicitly.',
+            );
+
+            return self::FAILURE;
         }
 
         $subscriptionNames = array_values(array_map(
@@ -85,7 +103,7 @@ class SpoolrailCommand extends Command
         ));
 
         if ($subscriptionNames === []) {
-            throw ConsumerException::connectionHasNoSubscriptions($connectionName);
+            throw ConfigurationException::noActiveSubscriptions($connectionName);
         }
 
         return $this->supervise($supervisor, $subscriptionNames);

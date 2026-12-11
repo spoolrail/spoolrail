@@ -6,19 +6,14 @@ namespace Spoolrail\Spoolrail\Outbox;
 
 use Illuminate\Database\Eloquent\Model;
 use Override;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 
 /**
  * @property int $id
  * @property string $connection
  * @property string $topic
- * @property array{
- *     id: string,
- *     type: string,
- *     payload: array<array-key, mixed>,
- *     published_at: string
- * } $message
- * @property array<string, string> $headers
+ * @property mixed $message
+ * @property mixed $headers
  * @property string|null $ordering_key
  * @property string|null $last_error
  * @property int $head_id
@@ -44,7 +39,7 @@ class OutboxPublication extends Model
         }
 
         if (! is_string($connection) || trim($connection) === '') {
-            throw InvalidConfigException::invalidOutboxConnection();
+            throw ConfigurationException::invalidOutboxDatabaseConnection();
         }
 
         return $connection;

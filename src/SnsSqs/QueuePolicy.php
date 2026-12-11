@@ -6,7 +6,7 @@ namespace Spoolrail\Spoolrail\SnsSqs;
 
 use Illuminate\Support\Arr;
 use JsonException;
-use Spoolrail\Spoolrail\Exceptions\SnsSqsTopologyException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 
 class QueuePolicy
 {
@@ -51,13 +51,13 @@ class QueuePolicy
         $statement = $this->requiredSpoolrailStatement($queue, $document);
 
         if (($statement['Resource'] ?? null) !== $queueArn) {
-            throw SnsSqsTopologyException::missingQueueRoute($queue);
+            throw TopologyException::missingSqsQueuePolicySource($queue);
         }
 
         $topicArn = Arr::get($statement, 'Condition.ArnEquals.aws:SourceArn');
 
         if (! is_string($topicArn) || $topicArn === '') {
-            throw SnsSqsTopologyException::missingQueueRoute($queue);
+            throw TopologyException::missingSqsQueuePolicySource($queue);
         }
 
         return $topicArn;
@@ -69,13 +69,13 @@ class QueuePolicy
     private function decode(string $queue, ?string $policy): array
     {
         if ($policy === null || $policy === '') {
-            throw SnsSqsTopologyException::missingQueueRoute($queue);
+            throw TopologyException::missingSqsQueuePolicySource($queue);
         }
 
         try {
             $document = json_decode($policy, true, flags: JSON_THROW_ON_ERROR);
         } catch (JsonException) {
-            throw SnsSqsTopologyException::invalidQueuePolicy($queue);
+            throw TopologyException::unreadableSqsQueuePolicy($queue);
         }
 
         return $this->object($queue, $document);
@@ -90,7 +90,7 @@ class QueuePolicy
         $statements = $document['Statement'] ?? [];
 
         if (! is_array($statements)) {
-            throw SnsSqsTopologyException::invalidQueuePolicy($queue);
+            throw TopologyException::unreadableSqsQueuePolicy($queue);
         }
 
         $statements = array_is_list($statements) ? $statements : [$statements];
@@ -144,7 +144,7 @@ class QueuePolicy
         $statement = $this->spoolrailStatement($this->statements($queue, $document));
 
         if ($statement === null) {
-            throw SnsSqsTopologyException::missingQueueRoute($queue);
+            throw TopologyException::missingSqsQueuePolicySource($queue);
         }
 
         return $statement;
@@ -160,7 +160,7 @@ class QueuePolicy
         array $required,
     ): void {
         if ($existing != $required) {
-            throw SnsSqsTopologyException::conflictingQueuePolicy($queue);
+            throw TopologyException::conflictingSqsQueuePolicy($queue);
         }
     }
 
@@ -178,14 +178,14 @@ class QueuePolicy
     private function object(string $queue, mixed $value): array
     {
         if (! is_array($value)) {
-            throw SnsSqsTopologyException::invalidQueuePolicy($queue);
+            throw TopologyException::unreadableSqsQueuePolicy($queue);
         }
 
         $object = [];
 
         foreach ($value as $key => $item) {
             if (! is_string($key)) {
-                throw SnsSqsTopologyException::invalidQueuePolicy($queue);
+                throw TopologyException::unreadableSqsQueuePolicy($queue);
             }
 
             $object[$key] = $item;

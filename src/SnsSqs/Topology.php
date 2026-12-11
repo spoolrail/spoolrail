@@ -10,8 +10,8 @@ use Aws\Sqs\SqsClient;
 use Aws\Sts\StsClient;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
-use Spoolrail\Spoolrail\Exceptions\SnsSqsTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
 use Throwable;
 
@@ -36,6 +36,20 @@ class Topology implements CanManageTopology
         private QueuePolicy $queuePolicy,
     ) {}
 
+    public static function isRetryable(AwsException $exception): bool
+    {
+        $status = $exception->getStatusCode();
+
+        if (in_array($status, [null, 408, 429], true) || $status >= 500) {
+            return true;
+        }
+
+        $errorCode = (string) $exception->getAwsErrorCode();
+
+        return stripos($errorCode, 'throttl') !== false
+            || in_array($errorCode, ['RequestLimitExceeded', 'TooManyRequestsException'], true);
+    }
+
     /**
      * @param  list<Subscription>  $subscriptions
      */
@@ -43,18 +57,17 @@ class Topology implements CanManageTopology
     {
         try {
             return $this->buildPlan($subscriptions, $ownershipPrefix);
-        } catch (SnsSqsTopologyException $exception) {
+        } catch (ConfigurationException|TopologyException $exception) {
             throw $exception;
         } catch (AwsException $exception) {
-            $failure = SnsSqsTopologyException::operationFailed('planning synchronization', $exception);
-
-            if ($failure->shouldRetry()) {
-                throw TopologySyncRequiresRetryException::afterFailure($failure);
-            }
-
-            throw $failure;
+            throw TopologyException::operationFailed(
+                'AWS',
+                'planning synchronization',
+                $exception,
+                retryable: self::isRetryable($exception),
+            );
         } catch (Throwable $exception) {
-            throw SnsSqsTopologyException::operationFailed('planning synchronization', $exception);
+            throw TopologyException::operationFailed('AWS', 'planning synchronization', $exception);
         }
     }
 
@@ -84,18 +97,28 @@ class Topology implements CanManageTopology
             sort($undeclared);
 
             return $undeclared;
-        } catch (SnsSqsTopologyException $exception) {
+        } catch (ConfigurationException|TopologyException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            throw SnsSqsTopologyException::operationFailed('listing application-owned SQS queues', $exception);
+            throw TopologyException::operationFailed('AWS', 'listing application-owned SQS queues', $exception);
         }
     }
 
     public function deleteSubscription(string $physicalName): void
     {
         try {
-            $queueUrl = $this->queueUrl($physicalName);
-            $attributes = $this->queueAttributes($queueUrl);
+            $queueUrl = $this->findQueueUrl($physicalName);
+
+            if ($queueUrl === null) {
+                return;
+            }
+
+            $attributes = $this->findQueueAttributes($queueUrl);
+
+            if ($attributes === null) {
+                return;
+            }
+
             $queueArn = $this->queueArn($physicalName, $attributes);
             $topicArn = $this->queuePolicy->sourceTopicArn(
                 $physicalName,
@@ -104,11 +127,11 @@ class Topology implements CanManageTopology
             );
 
             $this->unsubscribeQueue($topicArn, $queueArn);
-            $this->sqs->deleteQueue(['QueueUrl' => $queueUrl]);
-        } catch (SnsSqsTopologyException $exception) {
+            $this->deleteQueueIfPresent($queueUrl);
+        } catch (TopologyException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            throw SnsSqsTopologyException::operationFailed("deleting SQS queue [$physicalName]", $exception);
+            throw TopologyException::operationFailed('AWS', "deleting SQS queue [$physicalName]", $exception);
         }
     }
 
@@ -122,14 +145,14 @@ class Topology implements CanManageTopology
             $this->ensureTopicIsCompatible($physicalTopic, $attributes);
 
             if ($this->subscriptionsFor($topicArn) !== []) {
-                throw SnsSqsTopologyException::topicHasSubscriptions($physicalTopic);
+                throw TopologyException::topicInUse('AWS SNS', $physicalTopic, 'subscriptions');
             }
 
-            $this->sns->deleteTopic(['TopicArn' => $topicArn]);
-        } catch (SnsSqsTopologyException $exception) {
+            $this->deleteTopicIfPresent($topicArn);
+        } catch (ConfigurationException|TopologyException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            throw SnsSqsTopologyException::operationFailed("deleting SNS topic [$topic]", $exception);
+            throw TopologyException::operationFailed('AWS', "deleting SNS topic [$topic]", $exception);
         }
     }
 
@@ -190,10 +213,7 @@ class Topology implements CanManageTopology
         string $otherQueueName,
     ): void {
         if (isset($queueUrls[$otherQueueName])) {
-            throw SnsSqsTopologyException::conflictingQueueType(
-                $expectedQueueName,
-                $otherQueueName,
-            );
+            throw TopologyException::conflictingSqsQueueType($otherQueueName, $expectedQueueName);
         }
     }
 
@@ -278,10 +298,7 @@ class Topology implements CanManageTopology
         array $attributes,
     ): void {
         if ($this->queueArn($queueName, $attributes) !== $expectedArn) {
-            throw SnsSqsTopologyException::incompatibleQueue(
-                $queueName,
-                "queue ARN must be [$expectedArn]",
-            );
+            throw TopologyException::incompatibleSqsQueueArn($queueName, $expectedArn);
         }
     }
 
@@ -332,10 +349,7 @@ class Topology implements CanManageTopology
 
         foreach (self::FIFO_TOPIC_ATTRIBUTES as $setting => $required) {
             if (($attributes[$setting] ?? null) !== $required) {
-                throw SnsSqsTopologyException::incompatibleTopic(
-                    $topic,
-                    "[$setting] must be [$required]; Spoolrail does not mutate existing topics",
-                );
+                throw TopologyException::incompatibleSnsTopicSetting($topic, $setting, $required);
             }
         }
     }
@@ -351,10 +365,7 @@ class Topology implements CanManageTopology
 
         foreach (self::FIFO_QUEUE_ATTRIBUTES as $setting => $required) {
             if (($attributes[$setting] ?? null) !== $required) {
-                throw SnsSqsTopologyException::incompatibleQueue(
-                    $queue,
-                    "[$setting] must be [$required]; Spoolrail does not mutate existing queues",
-                );
+                throw TopologyException::incompatibleSqsQueueSetting($queue, $setting, $required);
             }
         }
     }
@@ -364,10 +375,9 @@ class Topology implements CanManageTopology
         $account = $this->sts->getCallerIdentity()->get('Account');
 
         if (! is_string($account) || $account !== $this->config->accountId()) {
-            throw SnsSqsTopologyException::creationAccountMismatch(
-                $this->config->accountId(),
-                is_string($account) ? $account : 'unknown',
-            );
+            $reportedAccount = is_string($account) ? $account : 'unknown';
+
+            throw TopologyException::awsAccountMismatch($this->config->accountId(), $reportedAccount);
         }
     }
 
@@ -379,7 +389,7 @@ class Topology implements CanManageTopology
         $attributes = $this->findTopicAttributes($topicArn);
 
         if ($attributes === null) {
-            throw SnsSqsTopologyException::topicMissing($topic);
+            throw TopologyException::topicNotFound('AWS SNS', $topic);
         }
 
         return $attributes;
@@ -395,7 +405,7 @@ class Topology implements CanManageTopology
                 'TopicArn' => $topicArn,
             ])->get('Attributes');
         } catch (AwsException $exception) {
-            if ($exception->getStatusCode() === 404 || str_contains((string) $exception->getAwsErrorCode(), 'NotFound')) {
+            if ($this->isNotFound($exception)) {
                 return null;
             }
 
@@ -454,6 +464,35 @@ class Topology implements CanManageTopology
         return is_string($path) ? rawurldecode(basename($path)) : '';
     }
 
+    /**
+     * @return array<string, string>|null
+     */
+    private function findQueueAttributes(string $queueUrl): ?array
+    {
+        try {
+            return $this->queueAttributes($queueUrl);
+        } catch (AwsException $exception) {
+            if ($this->isNonExistentQueue($exception)) {
+                return null;
+            }
+
+            throw $exception;
+        }
+    }
+
+    private function findQueueUrl(string $queueName): ?string
+    {
+        try {
+            return $this->queueUrl($queueName);
+        } catch (AwsException $exception) {
+            if ($this->isNonExistentQueue($exception)) {
+                return null;
+            }
+
+            throw $exception;
+        }
+    }
+
     private function queueUrl(string $queueName): string
     {
         $queueUrl = $this->sqs->getQueueUrl([
@@ -462,7 +501,7 @@ class Topology implements CanManageTopology
         ])->get('QueueUrl');
 
         if (! is_string($queueUrl) || $queueUrl === '') {
-            throw SnsSqsTopologyException::incompatibleQueue($queueName, 'GetQueueUrl returned no URL');
+            throw TopologyException::missingSqsQueueUrl($queueName);
         }
 
         return $queueUrl;
@@ -476,7 +515,7 @@ class Topology implements CanManageTopology
         $queueArn = $attributes['QueueArn'] ?? null;
 
         if (! is_string($queueArn) || $queueArn === '') {
-            throw SnsSqsTopologyException::incompatibleQueue($queue, '[QueueArn] is missing');
+            throw TopologyException::missingSqsQueueArn($queue);
         }
 
         return $queueArn;
@@ -522,7 +561,7 @@ class Topology implements CanManageTopology
             $attributes = $this->stringMap($attributes);
 
             if (($attributes['RawMessageDelivery'] ?? null) !== 'true') {
-                throw SnsSqsTopologyException::incompatibleSubscription($queueName);
+                throw TopologyException::snsSubscriptionRequiresRawDelivery($queueName);
             }
 
             return true;
@@ -539,7 +578,7 @@ class Topology implements CanManageTopology
         $subscriptionArn = $subscription['SubscriptionArn'] ?? null;
 
         if (! is_string($subscriptionArn) || ! str_starts_with($subscriptionArn, 'arn:')) {
-            throw SnsSqsTopologyException::incompatibleSubscription($queueName);
+            throw TopologyException::snsSubscriptionRequiresRawDelivery($queueName);
         }
 
         return $subscriptionArn;
@@ -574,15 +613,68 @@ class Topology implements CanManageTopology
 
     private function unsubscribeQueue(string $topicArn, string $queueArn): void
     {
-        foreach ($this->subscriptionsFor($topicArn) as $subscription) {
+        try {
+            $subscriptions = $this->subscriptionsFor($topicArn);
+        } catch (AwsException $exception) {
+            if ($this->isNotFound($exception)) {
+                return;
+            }
+
+            throw $exception;
+        }
+
+        foreach ($subscriptions as $subscription) {
             $subscriptionArn = $this->subscriptionArnForQueue($subscription, $queueArn);
 
             if ($subscriptionArn === null) {
                 continue;
             }
 
-            $this->sns->unsubscribe(['SubscriptionArn' => $subscriptionArn]);
+            try {
+                $this->sns->unsubscribe(['SubscriptionArn' => $subscriptionArn]);
+            } catch (AwsException $exception) {
+                if (! $this->isNotFound($exception)) {
+                    throw $exception;
+                }
+            }
         }
+    }
+
+    private function deleteQueueIfPresent(string $queueUrl): void
+    {
+        try {
+            $this->sqs->deleteQueue(['QueueUrl' => $queueUrl]);
+        } catch (AwsException $exception) {
+            if (! $this->isNonExistentQueue($exception)) {
+                throw $exception;
+            }
+        }
+    }
+
+    private function deleteTopicIfPresent(string $topicArn): void
+    {
+        try {
+            $this->sns->deleteTopic(['TopicArn' => $topicArn]);
+        } catch (AwsException $exception) {
+            if (! $this->isNotFound($exception)) {
+                throw $exception;
+            }
+        }
+    }
+
+    private function isNonExistentQueue(AwsException $exception): bool
+    {
+        return in_array(
+            $exception->getAwsErrorCode(),
+            ['AWS.SimpleQueueService.NonExistentQueue', 'QueueDoesNotExist'],
+            true,
+        );
+    }
+
+    private function isNotFound(AwsException $exception): bool
+    {
+        return $exception->getStatusCode() === 404
+            || str_contains((string) $exception->getAwsErrorCode(), 'NotFound');
     }
 
     /**

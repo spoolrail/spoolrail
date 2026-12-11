@@ -25,8 +25,8 @@ use Memcached;
 use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
-use Spoolrail\Spoolrail\Exceptions\QueueHandoffException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Throwable;
 
 /** @internal */
@@ -53,20 +53,22 @@ class HandoffLockStore
         int $expiry,
         string $subscription,
         string $messageId,
-    ): ?HandoffLock {
+    ): HandoffLock|HandoffOutcome {
         $lockProvider = $this->lockProvider();
 
         if ($lockProvider instanceof RedisStore) {
             $lock = $this->newLock($lockProvider, $handoffKey, $attemptSeconds);
 
             if ($lock::class === RedisLock::class || $lock::class === PhpRedisLock::class) {
-                return $this->claimSingleKey($lock, $subscription, $messageId)
-                    ? new HandoffLock(
+                $claim = $this->claimSingleKey($lock);
+
+                return $claim instanceof HandoffOutcome
+                    ? $claim
+                    : new HandoffLock(
                         $lock,
                         fn (): bool => $this->promoteRedis($lockProvider, $handoffKey, $expiry),
                         promotesInPlace: true,
-                    )
-                    : null;
+                    );
             }
         }
 
@@ -74,13 +76,15 @@ class HandoffLockStore
             $lock = $this->newLock($lockProvider, $handoffKey, $attemptSeconds);
 
             if ($lock::class === DatabaseLock::class) {
-                return $this->claimSingleKey($lock, $subscription, $messageId)
-                    ? new HandoffLock(
+                $claim = $this->claimSingleKey($lock);
+
+                return $claim instanceof HandoffOutcome
+                    ? $claim
+                    : new HandoffLock(
                         $lock,
                         fn (): bool => $this->promoteDatabase($lockProvider, $handoffKey, $expiry),
                         promotesInPlace: true,
-                    )
-                    : null;
+                    );
             }
         }
 
@@ -144,17 +148,15 @@ class HandoffLockStore
             ->getValue($object);
     }
 
-    private function claimSingleKey(Lock $lock, string $subscription, string $messageId): bool
+    private function claimSingleKey(Lock $lock): ?HandoffOutcome
     {
         if ($lock->get()) {
-            return true;
+            return null;
         }
 
-        if ($this->isCompleted($lock)) {
-            return false;
-        }
-
-        throw QueueHandoffException::alreadyInProgress($subscription, $messageId);
+        return $this->isCompleted($lock)
+            ? HandoffOutcome::AlreadyCompleted
+            : HandoffOutcome::InProgress;
     }
 
     private function acquireDualKey(
@@ -164,16 +166,14 @@ class HandoffLockStore
         int $expiry,
         string $subscription,
         string $messageId,
-    ): ?HandoffLock {
+    ): HandoffLock|HandoffOutcome {
         $completionKey = "$handoffKey:completed";
         $attemptLock = $this->newLock($lockProvider, "$handoffKey:attempt", $attemptSeconds);
 
         if (! $attemptLock->get()) {
-            if ($this->isCompleted($this->newLock($lockProvider, $completionKey, $expiry))) {
-                return null;
-            }
-
-            throw QueueHandoffException::alreadyInProgress($subscription, $messageId);
+            return $this->isCompleted($this->newLock($lockProvider, $completionKey, $expiry))
+                ? HandoffOutcome::AlreadyCompleted
+                : HandoffOutcome::InProgress;
         }
 
         try {
@@ -187,13 +187,13 @@ class HandoffLockStore
         if ($owner === self::COMPLETION_OWNER) {
             $this->releaseQuietly($attemptLock);
 
-            return null;
+            return HandoffOutcome::AlreadyCompleted;
         }
 
         if ($owner !== null) {
             $this->releaseQuietly($attemptLock);
 
-            throw QueueHandoffException::alreadyInProgress($subscription, $messageId);
+            throw ConsumerException::unexpectedCompletionLockOwner($subscription, $messageId);
         }
 
         return new HandoffLock(
@@ -300,11 +300,11 @@ class HandoffLockStore
         try {
             $lock = $lockProvider->lock($name, $seconds, $owner);
         } catch (BadMethodCallException) {
-            throw InvalidConfigException::unsupportedHandoffIdempotencyCacheStore($this->cacheStoreName());
+            throw ConfigurationException::unsupportedHandoffIdempotencyCacheStore($this->cacheStoreName());
         }
 
         if (! $lock instanceof Lock || $lock instanceof NoLock) {
-            throw InvalidConfigException::unsupportedHandoffIdempotencyCacheStore($this->cacheStoreName());
+            throw ConfigurationException::unsupportedHandoffIdempotencyCacheStore($this->cacheStoreName());
         }
 
         return $lock;
@@ -315,7 +315,7 @@ class HandoffLockStore
         $store = $this->cacheStores->store($this->cacheStoreName())->getStore();
 
         if ($store instanceof NullStore || ! $store instanceof LockProvider) {
-            throw InvalidConfigException::unsupportedHandoffIdempotencyCacheStore($this->cacheStoreName());
+            throw ConfigurationException::unsupportedHandoffIdempotencyCacheStore($this->cacheStoreName());
         }
 
         return $store;

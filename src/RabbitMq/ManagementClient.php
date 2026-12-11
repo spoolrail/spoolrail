@@ -7,7 +7,7 @@ namespace Spoolrail\Spoolrail\RabbitMq;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
-use Spoolrail\Spoolrail\Exceptions\RabbitMqManagementException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Throwable;
 
 class ManagementClient
@@ -207,12 +207,24 @@ class ManagementClient
 
     public function deleteExchangeIfUnused(string $exchange): void
     {
-        $this->request(
+        $operation = "deleting topic [$exchange]";
+        $response = $this->sendRequest(
             'DELETE',
             'exchanges/'.$this->virtualHostSegment().'/'.$this->segment($exchange),
-            operation: "deleting topic [$exchange]",
-            query: ['if-unused' => 'true'],
+            $operation,
+            [],
+            ['if-unused' => 'true'],
         );
+
+        if ($response->notFound()) {
+            return;
+        }
+
+        if ($this->indicatesExchangeInUse($response)) {
+            throw TopologyException::topicInUse('RabbitMQ', $exchange, 'bindings');
+        }
+
+        $this->requireSuccessfulResponse($response, $operation);
     }
 
     /**
@@ -326,7 +338,7 @@ class ManagementClient
 
     private function rejectInvalidResponse(string $operation): never
     {
-        throw RabbitMqManagementException::invalidResponse(
+        throw TopologyException::rabbitMqManagementInvalidResponse(
             $this->config->connectionName,
             $operation,
         );
@@ -374,22 +386,38 @@ class ManagementClient
         array $payload,
         array $query,
     ): Response {
+        $pendingRequest = $this->pendingRequest();
         $options = array_filter([
             'json' => $payload,
             'query' => $query,
         ]);
 
         try {
-            $response = $this->pendingRequest()->send($method, $path, $options);
+            $response = $pendingRequest->send($method, $path, $options);
         } catch (Throwable $exception) {
-            throw RabbitMqManagementException::requestFailed(
-                $this->config->connectionName,
-                $operation,
+            throw TopologyException::retryable(
+                "RabbitMQ connection [{$this->config->connectionName}] Management API request failed while $operation.",
                 $exception,
             );
         }
 
         return $response;
+    }
+
+    private function indicatesExchangeInUse(Response $response): bool
+    {
+        if ($response->status() === 412) {
+            return true;
+        }
+
+        if ($response->status() !== 400) {
+            return false;
+        }
+
+        $body = strtolower($response->body());
+
+        return str_contains($body, 'precondition_failed')
+            || str_contains($body, 'in use');
     }
 
     private function requireSuccessfulResponse(Response $response, string $operation): Response
@@ -398,10 +426,13 @@ class ManagementClient
             return $response;
         }
 
-        throw RabbitMqManagementException::unexpectedStatus(
+        $status = $response->status();
+
+        throw TopologyException::rabbitMqManagementHttpError(
             $this->config->connectionName,
+            $status,
             $operation,
-            $response->status(),
+            retryable: in_array($status, [408, 429], true) || $status >= 500,
         );
     }
 

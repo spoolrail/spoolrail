@@ -18,14 +18,13 @@ use Illuminate\Contracts\Config\Repository;
 use Illuminate\Contracts\Container\BindingResolutionException;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Http\Client\Factory as HttpFactory;
-use LogicException;
 use PhpAmqpLib\Connection\AMQPConnectionConfig;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Drivers\ArrayDriver;
 use Spoolrail\Spoolrail\Drivers\PubSubDriver;
 use Spoolrail\Spoolrail\Drivers\RabbitMqDriver;
 use Spoolrail\Spoolrail\Drivers\SnsSqsDriver;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\PubSub\ConnectionConfig as PubSubConnectionConfig;
 use Spoolrail\Spoolrail\PubSub\Topology as PubSubTopology;
 use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
@@ -108,11 +107,15 @@ class SpoolrailManager
     {
         $name ??= $this->defaultConnectionName();
 
-        if (isset($this->connections[$name])) {
-            $this->connections[$name]->close();
+        if (! isset($this->connections[$name])) {
+            return;
         }
 
-        unset($this->connections[$name]);
+        try {
+            $this->connections[$name]->close();
+        } finally {
+            unset($this->connections[$name]);
+        }
     }
 
     /**
@@ -128,7 +131,7 @@ class SpoolrailManager
         $connectionName = $this->config->get('spoolrail.default');
 
         if (! is_string($connectionName) || trim($connectionName) === '') {
-            throw InvalidConfigException::invalidDefaultConnection();
+            throw ConfigurationException::invalidDefaultConnection();
         }
 
         return $connectionName;
@@ -165,11 +168,11 @@ class SpoolrailManager
         [$setting, $timeout] = $redeliveryTimeout;
 
         if ($expiry <= $timeout) {
-            throw InvalidConfigException::handoffIdempotencyExpiryTooShort(
+            throw ConfigurationException::handoffIdempotencyExpiryTooShort(
+                $expiry,
                 $connectionName,
                 $setting,
                 $timeout,
-                $expiry,
             );
         }
     }
@@ -210,7 +213,7 @@ class SpoolrailManager
         $creator = $this->customCreators[$driverName] ?? null;
 
         if (! $creator instanceof Closure && ! in_array($driverName, ['array', 'rabbitmq', 'snssqs', 'pubsub'], true)) {
-            throw InvalidConfigException::unsupportedDriver($driverName);
+            throw ConfigurationException::unsupportedDriver($driverName);
         }
 
         $resolveDriver = fn (): Driver => $this->createDriver(
@@ -275,7 +278,7 @@ class SpoolrailManager
             'rabbitmq' => $this->createRabbitMqDriver($connectionName, $connectionConfig),
             'snssqs' => $this->createSnsSqsDriver($connectionName, $connectionConfig),
             'pubsub' => $this->createPubSubDriver($connectionName, $connectionConfig),
-            default => throw InvalidConfigException::unsupportedDriver($driverName),
+            default => throw ConfigurationException::unsupportedDriver($driverName),
         };
     }
 
@@ -287,11 +290,11 @@ class SpoolrailManager
         $connectionConfig = $this->config->get("spoolrail.connections.$connectionName");
 
         if ($connectionConfig === null) {
-            throw InvalidConfigException::undefinedConnection($connectionName);
+            throw ConfigurationException::undefinedConnection($connectionName);
         }
 
         if (! is_array($connectionConfig)) {
-            throw InvalidConfigException::connectionMustBeArray($connectionName);
+            throw ConfigurationException::invalidConnectionConfig($connectionName);
         }
 
         return $connectionConfig;
@@ -305,7 +308,7 @@ class SpoolrailManager
         $driver = $connectionConfig['driver'] ?? null;
 
         if (! is_string($driver) || trim($driver) === '') {
-            throw InvalidConfigException::missingDriver($connectionName);
+            throw ConfigurationException::invalidConnectionDriver($connectionName);
         }
 
         return $driver;
@@ -324,14 +327,14 @@ class SpoolrailManager
      * @param  array<array-key, mixed>  $config
      *
      * @throws BindingResolutionException
-     * @throws InvalidConfigException
-     * @throws LogicException
+     * @throws ConfigurationException
      */
     private function createRabbitMqDriver(string $connectionName, array $config): RabbitMqDriver
     {
         if (! class_exists(AMQPConnectionConfig::class)) {
-            throw new LogicException(
-                'The RabbitMQ driver requires php-amqplib/php-amqplib:^3.7.4. Install it in the application before selecting this driver.',
+            throw ConfigurationException::missingDriverDependency(
+                'RabbitMQ',
+                'php-amqplib/php-amqplib:^3.7.4',
             );
         }
 
@@ -356,8 +359,9 @@ class SpoolrailManager
     private function createSnsSqsDriver(string $connectionName, array $config): SnsSqsDriver
     {
         if (! class_exists(SnsClient::class)) {
-            throw new LogicException(
-                'The AWS SNS/SQS driver requires aws/aws-sdk-php:^3.392.0. Install it in the application before selecting this driver.',
+            throw ConfigurationException::missingDriverDependency(
+                'AWS SNS/SQS',
+                'aws/aws-sdk-php:^3.392.0',
             );
         }
 
@@ -398,8 +402,9 @@ class SpoolrailManager
     private function createPubSubDriver(string $connectionName, array $config): PubSubDriver
     {
         if (! class_exists(PubSubClient::class)) {
-            throw new LogicException(
-                'The Google Pub/Sub driver requires google/cloud-pubsub:^2.20.0. Install it in the application before selecting this driver.',
+            throw ConfigurationException::missingDriverDependency(
+                'Google Pub/Sub',
+                'google/cloud-pubsub:^2.20.0',
             );
         }
 

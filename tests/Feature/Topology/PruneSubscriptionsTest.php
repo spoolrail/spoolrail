@@ -3,9 +3,10 @@
 declare(strict_types=1);
 
 use Illuminate\Console\Command;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\Artisan;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
-use Spoolrail\Spoolrail\Exceptions\SubscriptionPruningException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\Topology\PlanSubscriptionPruning;
 use Spoolrail\Spoolrail\Topology\SubscriptionPruningPlan;
 use Symfony\Component\Console\Output\BufferedOutput;
@@ -28,22 +29,29 @@ test('rejects blank option values', function (array $parameters, string $message
 ]);
 
 test('rejects a connection without package-managed topology', function (): void {
-    expect(fn () => $this->artisan('spoolrail:prune-subscriptions', [
+    $exitCode = $this->artisan('spoolrail:prune-subscriptions', [
         '--connection' => 'array',
-    ])->run())->toThrow(
-        LogicException::class,
-        'Spoolrail connection [array] does not provide package-managed topology.',
-    );
+    ])
+        ->expectsOutputToContain('Spoolrail connection [array] does not provide package-managed topology.')
+        ->run();
+
+    expect($exitCode)->toBe(Command::FAILURE);
 });
 
-test('refuses to prune the current prefix when the connection has no declared subscriptions', function (): void {
+test('refuses to prune the current prefix when the connection has no declared subscriptions without reporting', function (): void {
     // --- Arrange ---
     $planner = Mockery::mock(PlanSubscriptionPruning::class);
     $planner->expects('__invoke')
         ->once()
         ->with('managed', null)
-        ->andThrow(SubscriptionPruningException::noDeclaredSubscriptions('managed'));
+        ->andThrow(new TopologyException(
+            'Spoolrail connection [managed] has no declared subscriptions, so pruning its current ownership prefix was refused. Load the expected subscription declarations, or use [--retired-prefix] to delete a former prefix completely.',
+        ));
     app()->instance(PlanSubscriptionPruning::class, $planner);
+
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldNotReceive('report');
+    app()->instance(ExceptionHandler::class, $exceptions);
 
     // --- Act ---
     $exitCode = $this->artisan('spoolrail:prune-subscriptions', [

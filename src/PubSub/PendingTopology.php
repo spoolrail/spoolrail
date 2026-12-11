@@ -5,12 +5,12 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\PubSub;
 
 use Closure;
+use Google\Cloud\Core\Exception\ConflictException;
 use Google\Cloud\Core\Exception\ServiceException;
 use Google\Cloud\PubSub\Subscription;
 use Google\Cloud\PubSub\Topic;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
-use Spoolrail\Spoolrail\Exceptions\PubSubTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Throwable;
 
 class PendingTopology implements TopologyPlan
@@ -64,10 +64,16 @@ class PendingTopology implements TopologyPlan
     private function createTopics(): void
     {
         foreach ($this->topics as $topic) {
-            $this->applyRequest(
-                "creating topic [{$topic->name()}]",
-                static fn (): mixed => $topic->create(),
-            );
+            try {
+                $this->applyRequest(
+                    "creating topic [{$topic->name()}]",
+                    static fn (): mixed => $topic->create(),
+                );
+            } catch (TopologyException $exception) {
+                if (! $exception->getPrevious() instanceof ConflictException) {
+                    throw $exception;
+                }
+            }
         }
     }
 
@@ -76,14 +82,29 @@ class PendingTopology implements TopologyPlan
         foreach ($this->subscriptions as $pending) {
             $subscription = $pending['subscription'];
 
-            $this->applyRequest(
-                "creating subscription [{$subscription->name()}]",
-                static fn (): mixed => $subscription->create([
-                    'enableMessageOrdering' => $pending['message_ordering'],
-                    'enableExactlyOnceDelivery' => $pending['exactly_once'],
-                    'ackDeadlineSeconds' => $pending['acknowledgment_deadline'],
-                ]),
-            );
+            try {
+                $this->applyRequest(
+                    "creating subscription [{$subscription->name()}]",
+                    static fn (): mixed => $subscription->create([
+                        'enableMessageOrdering' => $pending['message_ordering'],
+                        'enableExactlyOnceDelivery' => $pending['exactly_once'],
+                        'ackDeadlineSeconds' => $pending['acknowledgment_deadline'],
+                    ]),
+                );
+            } catch (TopologyException $exception) {
+                $previous = $exception->getPrevious();
+
+                if ($previous instanceof ConflictException) {
+                    throw TopologyException::operationFailed(
+                        'Google Pub/Sub',
+                        "creating subscription [{$subscription->name()}]",
+                        $previous,
+                        retryable: true,
+                    );
+                }
+
+                throw $exception;
+            }
         }
     }
 
@@ -113,15 +134,14 @@ class PendingTopology implements TopologyPlan
         try {
             return $request();
         } catch (ServiceException $exception) {
-            $failure = PubSubTopologyException::operationFailed($operation, $exception);
-
-            if ($failure->shouldRetry()) {
-                throw TopologySyncRequiresRetryException::afterFailure($failure);
-            }
-
-            throw $failure;
+            throw TopologyException::operationFailed(
+                'Google Pub/Sub',
+                $operation,
+                $exception,
+                retryable: Topology::isRetryable($exception),
+            );
         } catch (Throwable $exception) {
-            throw PubSubTopologyException::operationFailed($operation, $exception);
+            throw TopologyException::operationFailed('Google Pub/Sub', $operation, $exception);
         }
     }
 }

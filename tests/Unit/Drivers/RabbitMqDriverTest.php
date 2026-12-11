@@ -7,6 +7,7 @@ use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Connection\AbstractConnection;
 use PhpAmqpLib\Exception\AMQPHeartbeatMissedException;
 use PhpAmqpLib\Exception\AMQPIOException;
+use PhpAmqpLib\Exception\AMQPProtocolChannelException;
 use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
 use PhpAmqpLib\Wire\AMQPTable;
@@ -14,10 +15,10 @@ use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Drivers\RabbitMqDriver;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
-use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
-use Spoolrail\Spoolrail\Exceptions\RabbitMqTopologyException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
 use Spoolrail\Spoolrail\RabbitMq\Connector;
 use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
@@ -115,9 +116,9 @@ test('reports that a publication was not sent when connecting fails without retr
     expect($caught?->getPrevious())->toBe($failure);
 });
 
-test('preserves a package-classified failure before publishing', function (): void {
+test('maps an unsupported broker version during publish to a rejected publication', function (): void {
     // --- Arrange ---
-    $failure = RabbitMqTopologyException::unsupportedVersion('4.2.9');
+    $failure = new TopologyException('RabbitMQ [4.2.9] is not supported; Spoolrail requires RabbitMQ 4.3.0 or later.');
     $connector = Mockery::mock(Connector::class);
 
     $connector->expects('connect')->once()->andThrow($failure);
@@ -133,8 +134,45 @@ test('preserves a package-classified failure before publishing', function (): vo
     }
 
     // --- Assert ---
-    expect($caught ?? null)->toBe($failure);
+    expect($caught)->toBeInstanceOf(PublicationException::class);
+    expect($caught?->outcome)->toBe(PublicationOutcome::Rejected);
+    expect($caught?->getPrevious())->toBe($failure);
 });
+
+test('maps AMQP channel protocol rejections 403, 404, and 406 to a rejected publication', function (int $replyCode): void {
+    // --- Arrange ---
+    $failure = new AMQPProtocolChannelException($replyCode, 'Channel refused publication.', [60, 40]);
+    $channel = Mockery::mock(AMQPChannel::class);
+    $native = Mockery::mock(AbstractConnection::class);
+    $connector = Mockery::mock(Connector::class);
+
+    $native->expects('channel')->once()->andReturn($channel);
+    $native->expects('close')->once();
+    $connector->expects('connect')->once()->andReturn($native);
+    $channel->allows('confirm_select');
+    $channel->allows('set_nack_handler');
+    $channel->allows('basic_publish');
+    $channel->expects('wait_for_pending_acks')->once()->andThrow($failure);
+
+    $driver = rabbitMqDriver($connector);
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $driver->publish('orders', rabbitMqMessageBody(), []);
+    } catch (PublicationException $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught?->outcome)->toBe(PublicationOutcome::Rejected);
+    expect($caught?->getPrevious())->toBe($failure);
+})->with([
+    'access refused' => 403,
+    'not found' => 404,
+    'precondition failed' => 406,
+]);
 
 test('rejects an over-limit topic before opening a connection', function (): void {
     $connector = Mockery::mock(Connector::class);
@@ -145,7 +183,7 @@ test('rejects an over-limit topic before opening a connection', function (): voi
         rabbitMqMessageBody(),
         [],
     ))
-        ->toThrow(LengthException::class);
+        ->toThrow(ConfigurationException::class);
 });
 
 test('requires an ownership prefix before opening a consumer connection', function (): void {
@@ -159,7 +197,7 @@ test('requires an ownership prefix before opening a consumer connection', functi
         static function (): void {},
         static function (): void {},
     ))
-        ->toThrow(InvalidConfigException::class);
+        ->toThrow(ConfigurationException::class);
 });
 
 test('turns a negative publisher confirmation into a publication rejection', function (): void {
@@ -391,9 +429,84 @@ test('reports a shared RabbitMQ reactor failure and discards the connection', fu
 
     // --- Act / Assert ---
     expect(fn () => $driver->waitForConsumerIo())
-        ->toThrow(function (ConsumptionException $exception) use ($failure): void {
+        ->toThrow(function (ConsumerException $exception) use ($failure): void {
             expect($exception->getPrevious())->toBe($failure);
         });
+});
+
+test('discards the shared connection and wraps receipt settlement errors in ConsumerException', function (): void {
+    // --- Arrange ---
+    $ackFailure = new AMQPIOException('Broken pipe during ack.');
+    $nackFailure = new AMQPIOException('Broken pipe during nack.');
+    $channel = Mockery::mock(AMQPChannel::class);
+    $native = Mockery::mock(AbstractConnection::class);
+    $connector = Mockery::mock(Connector::class);
+    $connector->expects('connect')->twice()->andReturn($native);
+    $native->expects('channel')->twice()->andReturn($channel);
+    $native->expects('close')->twice();
+    $channel->allows('basic_qos');
+    $channel->allows('basic_consume');
+    $channel->expects('basic_ack')->once()->andThrow($ackFailure);
+    $channel->expects('basic_nack')->once()->andThrow($nackFailure);
+
+    $first = new AMQPMessage('acknowledge');
+    $first->setChannel($channel);
+    $first->setDeliveryInfo(1, false, 'orders', '');
+    $second = new AMQPMessage('release');
+    $second->setChannel($channel);
+    $second->setDeliveryInfo(2, false, 'orders', '');
+
+    $driver = rabbitMqDriver($connector);
+    $driver->receive('order-imports', static function (): void {}, static function (): void {});
+
+    // --- Act & Assert ---
+    expect(fn () => $driver->acknowledge(
+        new Delivery('acknowledge', $first),
+        static function (): void {},
+        static function (): void {},
+    ))->toThrow(function (ConsumerException $exception) use ($ackFailure): void {
+        expect($exception->getPrevious())->toBe($ackFailure);
+    });
+
+    $driver->receive('order-imports', static function (): void {}, static function (): void {});
+
+    expect(fn () => $driver->release(
+        new Delivery('release', $second),
+        static function (): void {},
+        static function (): void {},
+    ))->toThrow(function (ConsumerException $exception) use ($nackFailure): void {
+        expect($exception->getPrevious())->toBe($nackFailure);
+    });
+});
+
+test('propagates settlement callback exceptions without discarding the shared RabbitMQ connection', function (): void {
+    // --- Arrange ---
+    $channel = Mockery::mock(AMQPChannel::class);
+    $native = Mockery::mock(AbstractConnection::class);
+    $connector = Mockery::mock(Connector::class);
+    $connector->expects('connect')->once()->andReturn($native);
+    $native->expects('channel')->once()->andReturn($channel);
+    $native->shouldNotReceive('close');
+    $channel->allows('basic_qos');
+    $channel->allows('basic_consume');
+    $channel->expects('basic_ack')->once();
+
+    $message = new AMQPMessage('acknowledge');
+    $message->setChannel($channel);
+    $message->setDeliveryInfo(1, false, 'orders', '');
+
+    $driver = rabbitMqDriver($connector);
+    $driver->receive('order-imports', static function (): void {}, static function (): void {});
+    $callbackFailure = new RuntimeException('Callback exploded.');
+
+    // --- Act & Assert ---
+    expect(fn () => $driver->acknowledge(
+        new Delivery('acknowledge', $message),
+        static function () use ($callbackFailure): never {
+            throw $callbackFailure;
+        },
+        static function (): void {},
+    ))->toThrow(RuntimeException::class, 'Callback exploded.');
 });
 
 function rabbitMqDriver(

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\SnsSqs\ConnectionConfig;
 
 test('uses AWS connection defaults with provider-chain credentials', function (): void {
@@ -94,13 +94,29 @@ test('passes a complete static credential set and custom endpoint to AWS clients
     ]);
 });
 
+test('accepts canonical base-10 integer strings for AWS numeric settings', function (): void {
+    $config = new ConnectionConfig('snssqs', [
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'receive_batch_size' => '5',
+        'visibility_timeout' => '45',
+        'connection_timeout' => '4',
+        'request_timeout' => '25',
+    ]);
+
+    expect($config->receiveBatchSize())->toBe(5);
+    expect($config->visibilityTimeout())->toBe(45);
+    expect($config->connectionTimeout())->toBe(4);
+    expect($config->requestTimeout())->toBe(25);
+});
+
 test('rejects partial static credentials', function (array $credentials): void {
     expect(fn (): ConnectionConfig => new ConnectionConfig('snssqs', [
         ...$credentials,
         'region' => 'us-east-1',
         'account_id' => '123456789012',
     ]))->toThrow(
-        InvalidConfigException::class,
+        ConfigurationException::class,
         'must provide both [key] and [secret]',
     );
 })->with([
@@ -115,15 +131,16 @@ test('rejects invalid connection settings', function (array $changes, string $me
         'region' => 'us-east-1',
         'account_id' => '123456789012',
         ...$changes,
-    ]))->toThrow(InvalidConfigException::class, $message);
+    ]))->toThrow(ConfigurationException::class, $message);
 })->with([
     'account ID' => [['account_id' => '1234'], 'must be a 12-digit AWS account ID'],
     'connection timeout' => [['connection_timeout' => 0], 'must be a positive integer'],
     'request timeout' => [['request_timeout' => -1], 'must be a positive integer'],
-    'non-integer receive batch size' => [['receive_batch_size' => '1'], 'must be an integer from 1 through 10'],
+    'non-canonical receive batch size' => [['receive_batch_size' => '+1'], 'must be an integer from 1 through 10'],
+    'boolean receive batch size' => [['receive_batch_size' => true], 'must be an integer from 1 through 10'],
     'receive batch size below minimum' => [['receive_batch_size' => 0], 'must be an integer from 1 through 10'],
     'receive batch size above maximum' => [['receive_batch_size' => 11], 'must be an integer from 1 through 10'],
-    'non-integer visibility timeout' => [['visibility_timeout' => '30'], 'must be an integer from 1 through 43200'],
+    'non-canonical visibility timeout' => [['visibility_timeout' => ' 30 '], 'must be an integer from 1 through 43200'],
     'visibility timeout below minimum' => [['visibility_timeout' => 0], 'must be an integer from 1 through 43200'],
     'visibility timeout above maximum' => [['visibility_timeout' => 43_201], 'must be an integer from 1 through 43200'],
     'FIFO mode' => [['fifo' => 'true'], 'must be a boolean'],

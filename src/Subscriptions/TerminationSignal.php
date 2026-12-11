@@ -8,6 +8,7 @@ use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\NullStore;
 use Illuminate\Contracts\Cache\Repository as Cache;
 use Illuminate\Contracts\Config\Repository as Config;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 
 class TerminationSignal
@@ -46,10 +47,9 @@ class TerminationSignal
 
         if ($store instanceof ArrayStore || $store instanceof NullStore) {
             $name = $this->config->get('cache.default', 'default');
+            $storeName = is_string($name) ? $name : 'default';
 
-            throw ConsumerException::unsupportedTerminationCacheStore(
-                is_string($name) ? $name : 'default',
-            );
+            throw ConfigurationException::unsupportedTerminationCacheStore($storeName);
         }
     }
 

@@ -6,7 +6,7 @@ namespace Spoolrail\Spoolrail\Subscriptions;
 
 use Closure;
 use Spoolrail\Spoolrail\Contracts\MessageHandler;
-use Spoolrail\Spoolrail\Exceptions\InvalidSubscriptionException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Topology\LogicalName;
 
 class Subscription
@@ -70,7 +70,7 @@ class Subscription
     public function drainMessagesQueuedFor(string $formerName): self
     {
         if (! LogicalName::isValidSubscription($formerName)) {
-            throw InvalidSubscriptionException::invalidName($formerName);
+            throw ConfigurationException::invalidSubscriptionName($formerName);
         }
 
         ($this->registerDrainTarget)($formerName);
@@ -96,7 +96,7 @@ class Subscription
     private function requireName(string $value, string $label): string
     {
         if (trim($value) === '') {
-            throw InvalidSubscriptionException::emptySetting($label);
+            throw ConfigurationException::emptySubscriptionSetting($label);
         }
 
         return $value;

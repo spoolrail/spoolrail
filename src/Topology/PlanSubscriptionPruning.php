@@ -4,9 +4,8 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Topology;
 
-use InvalidArgumentException;
-use LogicException;
-use Spoolrail\Spoolrail\Exceptions\SubscriptionPruningException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\SpoolrailManager;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
@@ -22,7 +21,7 @@ class PlanSubscriptionPruning
     public function __invoke(string $connectionName, ?string $retiredPrefix): SubscriptionPruningPlan
     {
         $topology = $this->manager->connection($connectionName)->topology()
-            ?? throw new LogicException("Spoolrail connection [$connectionName] does not provide package-managed topology.");
+            ?? throw TopologyException::unsupportedConnection($connectionName);
 
         $targetPrefix = $this->targetPrefix($retiredPrefix);
         $declaredSubscriptions = $retiredPrefix === null
@@ -30,7 +29,7 @@ class PlanSubscriptionPruning
             : [];
 
         if ($retiredPrefix === null && $declaredSubscriptions === []) {
-            throw SubscriptionPruningException::noDeclaredSubscriptions($connectionName);
+            throw TopologyException::cannotPruneWithoutDeclaredSubscriptions($connectionName);
         }
 
         return new SubscriptionPruningPlan(
@@ -54,9 +53,7 @@ class PlanSubscriptionPruning
         $targetPrefix = $this->prefix->validateFormer($retiredPrefix);
 
         if ($targetPrefix === $currentPrefix) {
-            throw new InvalidArgumentException(
-                "Ownership prefix [$currentPrefix] is current and cannot be supplied as a retired prefix.",
-            );
+            throw ConfigurationException::cannotRetireCurrentOwnershipPrefix($currentPrefix);
         }
 
         return $targetPrefix;

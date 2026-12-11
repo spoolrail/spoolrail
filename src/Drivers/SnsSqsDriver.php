@@ -22,7 +22,8 @@ use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
 use Spoolrail\Spoolrail\Delivery;
-use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\SnsSqs\ConnectionConfig;
 use Spoolrail\Spoolrail\SnsSqs\PendingBatchSettlement;
@@ -92,12 +93,16 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     ): void {
         try {
             $request = $this->publicationRequest($topic, $body, $headers, $orderingKey);
+        } catch (ConfigurationException|InvalidMessageException $exception) {
+            throw $exception;
         } catch (Throwable $exception) {
             throw PublicationException::notSent($exception);
         }
 
         try {
             $this->sns->publish($request);
+        } catch (ConfigurationException|InvalidMessageException $exception) {
+            throw $exception;
         } catch (CredentialsException|InvalidArgumentException $exception) {
             throw PublicationException::notSent($exception);
         } catch (AwsException $exception) {
@@ -116,7 +121,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             $queueUrl = $this->queueUrl($subscription);
             $promise = $this->sqs->receiveMessageAsync($this->receiveRequest($queueUrl));
         } catch (Throwable $exception) {
-            $fail(ConsumptionException::consumerStopped($exception));
+            $fail($exception);
 
             return;
         }
@@ -134,9 +139,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
                 $received($deliveries);
             },
-            function (Throwable $exception) use ($fail): void {
-                $fail(ConsumptionException::consumerStopped($exception));
-            },
+            $fail,
         );
     }
 
@@ -181,7 +184,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
                 'ReceiptHandle' => $delivery->receipt->handle,
             ]);
         } catch (Throwable $exception) {
-            $fail(ConsumptionException::settlementFailed($exception));
+            $fail($exception);
 
             return;
         }
@@ -191,9 +194,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             function () use ($acknowledged): void {
                 $acknowledged();
             },
-            function (Throwable $exception) use ($fail): void {
-                $fail(ConsumptionException::settlementFailed($exception));
-            },
+            $fail,
         );
     }
 
@@ -212,7 +213,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
                 'VisibilityTimeout' => 0,
             ]);
         } catch (Throwable $exception) {
-            $fail(ConsumptionException::settlementFailed($exception));
+            $fail($exception);
 
             return;
         }
@@ -222,9 +223,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             function () use ($released): void {
                 $released();
             },
-            function (Throwable $exception) use ($fail): void {
-                $fail(ConsumptionException::settlementFailed($exception));
-            },
+            $fail,
         );
     }
 
@@ -410,27 +409,16 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             $this->config->fifo(),
         );
 
-        $queueUrl = $this->findQueueUrl($queueName);
+        $queueUrl = $this->sqs->getQueueUrl([
+            'QueueName' => $queueName,
+            'QueueOwnerAWSAccountId' => $this->config->accountId(),
+        ])->get('QueueUrl');
 
         if (! is_string($queueUrl) || $queueUrl === '') {
-            throw ConsumptionException::consumerStopped(
-                new UnexpectedValueException('SQS GetQueueUrl returned no queue URL.'),
-            );
+            throw new UnexpectedValueException('SQS GetQueueUrl returned no queue URL.');
         }
 
         return $this->queueUrls[$subscription] = $queueUrl;
-    }
-
-    private function findQueueUrl(string $queueName): mixed
-    {
-        try {
-            return $this->sqs->getQueueUrl([
-                'QueueName' => $queueName,
-                'QueueOwnerAWSAccountId' => $this->config->accountId(),
-            ])->get('QueueUrl');
-        } catch (Throwable $exception) {
-            throw ConsumptionException::consumerStopped($exception);
-        }
     }
 
     /**
@@ -455,9 +443,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     private function delivery(string $queueUrl, mixed $message): Delivery
     {
         if (! is_array($message)) {
-            throw ConsumptionException::consumerStopped(
-                new UnexpectedValueException('SQS returned an invalid message delivery.'),
-            );
+            throw new UnexpectedValueException('SQS returned an invalid message delivery.');
         }
 
         $attributes = $this->messageMap($message, 'Attributes');
@@ -498,9 +484,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         $value = $message[$key] ?? null;
 
         if (! is_string($value) || $value === '') {
-            throw ConsumptionException::consumerStopped(
-                new UnexpectedValueException('SQS returned a delivery without a body or receipt handle.'),
-            );
+            throw new UnexpectedValueException('SQS returned a delivery without a body or receipt handle.');
         }
 
         return $value;
@@ -609,7 +593,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         try {
             $promise = $sendChunk($queueUrl, $deliveries);
         } catch (Throwable $exception) {
-            $settlement->recordFailure(ConsumptionException::settlementFailed($exception));
+            $settlement->recordFailure($exception);
             $settlement->finishChunk();
 
             return;
@@ -636,7 +620,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
                 );
             },
             function (Throwable $exception) use ($settlement): void {
-                $settlement->recordFailure(ConsumptionException::settlementFailed($exception));
+                $settlement->recordFailure($exception);
                 $settlement->finishChunk();
             },
         );
@@ -685,7 +669,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
      * @return array{
      *     settled: list<Delivery<Receipt>>,
      *     retryable: list<Delivery<Receipt>>,
-     *     failure: ?ConsumptionException,
+     *     failure: ?UnexpectedValueException,
      * }
      */
     private function parseSettlementChunkResult(
@@ -729,9 +713,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         }
 
         if (count($handled) < count($deliveries)) {
-            $failure ??= ConsumptionException::settlementFailed(
-                new UnexpectedValueException("SQS $operation did not report the outcome of every delivery."),
-            );
+            $failure ??= new UnexpectedValueException("SQS $operation did not report the outcome of every delivery.");
         }
 
         return [
@@ -867,7 +849,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     /**
      * @param  array<array-key, mixed>  $entry
      */
-    private function batchEntryFailure(string $operation, array $entry): ConsumptionException
+    private function batchEntryFailure(string $operation, array $entry): UnexpectedValueException
     {
         $code = $this->optionalString($entry, 'Code') ?? 'UnknownError';
         $message = $this->optionalString($entry, 'Message');
@@ -875,7 +857,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             ? "SQS $operation failed with [$code]: $message"
             : "SQS $operation failed with [$code].";
 
-        return ConsumptionException::settlementFailed(new UnexpectedValueException($details));
+        return new UnexpectedValueException($details);
     }
 
     /**

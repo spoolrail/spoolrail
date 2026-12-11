@@ -4,9 +4,7 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Exceptions;
 
-use LengthException;
-
-class MessageTooLargeException extends LengthException implements SpoolrailException
+class MessageTooLargeException extends InvalidMessageException
 {
     public function __construct(
         public readonly int $bytes,
