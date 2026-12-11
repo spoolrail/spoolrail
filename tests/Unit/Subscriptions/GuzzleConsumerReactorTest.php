@@ -154,3 +154,134 @@ test('continues cancelling remaining operations when one cancel callback throws'
     // --- Assert ---
     expect($cancelled)->toBe(['second']);
 });
+
+test('backs off instead of busy-spinning while waiting on a delayed transfer', function (): void {
+    // --- Arrange ---
+    $handler = new CurlMultiHandler(['select_timeout' => 0.05]);
+    $reactor = new GuzzleConsumerReactor($handler, 50);
+    $settled = false;
+    $promise = $handler(new Request('GET', 'http://127.0.0.1:1'), ['delay' => 80]);
+    $reactor->track(
+        $promise,
+        function () use (&$settled): void {
+            $settled = true;
+        },
+        function () use (&$settled): void {
+            $settled = true;
+        },
+    );
+
+    // --- Act ---
+    $startedAt = microtime(true);
+    $deadline = $startedAt + 2.0;
+    $ticks = 0;
+
+    try {
+        while ($promise->getState() === PromiseInterface::PENDING && microtime(true) < $deadline) {
+            $reactor->wait();
+            $ticks++;
+        }
+    } finally {
+        $reactor->cancelPending();
+    }
+
+    $elapsedSeconds = microtime(true) - $startedAt;
+
+    // --- Assert ---
+    expect($promise->getState())->not->toBe(PromiseInterface::PENDING);
+    expect($settled)->toBeTrue();
+    expect($ticks)->toBeLessThan(50);
+    expect($elapsedSeconds)->toBeLessThan(0.5);
+});
+
+test('respects wakeAfterMicroseconds and idleWaitMilliseconds during delayed transfer backoff', function (): void {
+    // --- Arrange ---
+    $zeroBudgetHandler = new CurlMultiHandler(['select_timeout' => 0.05]);
+    $zeroBudgetReactor = new GuzzleConsumerReactor($zeroBudgetHandler, 50);
+    $zeroBudgetPromise = $zeroBudgetHandler(new Request('GET', 'http://127.0.0.1:1'), ['delay' => 500]);
+    $zeroBudgetReactor->track($zeroBudgetPromise, static function (): void {}, static function (): void {});
+
+    $boundedWakeHandler = new CurlMultiHandler(['select_timeout' => 0.05]);
+    $boundedWakeReactor = new GuzzleConsumerReactor($boundedWakeHandler, 50);
+    $boundedWakePromise = $boundedWakeHandler(new Request('GET', 'http://127.0.0.1:1'), ['delay' => 500]);
+    $boundedWakeReactor->track($boundedWakePromise, static function (): void {}, static function (): void {});
+
+    $boundedIdleHandler = new CurlMultiHandler(['select_timeout' => 0.05]);
+    $boundedIdleReactor = new GuzzleConsumerReactor($boundedIdleHandler, 1);
+    $boundedIdlePromise = $boundedIdleHandler(new Request('GET', 'http://127.0.0.1:1'), ['delay' => 500]);
+    $boundedIdleReactor->track($boundedIdlePromise, static function (): void {}, static function (): void {});
+
+    try {
+        // --- Act ---
+        $zeroBudgetStartedAt = microtime(true);
+        for ($i = 0; $i < 35; $i++) {
+            $zeroBudgetReactor->wait(0);
+        }
+        $zeroBudgetElapsed = microtime(true) - $zeroBudgetStartedAt;
+
+        $boundedWakeStartedAt = microtime(true);
+        for ($i = 0; $i < 35; $i++) {
+            $boundedWakeReactor->wait(1_000);
+        }
+        $boundedWakeElapsed = microtime(true) - $boundedWakeStartedAt;
+
+        $boundedIdleStartedAt = microtime(true);
+        for ($i = 0; $i < 35; $i++) {
+            $boundedIdleReactor->wait();
+        }
+        $boundedIdleElapsed = microtime(true) - $boundedIdleStartedAt;
+    } finally {
+        $zeroBudgetReactor->cancelPending();
+        $boundedWakeReactor->cancelPending();
+        $boundedIdleReactor->cancelPending();
+    }
+
+    // --- Assert ---
+    expect($zeroBudgetElapsed)->toBeLessThan(0.08);
+    expect($boundedWakeElapsed)->toBeGreaterThanOrEqual(0.015);
+    expect($boundedWakeElapsed)->toBeLessThan(0.20);
+    expect($boundedIdleElapsed)->toBeGreaterThanOrEqual(0.015);
+    expect($boundedIdleElapsed)->toBeLessThan(0.20);
+});
+
+test('does not back off when completions immediately track replacement operations', function (): void {
+    // --- Arrange ---
+    $reactor = new GuzzleConsumerReactor(
+        new CurlMultiHandler(['select_timeout' => 0.05]),
+        50,
+    );
+    $completions = 0;
+    $current = null;
+
+    $trackNext = function () use (&$trackNext, &$current, &$completions, $reactor): void {
+        $current = new Promise;
+        $reactor->track(
+            $current,
+            function () use (&$trackNext, &$completions): void {
+                $completions++;
+                $trackNext();
+            },
+            static function (): void {},
+        );
+    };
+
+    $trackNext();
+
+    // --- Act ---
+    $startedAt = microtime(true);
+
+    try {
+        for ($i = 0; $i < 20; $i++) {
+            $current?->resolve('ok');
+            $reactor->wait();
+        }
+    } finally {
+        $reactor->cancelPending();
+    }
+
+    $elapsedSeconds = microtime(true) - $startedAt;
+
+    // --- Assert ---
+    expect($completions)->toBe(20);
+    expect($elapsedSeconds)->toBeLessThan(0.05);
+});
