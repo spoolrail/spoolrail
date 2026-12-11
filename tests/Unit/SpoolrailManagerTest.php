@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Aws\Exception\CredentialsException;
 use Aws\Sqs\Exception\SqsException;
 use Google\ApiCore\ApiException;
 use Google\Rpc\Code;
@@ -163,6 +164,134 @@ test('retries and rejects SQS HTTP 503 settlement responses as SqsException thro
     expect($acknowledged)->toBeFalse();
     expect($failure)->toBeInstanceOf(SqsException::class);
     expect($failure->getStatusCode())->toBe(503);
+});
+
+test('settles async SQS consumer operations without deadlocking when container credentials fail', function (): void {
+    // --- Arrange ---
+    $missingSharedFile = sys_get_temp_dir().'/spoolrail-missing-aws-file-'.uniqid('', true);
+    $restoreEnv = overrideAwsEnvironment([
+        'AWS_ACCESS_KEY_ID' => null,
+        'AWS_SECRET_ACCESS_KEY' => null,
+        'AWS_SESSION_TOKEN' => null,
+        'AWS_WEB_IDENTITY_TOKEN_FILE' => null,
+        'AWS_ROLE_ARN' => null,
+        'AWS_PROFILE' => null,
+        'AWS_SHARED_CREDENTIALS_FILE' => $missingSharedFile,
+        'AWS_CONFIG_FILE' => $missingSharedFile,
+        'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI' => null,
+        'AWS_CONTAINER_CREDENTIALS_FULL_URI' => 'http://127.0.0.1:1/creds',
+        'AWS_METADATA_SERVICE_NUM_ATTEMPTS' => '1',
+        'AWS_METADATA_SERVICE_TIMEOUT' => '1',
+    ]);
+
+    config()->set('spoolrail.consumer.idle_wait_milliseconds', 10);
+    config()->set('spoolrail.connections.snssqs', [
+        'driver' => 'snssqs',
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'endpoint' => 'http://127.0.0.1:1',
+    ]);
+
+    $driver = Spoolrail::connection('snssqs')->consumerDriver();
+    $acknowledged = false;
+    $failure = null;
+
+    try {
+        // --- Act ---
+        $driver->acknowledge(
+            new Delivery('{}', new SnsSqsReceipt('http://127.0.0.1:1/123456789012/warehouse-orders.fifo', 'handle-1')),
+            function () use (&$acknowledged): void {
+                $acknowledged = true;
+            },
+            function (Throwable $exception) use (&$failure): void {
+                $failure = $exception;
+            },
+        );
+
+        $deadline = microtime(true) + 0.5;
+
+        while (! $acknowledged && ! $failure instanceof Throwable && microtime(true) < $deadline) {
+            if ($driver instanceof CanWaitForConsumerIo) {
+                $driver->waitForConsumerIo();
+            }
+        }
+    } finally {
+        if ($driver instanceof CanClose) {
+            $driver->close();
+        }
+        $restoreEnv();
+    }
+
+    // --- Assert ---
+    expect($acknowledged)->toBeFalse();
+    expect($failure)->toBeInstanceOf(CredentialsException::class);
+});
+
+test('resolves default provider credentials for async SQS consumer operations when static keys are omitted', function (): void {
+    // --- Arrange ---
+    [$server, $address] = loopbackHttpServer();
+    $missingSharedFile = sys_get_temp_dir().'/spoolrail-missing-aws-file-'.uniqid('', true);
+    $restoreEnv = overrideAwsEnvironment([
+        'AWS_ACCESS_KEY_ID' => 'env-access-key',
+        'AWS_SECRET_ACCESS_KEY' => 'env-secret-key',
+        'AWS_SESSION_TOKEN' => null,
+        'AWS_WEB_IDENTITY_TOKEN_FILE' => null,
+        'AWS_ROLE_ARN' => null,
+        'AWS_PROFILE' => null,
+        'AWS_SHARED_CREDENTIALS_FILE' => $missingSharedFile,
+        'AWS_CONFIG_FILE' => $missingSharedFile,
+        'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI' => null,
+        'AWS_CONTAINER_CREDENTIALS_FULL_URI' => null,
+    ]);
+
+    config()->set('spoolrail.consumer.idle_wait_milliseconds', 10);
+    config()->set('spoolrail.connections.snssqs', [
+        'driver' => 'snssqs',
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'endpoint' => "http://$address",
+    ]);
+
+    $driver = Spoolrail::connection('snssqs')->consumerDriver();
+    $acknowledged = false;
+    $failure = null;
+    $successBody = json_encode([
+        'Successful' => [['Id' => '0']],
+        'Failed' => [],
+    ], JSON_THROW_ON_ERROR);
+
+    try {
+        // --- Act ---
+        $driver->acknowledge(
+            new Delivery('{}', new SnsSqsReceipt("http://$address/123456789012/warehouse-orders.fifo", 'handle-1')),
+            function () use (&$acknowledged): void {
+                $acknowledged = true;
+            },
+            function (Throwable $exception) use (&$failure): void {
+                $failure = $exception;
+            },
+        );
+
+        $requests = driveLoopbackUntilSettled(
+            $server,
+            $driver,
+            static function () use (&$acknowledged, &$failure): bool {
+                return $acknowledged || $failure instanceof Throwable;
+            },
+            static fn (): string => httpResponse(200, 'OK', 'application/x-amz-json-1.0', $successBody),
+        );
+    } finally {
+        if ($driver instanceof CanClose) {
+            $driver->close();
+        }
+        fclose($server);
+        $restoreEnv();
+    }
+
+    // --- Assert ---
+    expect($requests)->toBe(1);
+    expect($acknowledged)->toBeTrue();
+    expect($failure)->toBeNull();
 });
 
 test('rejects Pub/Sub HTTP 400 exactly-once settlement responses as ApiException through the consumer HTTP stack', function (): void {
@@ -368,4 +497,54 @@ function httpResponse(int $status, string $reason, string $contentType, string $
         ."Content-Length: $length\r\n"
         ."Connection: close\r\n\r\n"
         .$body;
+}
+
+/**
+ * @param  array<string, string|null>  $overrides
+ * @return Closure(): void
+ */
+function overrideAwsEnvironment(array $overrides): Closure
+{
+    $previous = [];
+
+    foreach ($overrides as $name => $value) {
+        $previous[$name] = [
+            'env' => getenv($name),
+            'server_exists' => array_key_exists($name, $_SERVER),
+            'server' => $_SERVER[$name] ?? null,
+            'env_exists' => array_key_exists($name, $_ENV),
+            'env_array' => $_ENV[$name] ?? null,
+        ];
+
+        if ($value === null) {
+            putenv($name);
+            unset($_SERVER[$name], $_ENV[$name]);
+        } else {
+            putenv("$name=$value");
+            $_SERVER[$name] = $value;
+            $_ENV[$name] = $value;
+        }
+    }
+
+    return static function () use ($previous): void {
+        foreach ($previous as $name => $state) {
+            if ($state['env'] === false) {
+                putenv($name);
+            } else {
+                putenv("$name={$state['env']}");
+            }
+
+            if ($state['server_exists']) {
+                $_SERVER[$name] = $state['server'];
+            } else {
+                unset($_SERVER[$name]);
+            }
+
+            if ($state['env_exists']) {
+                $_ENV[$name] = $state['env_array'];
+            } else {
+                unset($_ENV[$name]);
+            }
+        }
+    };
 }
