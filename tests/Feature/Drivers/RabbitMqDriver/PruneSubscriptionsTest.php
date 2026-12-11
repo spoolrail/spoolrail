@@ -29,8 +29,8 @@ test('warns when another managed connection is not inspected', function (): void
 test('deletes only undeclared subscriptions from an explicitly selected RabbitMQ connection', function (): void {
     // --- Arrange ---
     $prefix = app(OwnershipPrefix::class)->current();
-    $declaredQueueName = "$prefix-rabbit-orders";
-    $undeclaredQueueName = "$prefix-old-orders";
+    $declaredQueueName = "$prefix--rabbit-orders";
+    $undeclaredQueueName = "$prefix--old-orders";
 
     Spoolrail::subscribe('orders', 'old-orders', RecordingMessageHandler::class);
     Spoolrail::subscribe('orders', 'rabbit-orders', RecordingMessageHandler::class)
@@ -55,23 +55,28 @@ test('deletes only undeclared subscriptions from an explicitly selected RabbitMQ
     expect($this->rabbitMqQueueExists($undeclaredQueueName))->toBeFalse();
 });
 
-test('deletes every RabbitMQ subscription under an explicit retired prefix', function (): void {
+test('deletes every RabbitMQ subscription under an explicit retired prefix without touching a longer active prefix', function (): void {
     // --- Arrange ---
-    $retiredPrefix = 'retired-application';
-    $queueName = "$retiredPrefix-orders";
-    $this->declareRabbitMqQueue($queueName);
+    config()->set('spoolrail.prefix', 'billing-v2');
+    $retiredQueueName = 'billing--invoices';
+    $activeQueueName = 'billing-v2--invoices';
 
-    Spoolrail::subscribe('orders', 'orders', RecordingMessageHandler::class)
+    Spoolrail::subscribe('orders', 'invoices', RecordingMessageHandler::class)
         ->onConnection('rabbitmq');
+    $this->artisan('spoolrail:ensure-topology')->run();
+    $this->declareRabbitMqQueue($retiredQueueName);
 
     // --- Act ---
     $exitCode = $this->artisan(
-        "spoolrail:prune-subscriptions --connection=rabbitmq --retired-prefix=$retiredPrefix --force",
-    )->run();
+        'spoolrail:prune-subscriptions --connection=rabbitmq --retired-prefix=billing --force',
+    )
+        ->expectsOutputToContain("Deleted subscription resource [$retiredQueueName].")
+        ->run();
 
     // --- Assert ---
     expect($exitCode)->toBe(0);
-    expect($this->rabbitMqQueueExists($queueName))->toBeFalse();
+    expect($this->rabbitMqQueueExists($retiredQueueName))->toBeFalse();
+    expect($this->rabbitMqQueueExists($activeQueueName))->toBeTrue();
 });
 
 test('refuses to delete the current ownership prefix as retired', function (): void {

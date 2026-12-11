@@ -67,14 +67,14 @@ function compatibleQuorumTopologyResponses(array $arguments = []): array
             'auto_delete' => false,
             'internal' => false,
         ], 200],
-        'GET queues/%2F/application-a-warehouse' => [[
+        'GET queues/%2F/application-a--warehouse' => [[
             'type' => 'quorum',
             'durable' => true,
             'exclusive' => false,
             'auto_delete' => false,
             'arguments' => $arguments,
         ], 200],
-        'GET queues/%2F/application-a-warehouse/bindings' => [[
+        'GET queues/%2F/application-a--warehouse/bindings' => [[
             [
                 'source' => 'orders',
                 'destination_type' => 'queue',
@@ -112,14 +112,14 @@ test('accepts compatible existing topology when the virtual host defaults new qu
             'auto_delete' => false,
             'internal' => false,
         ], 200],
-        'GET queues/%2F/application-a-warehouse' => [[
+        'GET queues/%2F/application-a--warehouse' => [[
             'type' => 'classic',
             'durable' => true,
             'exclusive' => false,
             'auto_delete' => false,
             'arguments' => [],
         ], 200],
-        'GET queues/%2F/application-a-warehouse/bindings' => [[
+        'GET queues/%2F/application-a--warehouse/bindings' => [[
             [
                 'source' => 'orders',
                 'destination_type' => 'queue',
@@ -232,7 +232,7 @@ test('rejects an existing transient queue', function (): void {
             'auto_delete' => false,
             'internal' => false,
         ], 200],
-        'GET queues/%2F/application-a-warehouse' => [[
+        'GET queues/%2F/application-a--warehouse' => [[
             'type' => 'classic',
             'durable' => false,
             'exclusive' => false,
@@ -257,7 +257,7 @@ test('rejects an existing queue with an unsupported type', function (): void {
             'auto_delete' => false,
             'internal' => false,
         ], 200],
-        'GET queues/%2F/application-a-warehouse' => [[
+        'GET queues/%2F/application-a--warehouse' => [[
             'type' => 'stream',
             'durable' => true,
             'exclusive' => false,
@@ -282,14 +282,14 @@ test('rejects a wrong or additional queue binding', function (array $bindings): 
             'auto_delete' => false,
             'internal' => false,
         ], 200],
-        'GET queues/%2F/application-a-warehouse' => [[
+        'GET queues/%2F/application-a--warehouse' => [[
             'type' => 'classic',
             'durable' => true,
             'exclusive' => false,
             'auto_delete' => false,
             'arguments' => [],
         ], 200],
-        'GET queues/%2F/application-a-warehouse/bindings' => [$bindings, 200],
+        'GET queues/%2F/application-a--warehouse/bindings' => [$bindings, 200],
     ]);
 
     // --- Act ---
@@ -331,14 +331,14 @@ test('accepts compatible existing classic and unlimited quorum queues', function
             'auto_delete' => false,
             'internal' => false,
         ], 200],
-        'GET queues/%2F/application-a-warehouse' => [[
+        'GET queues/%2F/application-a--warehouse' => [[
             'type' => $type,
             'durable' => true,
             'exclusive' => false,
             'auto_delete' => false,
             'arguments' => $arguments,
         ], 200],
-        'GET queues/%2F/application-a-warehouse/bindings' => [[
+        'GET queues/%2F/application-a--warehouse/bindings' => [[
             [
                 'source' => 'orders',
                 'destination_type' => 'queue',
@@ -366,7 +366,7 @@ test('accepts an existing quorum queue with an unlimited regular policy', functi
         'GET policies/%2F' => [[
             [
                 'name' => 'unlimited',
-                'pattern' => '^application-a-',
+                'pattern' => '^application-a--',
                 'apply-to' => 'quorum_queues',
                 'priority' => 10,
                 'definition' => ['delivery-limit' => -1],
@@ -393,7 +393,7 @@ test('rejects an existing quorum queue without a verifiable unlimited delivery l
     // --- Assert ---
     expect($action)->toThrow(
         TopologyException::class,
-        'RabbitMQ quorum queue [application-a-warehouse] does not have a verifiable unlimited delivery limit.',
+        'RabbitMQ quorum queue [application-a--warehouse] does not have a verifiable unlimited delivery limit.',
     );
 });
 
@@ -403,7 +403,7 @@ test('rejects a finite regular or operator policy', function (string $endpoint):
         "GET $endpoint/%2F" => [[
             [
                 'name' => 'finite',
-                'pattern' => '^application-a-',
+                'pattern' => '^application-a--',
                 'apply-to' => 'quorum_queues',
                 'priority' => 10,
                 'definition' => ['delivery-limit' => 20],
@@ -442,14 +442,14 @@ test('rejects a finite delivery limit from any combined source', function (
         [],
         [[
             'name' => 'finite',
-            'pattern' => '^application-a-',
+            'pattern' => '^application-a--',
             'apply-to' => 'quorum_queues',
             'priority' => 10,
             'definition' => ['delivery-limit' => 20],
         ]],
         [[
             'name' => 'unlimited',
-            'pattern' => '^application-a-',
+            'pattern' => '^application-a--',
             'apply-to' => 'quorum_queues',
             'priority' => 10,
             'definition' => ['delivery-limit' => -1],
@@ -460,7 +460,7 @@ test('rejects a finite delivery limit from any combined source', function (
         [],
         [[
             'name' => 'unlimited',
-            'pattern' => '^application-a-',
+            'pattern' => '^application-a--',
             'apply-to' => 'quorum_queues',
             'priority' => 10,
             'definition' => ['delivery-limit' => -1],
@@ -470,7 +470,7 @@ test('rejects a finite delivery limit from any combined source', function (
         ['x-delivery-limit' => -1],
         [[
             'name' => 'finite',
-            'pattern' => '^application-a-',
+            'pattern' => '^application-a--',
             'apply-to' => 'quorum_queues',
             'priority' => 10,
             'definition' => ['delivery-limit' => 20],
@@ -486,7 +486,7 @@ test('rejects a finite regular policy before creating a missing quorum queue', f
         'GET policies/%2F' => [[
             [
                 'name' => 'finite',
-                'pattern' => '^application-a-',
+                'pattern' => '^application-a--',
                 'apply-to' => 'quorum_queues',
                 'priority' => 10,
                 'definition' => ['delivery-limit' => 20],
@@ -510,7 +510,7 @@ test('accepts equal-priority policies only when every possible winner is unlimit
         'GET policies/%2F' => [[
             [
                 'name' => 'unlimited-a',
-                'pattern' => '^application-a-',
+                'pattern' => '^application-a--',
                 'apply-to' => 'quorum_queues',
                 'priority' => 10,
                 'definition' => ['delivery-limit' => -1],
@@ -540,7 +540,7 @@ test('rejects conflicting equal-priority policy winners', function (): void {
         'GET policies/%2F' => [[
             [
                 'name' => 'unlimited',
-                'pattern' => '^application-a-',
+                'pattern' => '^application-a--',
                 'apply-to' => 'quorum_queues',
                 'priority' => 10,
                 'definition' => ['delivery-limit' => -1],
@@ -597,14 +597,14 @@ test('creates a missing binding for an otherwise compatible existing queue', fun
             'auto_delete' => false,
             'internal' => false,
         ], 200],
-        'GET queues/%2F/application-a-warehouse' => [[
+        'GET queues/%2F/application-a--warehouse' => [[
             'type' => 'classic',
             'durable' => true,
             'exclusive' => false,
             'auto_delete' => false,
             'arguments' => [],
         ], 200],
-        'GET queues/%2F/application-a-warehouse/bindings' => [[], 200],
+        'GET queues/%2F/application-a--warehouse/bindings' => [[], 200],
     ]);
 
     // --- Act ---
@@ -613,7 +613,7 @@ test('creates a missing binding for an otherwise compatible existing queue', fun
     // --- Assert ---
     $http->assertSent(
         static fn (Request $request): bool => $request->method() === 'POST'
-            && str_ends_with($request->url(), '/api/bindings/%2F/e/orders/q/application-a-warehouse'),
+            && str_ends_with($request->url(), '/api/bindings/%2F/e/orders/q/application-a--warehouse'),
     );
 });
 
@@ -624,11 +624,12 @@ test('reports only undeclared queue names inside the ownership namespace', funct
             'page' => 1,
             'page_count' => 1,
             'items' => [
-                ['name' => 'application-b-orders'],
-                ['name' => 'application-a-returns'],
+                ['name' => 'application-b--orders'],
+                ['name' => 'application-a-v2--orders'],
+                ['name' => 'application-a--returns'],
                 ['name' => null],
-                ['name' => 'application-a-orders'],
-                ['name' => 'application-a-accounts'],
+                ['name' => 'application-a--orders'],
+                ['name' => 'application-a--accounts'],
             ],
         ], 200],
     ]);
@@ -641,8 +642,8 @@ test('reports only undeclared queue names inside the ownership namespace', funct
 
     // --- Assert ---
     expect($queueNames)->toBe([
-        'application-a-accounts',
-        'application-a-returns',
+        'application-a--accounts',
+        'application-a--returns',
     ]);
 });
 
@@ -650,7 +651,7 @@ test('shares one topic exchange while keeping application queue namespaces disti
     // --- Arrange ---
     [$applicationA, $applicationAHttp] = rabbitMqTopology([
         'GET exchanges/%2F/orders' => [[], 404],
-        'GET queues/%2F/application-a-warehouse' => [[], 404],
+        'GET queues/%2F/application-a--warehouse' => [[], 404],
     ]);
     [$applicationB, $applicationBHttp] = rabbitMqTopology([
         'GET exchanges/%2F/orders' => [[
@@ -659,7 +660,7 @@ test('shares one topic exchange while keeping application queue namespaces disti
             'auto_delete' => false,
             'internal' => false,
         ], 200],
-        'GET queues/%2F/application-b-warehouse' => [[], 404],
+        'GET queues/%2F/application-b--warehouse' => [[], 404],
     ]);
 
     // --- Act ---
@@ -673,7 +674,7 @@ test('shares one topic exchange while keeping application queue namespaces disti
     );
     $applicationAHttp->assertSent(
         static fn (Request $request): bool => $request->method() === 'PUT'
-            && str_ends_with($request->url(), '/api/queues/%2F/application-a-warehouse'),
+            && str_ends_with($request->url(), '/api/queues/%2F/application-a--warehouse'),
     );
     $applicationBHttp->assertNotSent(
         static fn (Request $request): bool => $request->method() === 'PUT'
@@ -681,15 +682,15 @@ test('shares one topic exchange while keeping application queue namespaces disti
     );
     $applicationBHttp->assertSent(
         static fn (Request $request): bool => $request->method() === 'PUT'
-            && str_ends_with($request->url(), '/api/queues/%2F/application-b-warehouse'),
+            && str_ends_with($request->url(), '/api/queues/%2F/application-b--warehouse'),
     );
     $applicationAHttp->assertSent(
         static fn (Request $request): bool => $request->method() === 'POST'
-            && str_ends_with($request->url(), '/api/bindings/%2F/e/orders/q/application-a-warehouse'),
+            && str_ends_with($request->url(), '/api/bindings/%2F/e/orders/q/application-a--warehouse'),
     );
     $applicationBHttp->assertSent(
         static fn (Request $request): bool => $request->method() === 'POST'
-            && str_ends_with($request->url(), '/api/bindings/%2F/e/orders/q/application-b-warehouse'),
+            && str_ends_with($request->url(), '/api/bindings/%2F/e/orders/q/application-b--warehouse'),
     );
 });
 

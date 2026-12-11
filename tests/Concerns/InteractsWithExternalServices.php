@@ -31,25 +31,14 @@ trait InteractsWithExternalServices
 
         Dotenv::createUnsafeMutable($path, '.env.external')->load();
 
-        $prefix = $this->requiredExternalEnvironment('SPOOLRAIL_PREFIX');
-
-        if (
-            strlen((string) $prefix) > 24
-            || preg_match('/\Aspoolrail-(?:[a-z0-9]+-)*external(?:-[a-z0-9]+)*\z/', (string) $prefix) !== 1
-        ) {
-            throw new RuntimeException(
-                'External tests require SPOOLRAIL_PREFIX to begin with [spoolrail-], include an [external] segment, use only lowercase letters, digits, and single hyphens, and contain at most 24 characters.',
-            );
-        }
-
         $runId = bin2hex(random_bytes(4));
 
-        $this->externalPrefix = $prefix;
-        $this->externalResourceStem = "$prefix-";
+        $this->externalPrefix = 'spoolrail-tests';
+        $this->externalResourceStem = "$this->externalPrefix--";
         $this->externalTopic = "{$this->externalResourceStem}$runId-events";
         $this->externalSubscription = "consumer-$runId";
 
-        config()->set('spoolrail.prefix', $prefix);
+        config()->set('spoolrail.prefix', $this->externalPrefix);
     }
 
     /**

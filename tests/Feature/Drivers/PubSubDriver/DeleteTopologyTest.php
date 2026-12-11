@@ -10,34 +10,35 @@ use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
 
 uses(InteractsWithPubSub::class);
 
-test('deletes retired-prefix subscriptions without touching the current prefix', function (): void {
+test('deletes retired-prefix subscriptions without touching a longer active prefix', function (): void {
     // --- Arrange ---
-    Spoolrail::subscribe('orders', 'current-orders', RecordingMessageHandler::class)
+    config()->set('spoolrail.prefix', 'billing-v2');
+    Spoolrail::subscribe('orders', 'invoices', RecordingMessageHandler::class)
         ->onConnection('pubsub');
     $this->artisan('spoolrail:ensure-topology')->run();
 
     $retiredSubscription = new Subscription(
         'orders',
-        'old-orders',
+        'invoices',
         RecordingMessageHandler::class,
         static function (): void {},
     );
     Spoolrail::connection('pubsub')->topology()?->planSync(
         [$retiredSubscription],
-        'retired-application',
+        'billing',
     )->apply();
 
     // --- Act ---
     $exitCode = $this->artisan(
-        'spoolrail:prune-subscriptions --connection=pubsub --retired-prefix=retired-application --force',
+        'spoolrail:prune-subscriptions --connection=pubsub --retired-prefix=billing --force',
     )
-        ->expectsOutputToContain('Deleted subscription resource [retired-application-old-orders].')
+        ->expectsOutputToContain('Deleted subscription resource [billing--invoices].')
         ->run();
 
     // --- Assert ---
     expect($exitCode)->toBe(0);
-    expect($this->pubSubSubscription('current-orders')->exists())->toBeTrue();
-    expect($this->pubSubSubscription('old-orders', 'retired-application')->exists())->toBeFalse();
+    expect($this->pubSubSubscription('invoices', 'billing-v2')->exists())->toBeTrue();
+    expect($this->pubSubSubscription('invoices', 'billing')->exists())->toBeFalse();
 });
 
 test('refuses to delete a topic while it has subscriptions', function (): void {

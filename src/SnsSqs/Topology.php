@@ -432,7 +432,7 @@ class Topology implements CanManageTopology
     private function ownedQueueUrls(string $ownershipPrefix): array
     {
         $owned = [];
-        $namespace = "$ownershipPrefix-";
+        $namespace = "$ownershipPrefix--";
 
         $pages = $this->sqs->getPaginator('ListQueues', [
             'QueueNamePrefix' => $namespace,

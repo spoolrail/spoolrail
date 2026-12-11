@@ -9,6 +9,7 @@ use Google\Cloud\PubSub\Subscription;
 use Illuminate\Support\Str;
 use RuntimeException;
 use Spoolrail\Spoolrail\PubSub\ConnectionConfig;
+use Spoolrail\Spoolrail\PubSub\ResourceName;
 use Spoolrail\Spoolrail\SpoolrailManager;
 use Throwable;
 
@@ -43,7 +44,7 @@ trait InteractsWithExternalPubSub
     protected function externalPubSubSubscription(): Subscription
     {
         return $this->externalPubSub->subscription(
-            "$this->externalPrefix-$this->externalSubscription",
+            ResourceName::subscription($this->externalPrefix, $this->externalSubscription),
         );
     }
 

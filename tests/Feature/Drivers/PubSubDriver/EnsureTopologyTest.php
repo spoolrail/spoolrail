@@ -161,7 +161,7 @@ test('fails immutable ordering preflight before creating or updating resources',
     // --- Arrange ---
     $this->pubsub->createTopic('orders');
     $this->pubsub->subscribe(
-        config('spoolrail.prefix').'-warehouse-orders',
+        config('spoolrail.prefix').'--warehouse-orders',
         'orders',
         [
             'enableMessageOrdering' => false,
@@ -193,7 +193,7 @@ test('reconciles exactly-once delivery in place when ordering is compatible', fu
     // --- Arrange ---
     $this->pubsub->createTopic('orders');
     $this->pubsub->subscribe(
-        config('spoolrail.prefix').'-warehouse-orders',
+        config('spoolrail.prefix').'--warehouse-orders',
         'orders',
         [
             'enableMessageOrdering' => true,

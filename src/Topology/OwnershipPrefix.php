@@ -9,9 +9,9 @@ use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 
 class OwnershipPrefix
 {
-    public const int MAX_CHARACTERS = 24;
+    public const int MAX_CHARACTERS = 23;
 
-    private const string PATTERN = '/\A[A-Za-z][A-Za-z0-9_-]*\z/';
+    private const string PATTERN = '/\A[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*\z/';
 
     public function __construct(
         private Repository $config,

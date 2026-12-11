@@ -611,7 +611,7 @@ test('acknowledges a batch of Pub/Sub deliveries in one request', function (): v
     expect((string) $requests[0]->getUri())->toContain(':acknowledge');
     expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR))
         ->toBe([
-            'subscription' => 'projects/spoolrail/subscriptions/warehouse-warehouse-orders',
+            'subscription' => 'projects/spoolrail/subscriptions/warehouse--warehouse-orders',
             'ackIds' => ['ack-id', 'ack-id-2', 'ack-id-3'],
         ]);
 });
@@ -626,7 +626,7 @@ test('chunks batched acknowledgments to stay within the Pub/Sub request byte bud
     };
     $handler = new GuzzleMockHandler([$recordOk, $recordOk]);
     $driver = pubSubDriver(subscriberHandler: $handler);
-    $subscriptionPath = 'projects/spoolrail/subscriptions/warehouse-warehouse-orders';
+    $subscriptionPath = 'projects/spoolrail/subscriptions/warehouse--warehouse-orders';
     $ackOne = 'a'.str_repeat('1', 150_000);
     $ackTwo = 'b'.str_repeat('2', 150_000);
     $ackThree = 'c'.str_repeat('3', 150_000);
@@ -839,7 +839,7 @@ test('retries only deliveries within their acknowledgment deadline budget after 
         },
     ]);
     $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10);
-    $subscriptionPath = 'projects/spoolrail/subscriptions/warehouse-warehouse-orders';
+    $subscriptionPath = 'projects/spoolrail/subscriptions/warehouse--warehouse-orders';
     $expiredDelivery = pubSubDelivery($subscriptionPath, 'ack-expired', 100.0);
     $freshDelivery = pubSubDelivery($subscriptionPath, 'ack-fresh', 105.0);
 
@@ -910,7 +910,7 @@ test('releases a batch of Pub/Sub deliveries in one modifyAckDeadline request', 
     expect((string) $requests[0]->getUri())->toContain(':modifyAckDeadline');
     expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR))
         ->toBe([
-            'subscription' => 'projects/spoolrail/subscriptions/warehouse-warehouse-orders',
+            'subscription' => 'projects/spoolrail/subscriptions/warehouse--warehouse-orders',
             'ackIds' => ['ack-id', 'ack-id-2', 'ack-id-3'],
         ]);
 });
@@ -937,7 +937,7 @@ test('chunks batched releases within the Pub/Sub request byte budget and reports
         },
     ]);
     $driver = pubSubDriver(subscriberHandler: $handler);
-    $subscriptionPath = 'projects/spoolrail/subscriptions/warehouse-warehouse-orders';
+    $subscriptionPath = 'projects/spoolrail/subscriptions/warehouse--warehouse-orders';
     $ackOne = 'a'.str_repeat('1', 150_000);
     $ackTwo = 'b'.str_repeat('2', 150_000);
     $ackThree = 'c'.str_repeat('3', 150_000);

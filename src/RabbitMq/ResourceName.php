@@ -12,7 +12,7 @@ class ResourceName
 
     public static function queue(string $ownershipPrefix, string $subscription): string
     {
-        $queueName = "$ownershipPrefix-$subscription";
+        $queueName = "$ownershipPrefix--$subscription";
 
         if (strlen($queueName) > self::MAX_BYTES) {
             throw ConfigurationException::derivedSubscriptionNameTooLong(

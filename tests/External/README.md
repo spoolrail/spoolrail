@@ -8,13 +8,13 @@ Copy the example environment and edit the local file:
 cp .env.external.example .env.external
 ```
 
-`SPOOLRAIL_PREFIX` marks resources owned by the External suite. Keep the default unless runs may overlap in the same cloud environment; runs sharing a prefix can delete each other's resources during setup or cleanup.
+The External suite manages cloud resources under the fixed `spoolrail-tests` ownership prefix (`spoolrail-tests--` namespace). Avoid running overlapping external test runs against the same cloud environment because setup and cleanup delete every resource in that namespace.
 
 ## AWS
 
 Use a dedicated least-privilege IAM user on your AWS account; never use root credentials.
 
-[Create a customer-managed IAM policy](https://docs.aws.amazon.com/IAM/latest/UserGuide/tutorial_managed-policies.html) and attach it to your test IAM user. In the IAM console, open **Policies → Create policy → JSON**, paste the document below after replacing `REGION` and `ACCOUNT_ID` with their actual values, then save and attach the policy. If `SPOOLRAIL_PREFIX` differs from the default, replace `spoolrail-tests-external` too.
+[Create a customer-managed IAM policy](https://docs.aws.amazon.com/IAM/latest/UserGuide/tutorial_managed-policies.html) and attach it to your test IAM user. In the IAM console, open **Policies → Create policy → JSON**, paste the document below after replacing `REGION` and `ACCOUNT_ID` with their actual values, then save and attach the policy.
 
 ```json
 {
@@ -39,7 +39,7 @@ Use a dedicated least-privilege IAM user on your AWS account; never use root cre
                 "sns:Subscribe",
                 "sns:Unsubscribe"
             ],
-            "Resource": "arn:aws:sns:REGION:ACCOUNT_ID:spoolrail-tests-external-*"
+            "Resource": "arn:aws:sns:REGION:ACCOUNT_ID:spoolrail-tests--*"
         },
         {
             "Sid": "UseExternalTestQueues",
@@ -54,7 +54,7 @@ Use a dedicated least-privilege IAM user on your AWS account; never use root cre
                 "sqs:ReceiveMessage",
                 "sqs:SetQueueAttributes"
             ],
-            "Resource": "arn:aws:sqs:REGION:ACCOUNT_ID:spoolrail-tests-external-*"
+            "Resource": "arn:aws:sqs:REGION:ACCOUNT_ID:spoolrail-tests--*"
         }
     ]
 }
@@ -92,9 +92,9 @@ Requests are billable; see [Amazon SNS pricing](https://aws.amazon.com/sns/prici
 
 ## Finding and Cleaning Up Artifacts
 
-Successful tests request deletion of every resource under `<prefix>-`. AWS deletions can remain visible briefly because SNS removes subscriptions asynchronously and SQS delays reuse of a deleted queue name; the next run uses a new short identifier and refreshes any retained artifacts before testing.
+Successful tests request deletion of every resource under `spoolrail-tests--`. AWS deletions can remain visible briefly because SNS removes subscriptions asynchronously and SQS delays reuse of a deleted queue name; the next run uses a new short identifier and refreshes any retained artifacts before testing.
 
-Load the untracked environment into the current shell before using the AWS CLI, then list artifacts with its credentials, Region, and resource prefix:
+Load the untracked environment into the current shell before using the AWS CLI, then list artifacts with its credentials and Region:
 
 ```bash
 set -a
@@ -103,11 +103,11 @@ set +a
 
 aws sns list-topics \
     --region "$AWS_DEFAULT_REGION" \
-    --query "Topics[?contains(TopicArn, ':${SPOOLRAIL_PREFIX}-')].TopicArn"
+    --query "Topics[?contains(TopicArn, ':spoolrail-tests--')].TopicArn"
 
 aws sqs list-queues \
     --region "$AWS_DEFAULT_REGION" \
-    --queue-name-prefix "${SPOOLRAIL_PREFIX}-"
+    --queue-name-prefix "spoolrail-tests--"
 ```
 
 Delete retained topics with `aws sns delete-topic --topic-arn ARN` and queues with `aws sqs delete-queue --queue-url URL`. Deleting a suite-owned SNS topic also removes its associated SNS subscription.
@@ -117,11 +117,11 @@ List Google Pub/Sub artifacts in the dedicated project:
 ```bash
 gcloud pubsub subscriptions list \
     --project=PROJECT_ID \
-    --filter="name:spoolrail-tests-external-"
+    --filter="name:spoolrail-tests--"
 
 gcloud pubsub topics list \
     --project=PROJECT_ID \
-    --filter="name:spoolrail-tests-external-"
+    --filter="name:spoolrail-tests--"
 ```
 
 Delete retained subscriptions before their topics with `gcloud pubsub subscriptions delete NAME --project=PROJECT_ID` and `gcloud pubsub topics delete NAME --project=PROJECT_ID`.

@@ -32,8 +32,8 @@ test('synchronizes every referenced RabbitMQ connection after preflight', functi
 
     // --- Assert ---
     expect($exitCode)->toBe(0);
-    expect($this->rabbitMqQueueExists("$prefix-rabbit-orders"))->toBeTrue();
-    expect($this->rabbitMqQueueExists("$prefix-secondary-orders"))->toBeTrue();
+    expect($this->rabbitMqQueueExists("$prefix--rabbit-orders"))->toBeTrue();
+    expect($this->rabbitMqQueueExists("$prefix--secondary-orders"))->toBeTrue();
 });
 
 test('reports every RabbitMQ preflight failure before applying a valid plan', function (): void {
@@ -61,14 +61,14 @@ test('reports every RabbitMQ preflight failure before applying a valid plan', fu
 
     // --- Assert ---
     expect($exitCode)->toBe(Command::FAILURE);
-    expect($this->rabbitMqQueueExists("$prefix-rabbit-orders"))->toBeFalse();
+    expect($this->rabbitMqQueueExists("$prefix--rabbit-orders"))->toBeFalse();
 });
 
 test('accepts repeated synchronization without replacing an existing quorum queue', function (): void {
     // --- Arrange ---
     $this->defaultToQuorumQueues();
 
-    $queueName = app(OwnershipPrefix::class)->current().'-warehouse';
+    $queueName = app(OwnershipPrefix::class)->current().'--warehouse';
 
     Spoolrail::subscribe('orders', 'warehouse', RecordingMessageHandler::class)
         ->onConnection('rabbitmq');

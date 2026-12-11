@@ -72,6 +72,6 @@ trait InteractsWithPubSub
     ): Subscription {
         $prefix = $ownershipPrefix ?? config('spoolrail.prefix');
 
-        return $this->pubsub->subscription("$prefix-$subscription");
+        return $this->pubsub->subscription("$prefix--$subscription");
     }
 }
