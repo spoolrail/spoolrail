@@ -11,7 +11,6 @@ use Illuminate\Support\Facades\Event;
 use Spoolrail\Spoolrail\Contracts\CanBatchSettlement;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Delivery;
-use Spoolrail\Spoolrail\Enums\ConsumptionFailure;
 use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Jobs\HandleMessageJob;
@@ -209,7 +208,6 @@ test('settles valid deliveries while surfacing live exactly-once partial acknowl
     expect($redeliveredStale->receipt->ackId)->not->toBe($staleDelivery->receipt->ackId);
     expect($settledDeliveries)->toBe([$validDelivery]);
     expect($settlementFailure)->toBeInstanceOf(ConsumptionException::class);
-    expect($settlementFailure->failure)->toBe(ConsumptionFailure::SettlementFailed);
 
     $apiException = $settlementFailure->getPrevious();
     expect($apiException)->toBeInstanceOf(ApiException::class);

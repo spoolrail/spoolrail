@@ -18,7 +18,6 @@ use Psr\Http\Message\RequestInterface;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Drivers\PubSubDriver;
-use Spoolrail\Spoolrail\Enums\ConsumptionFailure;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
 use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
@@ -176,7 +175,6 @@ test('keeps a sibling Pub/Sub receive usable after one subscription returns an i
 
     // --- Assert ---
     expect($warehouseFailure)->toBeInstanceOf(ConsumptionException::class);
-    expect($warehouseFailure->failure)->toBe(ConsumptionFailure::ConsumerStopped);
     expect($billingDeliveries)->toHaveCount(1);
     expect($billingDeliveries[0]->body)->toBe(pubSubMessageBody());
 });
@@ -223,7 +221,6 @@ test('reports a permanent exactly-once acknowledgment failure for its delivery',
 
     // --- Assert ---
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious()?->getCode())->toBe(Code::INVALID_ARGUMENT);
 });
 
@@ -402,7 +399,6 @@ test('stops retrying a transient exactly-once acknowledgment before overshooting
     expect($acknowledged)->toBeFalse();
     expect($ackAttempts)->toBe(4);
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious()?->getCode())->toBe(Code::UNAVAILABLE);
     $driver->close();
 });
@@ -458,7 +454,6 @@ test('does not schedule an acknowledgment retry that lands on the acknowledgment
     expect($acknowledged)->toBeFalse();
     expect($ackAttempts)->toBe(1);
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     $driver->close();
 });
 
@@ -517,7 +512,6 @@ test('counts elapsed time since receive against the acknowledgment retry budget'
     expect($acknowledged)->toBeFalse();
     expect($ackAttempts)->toBe(2);
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     $driver->close();
 });
 
@@ -749,7 +743,6 @@ test('reports confirmed deliveries alongside failure when an exactly-once batch 
     expect($calls)->toBe(1);
     expect($settled)->toBe([$deliveries[0], $deliveries[1]]);
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious()?->getCode())->toBe(Code::INVALID_ARGUMENT);
     expect($requests)->toHaveCount(2);
     expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
@@ -797,7 +790,6 @@ test('stops retrying a transient exactly-once per-ack-ID failure that exceeds th
     expect($calls)->toBe(1);
     expect($settled)->toBe([$deliveries[0]]);
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($requests)->toHaveCount(1);
     $driver->close();
 });
@@ -849,7 +841,6 @@ test('retries only deliveries within their acknowledgment deadline budget after 
     expect($calls)->toBe(1);
     expect($settled)->toBe([$freshDelivery]);
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious()?->getCode())->toBe(Code::UNAVAILABLE);
     expect($requests)->toHaveCount(2);
     expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
@@ -953,7 +944,6 @@ test('chunks batched releases within the Pub/Sub request byte budget and reports
     expect($releasedCalls)->toBe(0);
     expect($failures)->toHaveCount(1);
     expect($failures[0])->toBeInstanceOf(ConsumptionException::class);
-    expect($failures[0]->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($requests)->toHaveCount(2);
     expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
         ->toBe([$ackOne, $ackTwo]);

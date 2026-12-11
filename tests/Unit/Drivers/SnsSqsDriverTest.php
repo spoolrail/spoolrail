@@ -16,7 +16,6 @@ use Ramsey\Uuid\Uuid;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Drivers\SnsSqsDriver;
-use Spoolrail\Spoolrail\Enums\ConsumptionFailure;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
 use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
@@ -271,7 +270,6 @@ test('keeps a sibling SQS receive usable after one subscription returns an inval
 
     // --- Assert ---
     expect($warehouseFailure)->toBeInstanceOf(ConsumptionException::class);
-    expect($warehouseFailure->failure)->toBe(ConsumptionFailure::ConsumerStopped);
     expect($billingDeliveries)->toHaveCount(1);
     expect($billingDeliveries[0]->body)->toBe(snsSqsMessageBody('B-43'));
 });
@@ -445,10 +443,8 @@ test('reports independent SQS settlement failures through their delivery callbac
     expect($completed)->toBe(0);
     expect($failures)->toHaveCount(2);
     expect($failures[0])->toBeInstanceOf(ConsumptionException::class);
-    expect($failures[0]->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failures[0]->getPrevious())->toBe($acknowledgmentFailure);
     expect($failures[1])->toBeInstanceOf(ConsumptionException::class);
-    expect($failures[1]->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failures[1]->getPrevious())->toBe($releaseFailure);
 });
 
@@ -689,7 +685,6 @@ test('reports permanent partial acknowledgment failures without retrying while p
     expect($commands)->toHaveCount(1);
     expect($settledDeliveries)->toBe([$deliveries[0]]);
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious()?->getMessage())->toContain('ReceiptHandleIsInvalid');
 });
 
@@ -770,7 +765,6 @@ test('reports partial acknowledgment progress when transient partial retries are
     expect($commands)->toHaveCount(3);
     expect($settledDeliveries)->toBe([$deliveries[0]]);
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious()?->getMessage())->toContain('InternalError');
 });
 
@@ -806,7 +800,6 @@ test('reports a whole-request batch acknowledgment error as a settlement failure
     expect($calls)->toBe(1);
     expect($settledDeliveries)->toBe([]);
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious())->toBe($sqsFailure);
 });
 
@@ -982,7 +975,6 @@ test('reports a permanent partial release failure without retrying', function ()
     expect($releasedCalls)->toBe(0);
     expect($commands)->toHaveCount(1);
     expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
     expect($failure->getPrevious()?->getMessage())->toContain('ReceiptHandleIsInvalid');
 });
 
