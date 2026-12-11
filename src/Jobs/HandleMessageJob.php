@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Jobs;
 
+use DateTimeInterface;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Queue\InteractsWithQueue;
@@ -42,6 +43,26 @@ class HandleMessageJob
     public function displayName(): string
     {
         return $this->resolveHandlerClass() ?? self::class;
+    }
+
+    public function retryUntil(): DateTimeInterface|int|null
+    {
+        $handlerClass = $this->resolveHandlerClass();
+
+        if ($handlerClass === null || ! method_exists($handlerClass, 'retryUntil')) {
+            return null;
+        }
+
+        $handler = new ReflectionClass($handlerClass)->newInstanceWithoutConstructor();
+
+        if (! method_exists($handler, 'retryUntil')) {
+            return null;
+        }
+
+        /** @var DateTimeInterface|int|null $retryUntil */
+        $retryUntil = $handler->retryUntil();
+
+        return $retryUntil;
     }
 
     /**

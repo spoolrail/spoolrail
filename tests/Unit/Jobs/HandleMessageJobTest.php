@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Debug\ExceptionHandler;
+use Illuminate\Contracts\Queue\Factory as QueueFactory;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Mockery\MockInterface;
 use Spoolrail\Spoolrail\Contracts\MessageHandler;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Jobs\HandleMessageJob;
+use Spoolrail\Spoolrail\Jobs\HandlerQueuePolicy;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
 use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
@@ -385,6 +390,125 @@ test('reports handler tag failures and falls back to default tags', function ():
         'spoolrail:type:order.created',
     ]);
     expect($reported)->toBe([$failure]);
+});
+
+test('refreshes the handler retry deadline when a failed job is retried through queue:retry', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'database');
+    config()->set('queue.failed.driver', 'database-uuids');
+    config()->set('queue.failed.database', 'testing');
+
+    Schema::connection('testing')->create('jobs', function (Blueprint $blueprint): void {
+        $blueprint->id();
+        $blueprint->string('queue')->index();
+        $blueprint->longText('payload');
+        $blueprint->unsignedTinyInteger('attempts');
+        $blueprint->unsignedInteger('reserved_at')->nullable();
+        $blueprint->unsignedInteger('available_at');
+        $blueprint->unsignedInteger('created_at');
+    });
+    Schema::connection('testing')->create('failed_jobs', function (Blueprint $blueprint): void {
+        $blueprint->id();
+        $blueprint->string('uuid')->unique();
+        $blueprint->text('connection');
+        $blueprint->text('queue');
+        $blueprint->longText('payload');
+        $blueprint->longText('exception');
+        $blueprint->timestamp('failed_at')->useCurrent();
+    });
+
+    $handler = new class extends RecordingMessageHandler
+    {
+        public function retryUntil(): DateTimeInterface
+        {
+            return now()->addMinutes(5);
+        }
+    };
+    RecordingMessageHandler::reset();
+
+    $subscriptions = new SubscriptionRegistry;
+    $subscriptions->subscribe('orders', 'warehouse-orders', $handler::class);
+    app()->instance(SubscriptionRegistry::class, $subscriptions);
+
+    $this->travelTo(CarbonImmutable::parse('2026-07-15 12:00:00 UTC'));
+
+    $job = new HandleMessageJob(
+        Message::make('order.created', ['reference' => 'A-42'])->withTransport(new TransportContext(
+            driver: 'array',
+            connectionName: 'array',
+            topic: 'orders',
+            subscription: 'warehouse-orders',
+            headers: [],
+        )),
+    );
+    (new HandlerQueuePolicy)->apply($handler::class, $job);
+
+    app(QueueFactory::class)->connection('database')->push($job);
+
+    $initialRow = DB::connection('testing')->table('jobs')->first();
+    expect($initialRow)->not->toBeNull();
+    $initialPayload = json_decode((string) $initialRow->payload, true, 512, JSON_THROW_ON_ERROR);
+    expect($initialPayload['retryUntil'])->toBe(CarbonImmutable::parse('2026-07-15 12:05:00 UTC')->getTimestamp());
+
+    DB::connection('testing')->table('jobs')->delete();
+    $failedId = app('queue.failer')->log(
+        'database',
+        'default',
+        (string) $initialRow->payload,
+        new RuntimeException('Temporary failure.'),
+    );
+
+    $this->travelTo(CarbonImmutable::parse('2026-07-15 12:10:00 UTC'));
+
+    // --- Act ---
+    $this->artisan('queue:retry', ['id' => [$failedId]])->assertSuccessful();
+
+    // --- Assert ---
+    $retriedRow = DB::connection('testing')->table('jobs')->first();
+    expect($retriedRow)->not->toBeNull();
+    $retriedPayload = json_decode((string) $retriedRow->payload, true, 512, JSON_THROW_ON_ERROR);
+    expect($retriedPayload['retryUntil'])->toBe(CarbonImmutable::parse('2026-07-15 12:15:00 UTC')->getTimestamp());
+    expect(RecordingMessageHandler::$constructions)->toBe(0);
+});
+
+test('returns null from retryUntil without constructing the handler when it defines none', function (): void {
+    // --- Arrange ---
+    RecordingMessageHandler::reset();
+
+    $job = new HandleMessageJob(
+        Message::make('order.created', [])->withTransport(new TransportContext(
+            driver: 'array',
+            connectionName: 'array',
+            topic: 'orders',
+            subscription: 'warehouse-orders',
+            headers: [],
+        )),
+    );
+
+    $subscriptions = new SubscriptionRegistry;
+    $subscriptions->subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class);
+    app()->instance(SubscriptionRegistry::class, $subscriptions);
+
+    // --- Act & Assert ---
+    expect($job->retryUntil())->toBeNull();
+    expect(RecordingMessageHandler::$constructions)->toBe(0);
+});
+
+test('returns null from retryUntil when its subscription is no longer registered', function (): void {
+    // --- Arrange ---
+    $job = new HandleMessageJob(
+        Message::make('order.created', [])->withTransport(new TransportContext(
+            driver: 'array',
+            connectionName: 'array',
+            topic: 'orders',
+            subscription: 'removed-subscription',
+            headers: [],
+        )),
+    );
+    app()->instance(SubscriptionRegistry::class, new SubscriptionRegistry);
+
+    // --- Act & Assert ---
+    expect($job->retryUntil())->toBeNull();
 });
 
 function createNamedMessageHandlerMock(string $name): MessageHandler&MockInterface
