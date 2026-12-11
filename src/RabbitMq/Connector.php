@@ -62,24 +62,23 @@ class Connector
      */
     public function amqpConfiguration(ConnectionConfig $config, string $host): AMQPConnectionConfig
     {
+        $connectionTimeout = (float) $config->connectionTimeout();
+        $heartbeat = $config->heartbeat();
+        $readWriteTimeout = max(3.0, $connectionTimeout, $heartbeat * 2.0);
+
         $amqpConfiguration = new AMQPConnectionConfig;
         $amqpConfiguration->setHost($host);
         $amqpConfiguration->setPort($config->port());
         $amqpConfiguration->setUser($config->username());
         $amqpConfiguration->setPassword($config->password());
         $amqpConfiguration->setVhost($config->virtualHost());
-        $amqpConfiguration->setConnectionTimeout($config->connectionTimeout());
-
-        $heartbeat = $config->heartbeat();
-
+        $amqpConfiguration->setConnectionTimeout($connectionTimeout);
         $amqpConfiguration->setHeartbeat($heartbeat);
         $amqpConfiguration->setKeepalive($heartbeat === 0);
         $amqpConfiguration->setConnectionName("spoolrail:$config->connectionName");
-
-        $readWriteTimeout = max(3.0, $heartbeat * 2.0);
-
         $amqpConfiguration->setReadTimeout($readWriteTimeout);
         $amqpConfiguration->setWriteTimeout($readWriteTimeout);
+        $amqpConfiguration->setChannelRPCTimeout($connectionTimeout);
 
         if ($config->scheme() === 'amqps') {
             $amqpConfiguration->setIsSecure(true);

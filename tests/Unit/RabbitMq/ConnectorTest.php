@@ -32,6 +32,7 @@ test('maps AMQPS identity heartbeat timeouts and private CA into a verified AMQP
     expect($amqpConfiguration->getVhost())->toBe('orders/production');
     expect($amqpConfiguration->getConnectionName())->toBe('spoolrail:events');
     expect($amqpConfiguration->getConnectionTimeout())->toBe(7.0);
+    expect($amqpConfiguration->getChannelRPCTimeout())->toBe(7.0);
     expect($amqpConfiguration->getHeartbeat())->toBe(45);
     expect($amqpConfiguration->isKeepalive())->toBeFalse();
     expect($amqpConfiguration->getReadTimeout())->toBe(90.0);
@@ -57,6 +58,25 @@ test('uses TCP keepalive and a usable socket timeout when the heartbeat is zero'
     expect($amqpConfiguration->isKeepalive())->toBeTrue();
     expect($amqpConfiguration->getReadTimeout())->toBe(3.0);
     expect($amqpConfiguration->getWriteTimeout())->toBe(3.0);
+    expect($amqpConfiguration->getChannelRPCTimeout())->toBe(3.0);
+});
+
+test('raises socket read and write timeouts when connection timeout exceeds twice the heartbeat', function (): void {
+    // --- Arrange ---
+    $connectionConfig = new ConnectionConfig('events', [
+        'host' => 'rabbit.internal',
+        'connection_timeout' => 10,
+        'heartbeat' => 2,
+    ]);
+
+    // --- Act ---
+    $amqpConfiguration = (new Connector)->amqpConfiguration($connectionConfig, 'rabbit.internal');
+
+    // --- Assert ---
+    expect($amqpConfiguration->getConnectionTimeout())->toBe(10.0);
+    expect($amqpConfiguration->getChannelRPCTimeout())->toBe(10.0);
+    expect($amqpConfiguration->getReadTimeout())->toBe(10.0);
+    expect($amqpConfiguration->getWriteTimeout())->toBe(10.0);
 });
 
 test('rejects a detected RabbitMQ version older than 4.3', function (): void {
