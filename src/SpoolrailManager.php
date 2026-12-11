@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail;
 
+use Aws\Handler\Guzzle\GuzzleHandler;
 use Aws\Sns\SnsClient;
 use Aws\Sqs\SqsClient;
 use Aws\Sts\StsClient;
 use Closure;
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\V1\Client\SubscriberClient;
+use GuzzleHttp\Client;
 use GuzzleHttp\Handler\CurlMultiHandler;
+use GuzzleHttp\HandlerStack;
 use Illuminate\Contracts\Config\Repository;
 use Illuminate\Contracts\Container\BindingResolutionException;
 use Illuminate\Contracts\Foundation\Application;
@@ -365,7 +368,9 @@ class SpoolrailManager
             ->idleWaitMilliseconds();
         $httpHandler = $this->newConsumerHttpHandler($idleWaitMilliseconds);
         $consumerOptions = $connectionConfig->clientOptions();
-        $consumerOptions['http_handler'] = $httpHandler;
+        $consumerOptions['http_handler'] = new GuzzleHandler(new Client([
+            'handler' => HandlerStack::create($httpHandler),
+        ]));
 
         $consumerSqs = new SqsClient($consumerOptions);
         $topology = new SnsSqsTopology(

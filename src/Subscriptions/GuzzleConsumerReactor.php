@@ -38,12 +38,20 @@ class GuzzleConsumerReactor
 
         $operation->then(
             function (mixed $result) use ($id, $completed): void {
+                if (! isset($this->pending[$id])) {
+                    return;
+                }
+
                 unset($this->pending[$id]);
 
                 /** @var TResult $result */
                 $completed($result);
             },
             function (mixed $reason) use ($id, $fail): void {
+                if (! isset($this->pending[$id])) {
+                    return;
+                }
+
                 unset($this->pending[$id]);
                 $fail($reason instanceof Throwable
                     ? $reason
@@ -70,10 +78,11 @@ class GuzzleConsumerReactor
 
     public function cancelPending(): void
     {
-        foreach ($this->pending as $operation) {
+        $pending = $this->pending;
+        $this->pending = [];
+
+        foreach ($pending as $operation) {
             $operation->cancel();
         }
-
-        $this->pending = [];
     }
 }

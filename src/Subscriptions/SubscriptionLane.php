@@ -5,13 +5,26 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Subscriptions;
 
 use Illuminate\Contracts\Queue\Queue;
+use Illuminate\Queue\SyncQueue;
 use Spoolrail\Spoolrail\Delivery;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageEnvelopeException;
 
 /** @internal */
 class SubscriptionLane
 {
     /** @var list<Delivery<mixed>> */
     private array $buffer = [];
+
+    /** @var list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageEnvelopeException}> */
+    private array $pendingAcknowledgments = [];
+
+    private ?float $oldestPendingAcknowledgmentAt = null;
+
+    private bool $acknowledging = false;
+
+    private ?float $acknowledgingSince = null;
+
+    private bool $failureRecordedBeforeFlush = false;
 
     /** @var list<Delivery<mixed>> */
     private array $releases = [];
@@ -64,7 +77,9 @@ class SubscriptionLane
 
     public function hasReadyDelivery(): bool
     {
-        return ! $this->active instanceof Delivery && $this->buffer !== [];
+        return ! $this->active instanceof Delivery
+            && ! $this->acknowledging
+            && $this->buffer !== [];
     }
 
     /** @return Delivery<mixed> */
@@ -81,10 +96,93 @@ class SubscriptionLane
         $this->active = null;
     }
 
+    /** @param  Delivery<mixed>  $delivery */
+    public function queueAcknowledgment(
+        Delivery $delivery,
+        ?InvalidMessageEnvelopeException $discarded,
+        float $now,
+    ): void {
+        $this->active = null;
+        $this->pendingAcknowledgments[] = [
+            'delivery' => $delivery,
+            'discarded' => $discarded,
+        ];
+        $this->oldestPendingAcknowledgmentAt ??= $now;
+    }
+
+    public function shouldFlushAcknowledgments(
+        int $batchSize,
+        float $now,
+        float $maxAgeSeconds,
+    ): bool {
+        if ($this->acknowledging || $this->pendingAcknowledgments === []) {
+            return false;
+        }
+
+        if ($this->queue instanceof SyncQueue || $this->buffer === [] || $this->releases !== []) {
+            return true;
+        }
+
+        if (count($this->pendingAcknowledgments) >= $batchSize) {
+            return true;
+        }
+
+        return $this->oldestPendingAcknowledgmentAt !== null
+            && $now - $this->oldestPendingAcknowledgmentAt >= $maxAgeSeconds;
+    }
+
+    /**
+     * @return non-empty-list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageEnvelopeException}>
+     */
+    public function beginAcknowledgmentFlush(): array
+    {
+        $this->acknowledging = true;
+        $this->acknowledgingSince = $this->oldestPendingAcknowledgmentAt;
+
+        /** @var non-empty-list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageEnvelopeException}> $entries */
+        $entries = $this->pendingAcknowledgments;
+        $this->pendingAcknowledgments = [];
+        $this->oldestPendingAcknowledgmentAt = null;
+
+        return $entries;
+    }
+
+    public function batchAcknowledged(): void
+    {
+        $this->acknowledging = false;
+        $this->acknowledgingSince = null;
+        $this->failureRecordedBeforeFlush = false;
+    }
+
+    public function batchAcknowledgmentFailed(float $now): void
+    {
+        $this->acknowledging = false;
+        $this->acknowledgingSince = null;
+
+        if ($this->failureRecordedBeforeFlush) {
+            $this->failureRecordedBeforeFlush = false;
+
+            return;
+        }
+
+        $this->fail($now);
+    }
+
+    public function isAcknowledgmentInFlightOverdue(float $now, float $maxAgeSeconds): bool
+    {
+        return $this->acknowledging
+            && $this->acknowledgingSince !== null
+            && $now - $this->acknowledgingSince >= $maxAgeSeconds;
+    }
+
     public function failedBeforeAcknowledgment(float $now): void
     {
         if ($this->active instanceof Delivery) {
             $this->releases[] = $this->active;
+        }
+
+        if ($this->pendingAcknowledgments !== []) {
+            $this->failureRecordedBeforeFlush = true;
         }
 
         $this->fail($now);
@@ -105,7 +203,10 @@ class SubscriptionLane
 
     public function hasDeliveryToRelease(): bool
     {
-        return ! $this->releasing && $this->releases !== [];
+        return ! $this->releasing
+            && ! $this->acknowledging
+            && $this->pendingAcknowledgments === []
+            && $this->releases !== [];
     }
 
     /** @return Delivery<mixed> */
@@ -115,6 +216,18 @@ class SubscriptionLane
 
         /** @var Delivery<mixed> */
         return array_shift($this->releases);
+    }
+
+    /** @return non-empty-list<Delivery<mixed>> */
+    public function beginBatchRelease(): array
+    {
+        $this->releasing = true;
+
+        /** @var non-empty-list<Delivery<mixed>> $releases */
+        $releases = $this->releases;
+        $this->releases = [];
+
+        return $releases;
     }
 
     public function finishRelease(): void
@@ -131,6 +244,8 @@ class SubscriptionLane
     {
         return $this->active instanceof Delivery
             || $this->buffer !== []
+            || $this->pendingAcknowledgments !== []
+            || $this->acknowledging
             || $this->releases !== []
             || $this->releasing;
     }

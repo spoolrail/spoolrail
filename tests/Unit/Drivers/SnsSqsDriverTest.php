@@ -8,6 +8,7 @@ use Aws\Exception\CredentialsException;
 use Aws\MockHandler;
 use Aws\Result;
 use Aws\Sns\SnsClient;
+use Aws\Sqs\Exception\SqsException;
 use Aws\Sqs\SqsClient;
 use GuzzleHttp\Handler\CurlMultiHandler;
 use GuzzleHttp\Psr7\Response;
@@ -451,6 +452,540 @@ test('reports independent SQS settlement failures through their delivery callbac
     expect($failures[1]->getPrevious())->toBe($releaseFailure);
 });
 
+test('acknowledges a batch with positional entry IDs even when deliveries share a transport ID', function (): void {
+    // --- Arrange ---
+    $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders';
+    $commands = [];
+    $sqsHandler = new MockHandler([
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => [['Id' => '0'], ['Id' => '1']],
+                'Failed' => [],
+            ]);
+        },
+    ]);
+    $driver = snsSqsDriver(new MockHandler, $sqsHandler, fifo: false);
+    $deliveries = [
+        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1'), transportMessageId: 'duplicate-id'),
+        new Delivery(snsSqsMessageBody('A-2'), new Receipt($queueUrl, 'handle-2'), transportMessageId: 'duplicate-id'),
+    ];
+    $calls = 0;
+    $settledDeliveries = null;
+    $failure = null;
+
+    // --- Act ---
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+            $calls++;
+            $settledDeliveries = $settled;
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($driver->settlementBatchSize())->toBe(10);
+    expect($calls)->toBe(1);
+    expect($settledDeliveries)->toBe($deliveries);
+    expect($failure)->toBeNull();
+    expect($commands)->toHaveCount(1);
+    expect($commands[0]->getName())->toBe('DeleteMessageBatch');
+    expect($commands[0]->get('QueueUrl'))->toBe($queueUrl);
+    expect($commands[0]->get('Entries'))->toBe([
+        ['Id' => '0', 'ReceiptHandle' => 'handle-1'],
+        ['Id' => '1', 'ReceiptHandle' => 'handle-2'],
+    ]);
+});
+
+test('chunks batch acknowledgments into ten-entry SQS requests', function (): void {
+    // --- Arrange ---
+    $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
+    $commands = [];
+    $sqsHandler = new MockHandler([
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => array_map(
+                    static fn (int $index): array => ['Id' => (string) $index],
+                    range(0, 9),
+                ),
+                'Failed' => [],
+            ]);
+        },
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => [['Id' => '0'], ['Id' => '1']],
+                'Failed' => [],
+            ]);
+        },
+    ]);
+    $driver = snsSqsDriver(new MockHandler, $sqsHandler);
+    $deliveries = array_map(
+        static fn (int $index): Delivery => new Delivery(
+            snsSqsMessageBody("A-$index"),
+            new Receipt($queueUrl, "handle-$index"),
+        ),
+        range(1, 12),
+    );
+    $calls = 0;
+    $settledDeliveries = null;
+    $failure = null;
+
+    // --- Act ---
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+            $calls++;
+            $settledDeliveries = $settled;
+            $failure = $exception;
+        },
+    );
+
+    for ($tick = 0; $tick < 5 && $calls === 0; $tick++) {
+        $driver->waitForConsumerIo();
+    }
+
+    // --- Assert ---
+    expect($calls)->toBe(1);
+    expect($settledDeliveries)->toBe($deliveries);
+    expect($failure)->toBeNull();
+    expect($commands)->toHaveCount(2);
+    expect($commands[0]->getName())->toBe('DeleteMessageBatch');
+    expect($commands[0]->get('Entries'))->toHaveCount(10);
+    expect(array_column($commands[0]->get('Entries'), 'Id'))->toBe(array_map('strval', range(0, 9)));
+    expect($commands[1]->getName())->toBe('DeleteMessageBatch');
+    expect($commands[1]->get('Entries'))->toBe([
+        ['Id' => '0', 'ReceiptHandle' => 'handle-11'],
+        ['Id' => '1', 'ReceiptHandle' => 'handle-12'],
+    ]);
+});
+
+test('retries only transient partial acknowledgment failures without blocking another receive', function (): void {
+    // --- Arrange ---
+    $warehouseQueueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
+    $billingQueueUrl = 'http://localhost:4566/123456789012/billing-orders.fifo';
+    $clock = 100.0;
+    $deleteCommands = [];
+    $sqsHandler = new MockHandler([
+        function (CommandInterface $command) use (&$deleteCommands): Result {
+            $deleteCommands[] = $command;
+
+            return new Result([
+                'Successful' => [['Id' => '0']],
+                'Failed' => [[
+                    'Id' => '1',
+                    'SenderFault' => false,
+                    'Code' => 'InternalError',
+                    'Message' => 'SQS encountered an internal error.',
+                ]],
+            ]);
+        },
+        new Result(['QueueUrl' => $billingQueueUrl]),
+        new Result(['Messages' => [sqsDelivery('B-99', 'billing-handle')]]),
+        function (CommandInterface $command) use (&$deleteCommands): Result {
+            $deleteCommands[] = $command;
+
+            return new Result([
+                'Successful' => [['Id' => '0']],
+                'Failed' => [],
+            ]);
+        },
+    ]);
+    $driver = clockedSnsSqsDriver(new MockHandler, $sqsHandler, $clock);
+    $deliveries = [
+        new Delivery(snsSqsMessageBody('A-1'), new Receipt($warehouseQueueUrl, 'handle-1')),
+        new Delivery(snsSqsMessageBody('A-2'), new Receipt($warehouseQueueUrl, 'handle-2')),
+    ];
+    $calls = 0;
+    $settledDeliveries = null;
+    $failure = null;
+    $billingDeliveries = [];
+
+    // --- Act ---
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+            $calls++;
+            $settledDeliveries = $settled;
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    $driver->receive(
+        'billing-orders',
+        function (array $received) use (&$billingDeliveries): void {
+            $billingDeliveries = $received;
+        },
+        static function (): void {},
+    );
+    $driver->waitForConsumerIo();
+
+    $settledBeforeDue = $calls;
+    $clock += 0.05;
+    $driver->waitForConsumerIo();
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($billingDeliveries)->toHaveCount(1);
+    expect($billingDeliveries[0]->body)->toBe(snsSqsMessageBody('B-99'));
+    expect($settledBeforeDue)->toBe(0);
+    expect($calls)->toBe(1);
+    expect($settledDeliveries)->toBe($deliveries);
+    expect($failure)->toBeNull();
+    expect($deleteCommands)->toHaveCount(2);
+    expect($deleteCommands[1]->get('Entries'))->toBe([
+        ['Id' => '0', 'ReceiptHandle' => 'handle-2'],
+    ]);
+});
+
+test('reports permanent partial acknowledgment failures without retrying while preserving settled deliveries', function (): void {
+    // --- Arrange ---
+    $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
+    $commands = [];
+    $sqsHandler = new MockHandler([
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => [['Id' => '0']],
+                'Failed' => [[
+                    'Id' => '1',
+                    'SenderFault' => true,
+                    'Code' => 'ReceiptHandleIsInvalid',
+                    'Message' => 'The receipt handle has expired.',
+                ]],
+            ]);
+        },
+    ]);
+    $driver = snsSqsDriver(new MockHandler, $sqsHandler);
+    $deliveries = [
+        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1')),
+        new Delivery(snsSqsMessageBody('A-2'), new Receipt($queueUrl, 'handle-2')),
+    ];
+    $calls = 0;
+    $settledDeliveries = null;
+    $failure = null;
+
+    // --- Act ---
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+            $calls++;
+            $settledDeliveries = $settled;
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($calls)->toBe(1);
+    expect($commands)->toHaveCount(1);
+    expect($settledDeliveries)->toBe([$deliveries[0]]);
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($failure->getPrevious()?->getMessage())->toContain('ReceiptHandleIsInvalid');
+});
+
+test('reports partial acknowledgment progress when transient partial retries are exhausted', function (): void {
+    // --- Arrange ---
+    $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
+    $clock = 100.0;
+    $commands = [];
+    $sqsHandler = new MockHandler([
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => [['Id' => '0']],
+                'Failed' => [[
+                    'Id' => '1',
+                    'SenderFault' => false,
+                    'Code' => 'InternalError',
+                    'Message' => 'Temporary fault.',
+                ]],
+            ]);
+        },
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => [],
+                'Failed' => [[
+                    'Id' => '0',
+                    'SenderFault' => false,
+                    'Code' => 'InternalError',
+                    'Message' => 'Temporary fault.',
+                ]],
+            ]);
+        },
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => [],
+                'Failed' => [[
+                    'Id' => '0',
+                    'SenderFault' => false,
+                    'Code' => 'InternalError',
+                    'Message' => 'Temporary fault.',
+                ]],
+            ]);
+        },
+    ]);
+    $driver = clockedSnsSqsDriver(new MockHandler, $sqsHandler, $clock);
+    $deliveries = [
+        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1')),
+        new Delivery(snsSqsMessageBody('A-2'), new Receipt($queueUrl, 'handle-2')),
+    ];
+    $calls = 0;
+    $settledDeliveries = null;
+    $failure = null;
+
+    // --- Act ---
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+            $calls++;
+            $settledDeliveries = $settled;
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+    $clock += 0.05;
+    $driver->waitForConsumerIo();
+    $driver->waitForConsumerIo();
+    $clock += 0.10;
+    $driver->waitForConsumerIo();
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($calls)->toBe(1);
+    expect($commands)->toHaveCount(3);
+    expect($settledDeliveries)->toBe([$deliveries[0]]);
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($failure->getPrevious()?->getMessage())->toContain('InternalError');
+});
+
+test('reports a whole-request batch acknowledgment error as a settlement failure', function (): void {
+    // --- Arrange ---
+    $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
+    $client = new SqsClient(snsSqsClientOptions());
+    $sqsFailure = new SqsException(
+        'Service unavailable.',
+        $client->getCommand('DeleteMessageBatch'),
+        ['response' => new Response(503)],
+    );
+    $driver = snsSqsDriver(new MockHandler, new MockHandler([$sqsFailure]));
+    $deliveries = [
+        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1')),
+    ];
+    $calls = 0;
+    $settledDeliveries = null;
+    $failure = null;
+
+    // --- Act ---
+    $driver->acknowledgeBatch(
+        $deliveries,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+            $calls++;
+            $settledDeliveries = $settled;
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($calls)->toBe(1);
+    expect($settledDeliveries)->toBe([]);
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($failure->getPrevious())->toBe($sqsFailure);
+});
+
+test('releases a batch with zero visibility timeout and chunks beyond ten entries', function (): void {
+    // --- Arrange ---
+    $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
+    $commands = [];
+    $sqsHandler = new MockHandler([
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => array_map(
+                    static fn (int $index): array => ['Id' => (string) $index],
+                    range(0, 9),
+                ),
+                'Failed' => [],
+            ]);
+        },
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => [['Id' => '0'], ['Id' => '1']],
+                'Failed' => [],
+            ]);
+        },
+    ]);
+    $driver = snsSqsDriver(new MockHandler, $sqsHandler);
+    $deliveries = array_map(
+        static fn (int $index): Delivery => new Delivery(
+            snsSqsMessageBody("A-$index"),
+            new Receipt($queueUrl, "handle-$index"),
+        ),
+        range(1, 12),
+    );
+    $releasedCalls = 0;
+    $failure = null;
+
+    // --- Act ---
+    $driver->releaseBatch(
+        $deliveries,
+        function () use (&$releasedCalls): void {
+            $releasedCalls++;
+        },
+        function (Throwable $exception) use (&$failure): void {
+            $failure = $exception;
+        },
+    );
+
+    for ($tick = 0; $tick < 5 && $releasedCalls === 0 && ! $failure instanceof Throwable; $tick++) {
+        $driver->waitForConsumerIo();
+    }
+
+    // --- Assert ---
+    expect($releasedCalls)->toBe(1);
+    expect($failure)->toBeNull();
+    expect($commands)->toHaveCount(2);
+    expect($commands[0]->getName())->toBe('ChangeMessageVisibilityBatch');
+    expect($commands[0]->get('Entries'))->toHaveCount(10);
+    expect($commands[0]->get('Entries')[0])->toBe([
+        'Id' => '0',
+        'ReceiptHandle' => 'handle-1',
+        'VisibilityTimeout' => 0,
+    ]);
+    expect($commands[1]->getName())->toBe('ChangeMessageVisibilityBatch');
+    expect($commands[1]->get('Entries'))->toBe([
+        ['Id' => '0', 'ReceiptHandle' => 'handle-11', 'VisibilityTimeout' => 0],
+        ['Id' => '1', 'ReceiptHandle' => 'handle-12', 'VisibilityTimeout' => 0],
+    ]);
+});
+
+test('retries only transient partial release failures until the batch succeeds', function (): void {
+    // --- Arrange ---
+    $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
+    $clock = 100.0;
+    $commands = [];
+    $sqsHandler = new MockHandler([
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => [['Id' => '0']],
+                'Failed' => [[
+                    'Id' => '1',
+                    'SenderFault' => false,
+                    'Code' => 'ServiceUnavailable',
+                    'Message' => 'Retry shortly.',
+                ]],
+            ]);
+        },
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => [['Id' => '0']],
+                'Failed' => [],
+            ]);
+        },
+    ]);
+    $driver = clockedSnsSqsDriver(new MockHandler, $sqsHandler, $clock);
+    $deliveries = [
+        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1')),
+        new Delivery(snsSqsMessageBody('A-2'), new Receipt($queueUrl, 'handle-2')),
+    ];
+    $releasedCalls = 0;
+    $failure = null;
+
+    // --- Act ---
+    $driver->releaseBatch(
+        $deliveries,
+        function () use (&$releasedCalls): void {
+            $releasedCalls++;
+        },
+        function (Throwable $exception) use (&$failure): void {
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+    $clock += 0.05;
+    $driver->waitForConsumerIo();
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($releasedCalls)->toBe(1);
+    expect($failure)->toBeNull();
+    expect($commands)->toHaveCount(2);
+    expect($commands[1]->get('Entries'))->toBe([
+        ['Id' => '0', 'ReceiptHandle' => 'handle-2', 'VisibilityTimeout' => 0],
+    ]);
+});
+
+test('reports a permanent partial release failure without retrying', function (): void {
+    // --- Arrange ---
+    $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
+    $commands = [];
+    $sqsHandler = new MockHandler([
+        function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command;
+
+            return new Result([
+                'Successful' => [['Id' => '0']],
+                'Failed' => [[
+                    'Id' => '1',
+                    'SenderFault' => true,
+                    'Code' => 'ReceiptHandleIsInvalid',
+                    'Message' => 'Invalid receipt handle.',
+                ]],
+            ]);
+        },
+    ]);
+    $driver = snsSqsDriver(new MockHandler, $sqsHandler);
+    $deliveries = [
+        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1')),
+        new Delivery(snsSqsMessageBody('A-2'), new Receipt($queueUrl, 'handle-2')),
+    ];
+    $releasedCalls = 0;
+    $failure = null;
+
+    // --- Act ---
+    $driver->releaseBatch(
+        $deliveries,
+        function () use (&$releasedCalls): void {
+            $releasedCalls++;
+        },
+        function (Throwable $exception) use (&$failure): void {
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($releasedCalls)->toBe(0);
+    expect($commands)->toHaveCount(1);
+    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure->failure)->toBe(ConsumptionFailure::SettlementFailed);
+    expect($failure->getPrevious()?->getMessage())->toContain('ReceiptHandleIsInvalid');
+});
+
 /**
  * @return array<string, mixed>
  */
@@ -497,6 +1032,46 @@ function snsSqsDriver(
         new CurlMultiHandler(['select_timeout' => 0.001]),
         1,
     );
+}
+
+function clockedSnsSqsDriver(
+    MockHandler $snsHandler,
+    MockHandler $sqsHandler,
+    float &$clock,
+    bool $fifo = true,
+): SnsSqsDriver {
+    config()->set('spoolrail.prefix', 'warehouse');
+
+    $config = new ConnectionConfig('snssqs', [
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'fifo' => $fifo,
+    ]);
+
+    return new class($config, new SnsClient(snsSqsClientOptions($snsHandler)), new SqsClient(snsSqsClientOptions($sqsHandler)), Mockery::mock(CanManageTopology::class), app(OwnershipPrefix::class), new CurlMultiHandler(['select_timeout' => 0.001]), 1, $clock) extends SnsSqsDriver
+    {
+        /** @var float */
+        private mixed $clock;
+
+        public function __construct(
+            ConnectionConfig $config,
+            SnsClient $sns,
+            SqsClient $sqs,
+            CanManageTopology $topology,
+            OwnershipPrefix $ownershipPrefix,
+            CurlMultiHandler $httpHandler,
+            int $idleWaitMilliseconds,
+            float &$clock,
+        ) {
+            parent::__construct($config, $sns, $sqs, $topology, $ownershipPrefix, $httpHandler, $idleWaitMilliseconds);
+            $this->clock = &$clock;
+        }
+
+        protected function now(): float
+        {
+            return $this->clock;
+        }
+    };
 }
 
 function snsSqsMessageBody(string $reference = 'A-42'): string

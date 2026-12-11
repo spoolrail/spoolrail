@@ -10,9 +10,10 @@ use GuzzleHttp\Promise\Utils;
 use GuzzleHttp\Psr7\Request;
 use Spoolrail\Spoolrail\Subscriptions\GuzzleConsumerReactor;
 
-test('cancels every pending consumer operation during shutdown', function (): void {
+test('cancels every pending consumer operation during shutdown without invoking stale callbacks', function (): void {
     // --- Arrange ---
     $cancelled = [];
+    $completed = [];
     $failures = [];
     $reactor = new GuzzleConsumerReactor(
         new CurlMultiHandler(['select_timeout' => 0.001]),
@@ -27,7 +28,9 @@ test('cancels every pending consumer operation during shutdown', function (): vo
         );
         $reactor->track(
             $promise,
-            static function (): void {},
+            function () use (&$completed, $operation): void {
+                $completed[] = $operation;
+            },
             function (Throwable $exception) use (&$failures): void {
                 $failures[] = $exception;
             },
@@ -40,7 +43,37 @@ test('cancels every pending consumer operation during shutdown', function (): vo
 
     // --- Assert ---
     expect($cancelled)->toBe(['receive', 'settlement']);
-    expect($failures)->toHaveCount(2);
+    expect($completed)->toBe([]);
+    expect($failures)->toBe([]);
+});
+
+test('suppresses queued completion callbacks after pending operations are cancelled', function (): void {
+    // --- Arrange ---
+    $completed = false;
+    $failed = false;
+    $reactor = new GuzzleConsumerReactor(
+        new CurlMultiHandler(['select_timeout' => 0.001]),
+        100,
+    );
+    $promise = new Promise;
+    $reactor->track(
+        $promise,
+        function () use (&$completed): void {
+            $completed = true;
+        },
+        function () use (&$failed): void {
+            $failed = true;
+        },
+    );
+    $promise->resolve('late-result');
+
+    // --- Act ---
+    $reactor->cancelPending();
+    Utils::queue()->run();
+
+    // --- Assert ---
+    expect($completed)->toBeFalse();
+    expect($failed)->toBeFalse();
 });
 
 test('turns a non-exception promise rejection into a throwable failure', function (): void {

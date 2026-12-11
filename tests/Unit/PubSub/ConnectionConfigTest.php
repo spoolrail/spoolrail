@@ -2,11 +2,14 @@
 
 declare(strict_types=1);
 
+use Google\ApiCore\ApiException;
 use Google\Auth\Credentials\ServiceAccountCredentials;
 use Google\Auth\FetchAuthTokenCache;
 use Google\Cloud\PubSub\PubSubClient;
+use Google\Cloud\PubSub\V1\AcknowledgeRequest;
 use Google\Cloud\PubSub\V1\Client\SubscriberClient;
 use Google\Cloud\PubSub\V1\PullRequest;
+use Google\Rpc\Code;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\Psr7\Response;
 use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
@@ -227,6 +230,90 @@ test('rejects a malformed emulator address instead of falling back to production
     expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', ['project_id' => 'warehouse']))
         ->toThrow(InvalidConfigException::class, '[PUBSUB_EMULATOR_HOST]');
 })->with([' ', '0', 'http://pubsub:8085', 'pubsub:8085/path', 'pubsub:0', 'pubsub:65536', '[::1]:8085']);
+
+test('rejects HTTP 400 exactly-once acknowledgment responses as ApiException with ErrorInfo metadata', function (): void {
+    // --- Arrange ---
+    putenv('PUBSUB_EMULATOR_HOST=pubsub:8085');
+    $handler = new MockHandler([
+        new Response(
+            400,
+            ['Content-Type' => 'application/json'],
+            json_encode([
+                'error' => [
+                    'code' => 400,
+                    'message' => 'Some ackIds failed.',
+                    'status' => 'INVALID_ARGUMENT',
+                    'details' => [[
+                        '@type' => 'type.googleapis.com/google.rpc.ErrorInfo',
+                        'reason' => 'EXACTLY_ONCE_ACKID_FAILURE',
+                        'domain' => 'pubsub.googleapis.com',
+                        'metadata' => [
+                            'ack-1' => 'TRANSIENT_FAILURE_UNAVAILABLE',
+                            'ack-2' => 'PERMANENT_FAILURE_INVALID_ACK_ID',
+                        ],
+                    ]],
+                ],
+            ], JSON_THROW_ON_ERROR),
+        ),
+    ]);
+    $config = new ConnectionConfig('pubsub', ['project_id' => 'warehouse']);
+    $subscriber = new SubscriberClient($config->subscriberClientOptions($handler));
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $subscriber->acknowledgeAsync(
+            AcknowledgeRequest::build('projects/warehouse/subscriptions/orders', ['ack-1', 'ack-2', 'ack-3']),
+        )->wait();
+    } catch (ApiException $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBeInstanceOf(ApiException::class);
+    expect($caught->getCode())->toBe(Code::INVALID_ARGUMENT);
+    expect($caught->getReason())->toBe('EXACTLY_ONCE_ACKID_FAILURE');
+    expect($caught->getErrorInfoMetadata())->toBe([
+        'ack-1' => 'TRANSIENT_FAILURE_UNAVAILABLE',
+        'ack-2' => 'PERMANENT_FAILURE_INVALID_ACK_ID',
+    ]);
+});
+
+test('rejects HTTP 503 subscriber responses as ApiException instead of returning empty pull results', function (): void {
+    // --- Arrange ---
+    putenv('PUBSUB_EMULATOR_HOST=pubsub:8085');
+    $handler = new MockHandler([
+        new Response(
+            503,
+            ['Content-Type' => 'application/json'],
+            json_encode([
+                'error' => [
+                    'code' => 503,
+                    'message' => 'Pub/Sub is temporarily unavailable.',
+                    'status' => 'UNAVAILABLE',
+                ],
+            ], JSON_THROW_ON_ERROR),
+        ),
+    ]);
+    $config = new ConnectionConfig('pubsub', ['project_id' => 'warehouse']);
+    $subscriber = new SubscriberClient($config->subscriberClientOptions($handler));
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $subscriber->pullAsync(
+            PullRequest::buildFromSubscriptionMaxMessages('projects/warehouse/subscriptions/orders', 10),
+        )->wait();
+    } catch (ApiException $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBeInstanceOf(ApiException::class);
+    expect($caught->getCode())->toBe(Code::UNAVAILABLE);
+});
 
 test('disables SDK retries only for single-attempt clients', function (): void {
     $config = new ConnectionConfig('pubsub', [

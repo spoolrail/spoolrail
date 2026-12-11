@@ -132,3 +132,36 @@ test('queues two Pub/Sub subscriptions through the database queue in one shared 
     expect(DB::connection('testing')->table('jobs')->count())->toBe(2);
     expect($subscriptions)->toBe(['billing-orders', 'warehouse-orders']);
 });
+
+test('hands off and batch-acknowledges a multi-message Pub/Sub pull in order', function (): void {
+    // --- Arrange ---
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('pubsub');
+    $this->artisan('spoolrail:ensure-topology')->run();
+    $consumer = app(SubscriptionConsumer::class);
+    $queuedReferences = [];
+    Event::listen(JobQueued::class, static function (JobQueued $event) use ($consumer, &$queuedReferences): void {
+        if ($event->job instanceof HandleMessageJob) {
+            $queuedReferences[] = $event->job->message->payload['reference'] ?? null;
+        }
+
+        if (count($queuedReferences) === 5) {
+            $consumer->stop();
+        }
+    });
+
+    foreach (['A-1', 'A-2', 'A-3', 'A-4', 'A-5'] as $reference) {
+        Spoolrail::connection('pubsub')->publish(
+            'orders',
+            Message::make('order.created', ['reference' => $reference]),
+        );
+    }
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($this->consumerFailures)->toBe([]);
+    expect(DB::connection('testing')->table('jobs')->count())->toBe(5);
+    expect($queuedReferences)->toBe(['A-1', 'A-2', 'A-3', 'A-4', 'A-5']);
+});
