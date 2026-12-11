@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Str;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
@@ -173,14 +175,15 @@ test('fails immutable ordering preflight before creating or updating resources',
         ->onConnection('pubsub');
 
     // --- Act ---
-    $exitCode = $this->artisan('spoolrail:ensure-topology')
-        ->expectsOutputToContain('Spoolrail topology preflight failed.')
-        ->expectsOutputToContain('[pubsub]')
-        ->expectsOutputToContain('use a replacement subscription name')
-        ->run();
+    $exitCode = Artisan::call('spoolrail:ensure-topology');
+    $output = Str::squish(Artisan::output());
 
     // --- Assert ---
     expect($exitCode)->toBe(Command::FAILURE);
+    expect($output)
+        ->toContain('Spoolrail topology preflight failed.')
+        ->toContain('[pubsub]')
+        ->toContain('use a replacement subscription name');
     expect($this->pubSubSubscription('warehouse-orders')->info()['enableExactlyOnceDelivery'] ?? false)
         ->toBeFalse();
     expect($this->pubSubTopic('returns')->exists())->toBeFalse();

@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Str;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
@@ -109,14 +111,15 @@ test('rejects a standard application queue before creating FIFO replacement topo
         ->onConnection('snssqs');
 
     // --- Act ---
-    $exitCode = $this->artisan('spoolrail:ensure-topology')
-        ->expectsOutputToContain('Spoolrail topology preflight failed.')
-        ->expectsOutputToContain('[snssqs]')
-        ->expectsOutputToContain('Changing [fifo] selects replacement topology')
-        ->run();
+    $exitCode = Artisan::call('spoolrail:ensure-topology');
+    $output = Str::squish(Artisan::output());
 
     // --- Assert ---
     expect($exitCode)->toBe(Command::FAILURE);
+    expect($output)
+        ->toContain('Spoolrail topology preflight failed.')
+        ->toContain('[snssqs]')
+        ->toContain('Changing [fifo] selects replacement topology');
     expect($this->sns->listTopics()->get('Topics'))->toBe([]);
 });
 
