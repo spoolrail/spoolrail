@@ -3,8 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Http\Client\Factory;
-use Spoolrail\Spoolrail\Exceptions\RabbitMqManagementException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
 use Spoolrail\Spoolrail\RabbitMq\ManagementClient;
 use Spoolrail\Spoolrail\RabbitMq\PendingTopology;
@@ -27,13 +26,14 @@ test('requests a topology retry when a RabbitMQ apply result is ambiguous', func
 
     try {
         $plan->apply();
-    } catch (TopologySyncRequiresRetryException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
     // --- Assert ---
-    expect($caught?->getPrevious())->toBeInstanceOf(RabbitMqManagementException::class);
-    expect($caught?->getPrevious()?->getMessage())
+    expect($caught)->toBeInstanceOf(TopologyException::class);
+    expect($caught?->retryable)->toBeTrue();
+    expect($caught?->getMessage())
         ->toContain('HTTP 503 while creating exchange [orders]');
     expect($http->recorded())->toHaveCount(1);
 });
@@ -56,12 +56,13 @@ test('fails a RabbitMQ topology apply immediately after a permanent refusal', fu
 
     try {
         $plan->apply();
-    } catch (RabbitMqManagementException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
     // --- Assert ---
-    expect($caught?->status)->toBe(403);
-    expect($caught?->getMessage())->toContain('creating exchange [orders]');
+    expect($caught)->toBeInstanceOf(TopologyException::class);
+    expect($caught?->retryable)->toBeFalse();
+    expect($caught?->getMessage())->toContain('HTTP 403 while creating exchange [orders]');
     expect($http->recorded())->toHaveCount(1);
 });

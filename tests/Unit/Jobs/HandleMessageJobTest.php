@@ -6,7 +6,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Mockery\MockInterface;
 use Spoolrail\Spoolrail\Contracts\MessageHandler;
-use Spoolrail\Spoolrail\Exceptions\InvalidSubscriptionException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Jobs\HandleMessageJob;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
@@ -64,7 +64,7 @@ test('fails when its subscription is no longer registered at execution', functio
     $subscriptions = new SubscriptionRegistry;
 
     expect(fn () => $job->handle($subscriptions, app()))
-        ->toThrow(InvalidSubscriptionException::class);
+        ->toThrow(ConfigurationException::class);
 });
 
 test('uses a newly resolved current handler for its failure callback', function (): void {

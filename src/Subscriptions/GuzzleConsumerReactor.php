@@ -82,7 +82,11 @@ class GuzzleConsumerReactor
         $this->pending = [];
 
         foreach ($pending as $operation) {
-            $operation->cancel();
+            try {
+                $operation->cancel();
+            } catch (Throwable) {
+                // Cleanup cancellation must continue cancelling sibling pending operations.
+            }
         }
     }
 }

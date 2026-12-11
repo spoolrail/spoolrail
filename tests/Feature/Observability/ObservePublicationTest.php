@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Schema;
@@ -14,6 +15,8 @@ use Spoolrail\Spoolrail\Events\MessagePublishing;
 use Spoolrail\Spoolrail\Events\MessageStaged;
 use Spoolrail\Spoolrail\Events\MessageStaging;
 use Spoolrail\Spoolrail\Events\MessageStagingFailed;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
@@ -260,11 +263,15 @@ test('discards throwing non-array and non-portable transformer candidates as a w
     expect($publishedHeaders)->toBe([$original, $original, $original]);
 });
 
-test('discards a transformer candidate that makes the complete publication oversized', function (): void {
+test('discards a transformer candidate that makes the complete publication oversized without reporting', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.outbox.enabled', false);
     config()->set('spoolrail.connections.events', ['driver' => 'recording']);
     CarbonImmutable::setTestNow('2026-08-31 12:00:00.000000 UTC');
+
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->shouldNotReceive('report');
+    app()->instance(ExceptionHandler::class, $handler);
 
     $envelope = new MessageEnvelope;
     $originalHeaders = ['traceparent' => 'trace'];
@@ -291,6 +298,38 @@ test('discards a transformer candidate that makes the complete publication overs
     // --- Act ---
     Spoolrail::connection('events')->publish('orders', $message, $originalHeaders);
 });
+
+test('dispatches MessagePublicationFailed with driver ConfigurationException or InvalidMessageException unchanged', function (Throwable $failure): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.enabled', false);
+    config()->set('spoolrail.connections.events', ['driver' => 'failing']);
+
+    $observed = [];
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')->once()->andThrow($failure);
+
+    Spoolrail::extend('failing', static fn (): Driver => $driver);
+    Event::listen(MessagePublicationFailed::class, static function (MessagePublicationFailed $event) use (&$observed): void {
+        $observed[] = $event;
+    });
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        Spoolrail::connection('events')->publish('orders', Message::make('order.created', []));
+    } catch (Throwable $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBe($failure);
+    expect($observed)->toHaveCount(1);
+    expect($observed[0]->exception)->toBe($failure);
+})->with([
+    'configuration' => [fn () => ConfigurationException::undefinedConnection('events')],
+    'invalid message' => [fn () => InvalidMessageException::invalidTopic('bad')],
+]);
 
 test('observes staging and later publication while transforming headers only before storage', function (): void {
     // --- Arrange ---
@@ -408,7 +447,7 @@ test('emits no direct publication lifecycle before publication validation succee
     // --- Act ---
     try {
         Spoolrail::publish('invalid.topic', Message::make('order.created', []));
-    } catch (InvalidArgumentException) {
+    } catch (InvalidMessageException) {
     }
 
     // --- Assert ---
@@ -430,7 +469,7 @@ test('emits no direct publication lifecycle before retry configuration is valid'
     // --- Act ---
     try {
         Spoolrail::publish('orders', Message::make('order.created', []));
-    } catch (InvalidArgumentException) {
+    } catch (ConfigurationException) {
     }
 
     // --- Assert ---

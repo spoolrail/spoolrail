@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Topology;
 
-use InvalidArgumentException;
-use LogicException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\SpoolrailManager;
 
 class DeleteTopic
@@ -17,13 +17,11 @@ class DeleteTopic
     public function __invoke(string $connectionName, string $topic): void
     {
         if (! LogicalName::isValidTopic($topic)) {
-            throw new InvalidArgumentException(
-                "Topic [$topic] must contain between 3 and 251 ASCII characters, begin with a letter, otherwise contain only letters, digits, hyphens, and underscores, and avoid transport-reserved beginnings.",
-            );
+            throw ConfigurationException::invalidTopic($topic);
         }
 
         $topology = $this->manager->connection($connectionName)->topology()
-            ?? throw new LogicException("Spoolrail connection [$connectionName] does not provide package-managed topology.");
+            ?? throw TopologyException::unsupportedConnection($connectionName);
 
         $topology->deleteTopic($topic);
     }

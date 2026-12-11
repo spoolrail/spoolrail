@@ -8,10 +8,10 @@ use Google\Cloud\Core\Exception\NotFoundException;
 use Google\Cloud\Core\Exception\ServiceException;
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\Topic;
+use Google\Rpc\Code;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
-use Spoolrail\Spoolrail\Exceptions\PubSubTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
 use Throwable;
 
@@ -22,6 +22,19 @@ class Topology implements CanManageTopology
         private PubSubClient $client,
     ) {}
 
+    public static function isRetryable(ServiceException $exception): bool
+    {
+        return in_array($exception->getCode(), [
+            Code::CANCELLED,
+            Code::UNKNOWN,
+            Code::DEADLINE_EXCEEDED,
+            Code::RESOURCE_EXHAUSTED,
+            Code::ABORTED,
+            Code::INTERNAL,
+            Code::UNAVAILABLE,
+        ], true);
+    }
+
     /**
      * @param  list<Subscription>  $subscriptions
      */
@@ -29,18 +42,17 @@ class Topology implements CanManageTopology
     {
         try {
             return $this->buildPlan($subscriptions, $ownershipPrefix);
-        } catch (PubSubTopologyException $exception) {
+        } catch (TopologyException $exception) {
             throw $exception;
         } catch (ServiceException $exception) {
-            $failure = PubSubTopologyException::operationFailed('planning synchronization', $exception);
-
-            if ($failure->shouldRetry()) {
-                throw TopologySyncRequiresRetryException::afterFailure($failure);
-            }
-
-            throw $failure;
+            throw TopologyException::operationFailed(
+                'Google Pub/Sub',
+                'planning synchronization',
+                $exception,
+                retryable: self::isRetryable($exception),
+            );
         } catch (Throwable $exception) {
-            throw PubSubTopologyException::operationFailed('planning synchronization', $exception);
+            throw TopologyException::operationFailed('Google Pub/Sub', 'planning synchronization', $exception);
         }
     }
 
@@ -66,10 +78,11 @@ class Topology implements CanManageTopology
             sort($undeclared);
 
             return $undeclared;
-        } catch (PubSubTopologyException $exception) {
+        } catch (TopologyException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            throw PubSubTopologyException::operationFailed(
+            throw TopologyException::operationFailed(
+                'Google Pub/Sub',
                 'listing application-owned subscriptions',
                 $exception,
             );
@@ -80,8 +93,19 @@ class Topology implements CanManageTopology
     {
         try {
             $this->client->subscription($physicalName)->delete();
+        } catch (NotFoundException $exception) {
+            if ($exception->getCode() === Code::NOT_FOUND) {
+                return;
+            }
+
+            throw TopologyException::operationFailed(
+                'Google Pub/Sub',
+                "deleting subscription [$physicalName]",
+                $exception,
+            );
         } catch (Throwable $exception) {
-            throw PubSubTopologyException::operationFailed(
+            throw TopologyException::operationFailed(
+                'Google Pub/Sub',
                 "deleting subscription [$physicalName]",
                 $exception,
             );
@@ -95,10 +119,19 @@ class Topology implements CanManageTopology
 
         try {
             $nativeTopic->info();
-        } catch (NotFoundException) {
-            throw PubSubTopologyException::topicMissing($physicalTopic);
+        } catch (NotFoundException $exception) {
+            if ($exception->getCode() === Code::NOT_FOUND) {
+                throw TopologyException::topicNotFound('Google Pub/Sub', $physicalTopic);
+            }
+
+            throw TopologyException::operationFailed(
+                'Google Pub/Sub',
+                "reading topic [$physicalTopic]",
+                $exception,
+            );
         } catch (Throwable $exception) {
-            throw PubSubTopologyException::operationFailed(
+            throw TopologyException::operationFailed(
+                'Google Pub/Sub',
                 "reading topic [$physicalTopic]",
                 $exception,
             );
@@ -106,14 +139,33 @@ class Topology implements CanManageTopology
 
         try {
             foreach ($nativeTopic->subscriptions(['resultLimit' => 1]) as $subscription) {
-                throw PubSubTopologyException::topicHasSubscriptions($physicalTopic);
+                throw TopologyException::topicInUse('Google Pub/Sub', $physicalTopic, 'subscriptions');
             }
-
-            $nativeTopic->delete();
-        } catch (PubSubTopologyException $exception) {
+        } catch (TopologyException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            throw PubSubTopologyException::operationFailed(
+            throw TopologyException::operationFailed(
+                'Google Pub/Sub',
+                "deleting topic [$physicalTopic]",
+                $exception,
+            );
+        }
+
+        try {
+            $nativeTopic->delete();
+        } catch (NotFoundException $exception) {
+            if ($exception->getCode() === Code::NOT_FOUND) {
+                return;
+            }
+
+            throw TopologyException::operationFailed(
+                'Google Pub/Sub',
+                "deleting topic [$physicalTopic]",
+                $exception,
+            );
+        } catch (Throwable $exception) {
+            throw TopologyException::operationFailed(
+                'Google Pub/Sub',
                 "deleting topic [$physicalTopic]",
                 $exception,
             );
@@ -152,7 +204,11 @@ class Topology implements CanManageTopology
 
         try {
             $topic->info();
-        } catch (NotFoundException) {
+        } catch (NotFoundException $exception) {
+            if ($exception->getCode() !== Code::NOT_FOUND) {
+                throw $exception;
+            }
+
             $plan->addTopic($topic);
         }
 
@@ -173,7 +229,11 @@ class Topology implements CanManageTopology
 
         try {
             $info = $native->info();
-        } catch (NotFoundException) {
+        } catch (NotFoundException $exception) {
+            if ($exception->getCode() !== Code::NOT_FOUND) {
+                throw $exception;
+            }
+
             $plan->addSubscription(
                 $native,
                 $this->config->messageOrdering(),
@@ -213,23 +273,17 @@ class Topology implements CanManageTopology
         $expectedTopic = ResourceName::topicPath($this->config->projectId(), $topic);
 
         if (($info['topic'] ?? null) !== $expectedTopic) {
-            throw PubSubTopologyException::incompatibleSubscription(
-                $subscription,
-                "it must belong to topic [$expectedTopic]",
-            );
+            throw TopologyException::pubSubSubscriptionTopicMismatch($subscription, $expectedTopic);
         }
 
         if ($this->hasNonPullDelivery($info)) {
-            throw PubSubTopologyException::incompatibleSubscription(
-                $subscription,
-                'it must use pull delivery',
-            );
+            throw TopologyException::pubSubSubscriptionMustUsePullDelivery($subscription);
         }
 
         $messageOrdering = ($info['enableMessageOrdering'] ?? false) === true;
 
         if ($messageOrdering !== $this->config->messageOrdering()) {
-            throw PubSubTopologyException::immutableOrdering(
+            throw TopologyException::pubSubSubscriptionMessageOrderingMismatch(
                 $subscription,
                 $messageOrdering,
                 $this->config->messageOrdering(),

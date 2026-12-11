@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Spoolrail\Spoolrail\Exceptions\ConsumerException;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Illuminate\Contracts\Debug\ExceptionHandler;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerSupervisor;
@@ -100,34 +100,75 @@ test('keeps explicit array subscription consumption in process', function (): vo
     expect(RecordingMessageHandler::$messages[0]->payload)->toBe(['order_id' => 42]);
 });
 
-test('rejects a connection option when selecting one subscription', function (): void {
+test('rejects a connection option when selecting one subscription without reporting', function (): void {
     Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class);
 
-    expect(fn () => $this->artisan('spoolrail warehouse-orders --connection=array')->run())
-        ->toThrow(
-            ConsumerException::class,
-            'The [--connection] option cannot be used when a subscription is selected.',
-        );
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldNotReceive('report');
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $this->artisan('spoolrail warehouse-orders --connection=array')
+        ->expectsOutputToContain('The [--connection] option cannot be used when a subscription is selected.')
+        ->assertFailed();
 });
 
-test('rejects all-subscription supervision for an array connection', function (): void {
+test('rejects all-subscription supervision for an array connection without reporting', function (): void {
     Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class);
 
-    expect(fn () => $this->artisan('spoolrail')->run())
-        ->toThrow(
-            ConsumerException::class,
-            'Spoolrail cannot supervise every subscription on the in-process [array] connection. Select one subscription explicitly.',
-        );
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldNotReceive('report');
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $this->artisan('spoolrail')
+        ->expectsOutputToContain('Spoolrail cannot supervise every subscription on the in-process [array] connection. Select one subscription explicitly.')
+        ->assertFailed();
 });
 
-test('rejects a connection without active subscriptions', function (): void {
+test('reports and rejects a connection without active subscriptions', function (): void {
     config()->set('spoolrail.connections.events', ['driver' => 'recording']);
 
-    expect(fn () => $this->artisan('spoolrail --connection=events')->run())
-        ->toThrow(
-            ConsumerException::class,
-            'Spoolrail connection [events] has no active subscriptions.',
-        );
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->expects('report')->once()->with(Mockery::type(ConfigurationException::class));
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $this->artisan('spoolrail --connection=events')
+        ->expectsOutputToContain('Spoolrail connection [events] has no active subscriptions.')
+        ->assertFailed();
+});
+
+test('reports and renders startup configuration errors before process supervision', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.consumer.exception_cooldown', -1);
+    config()->set('spoolrail.connections.events', ['driver' => 'recording']);
+
+    Spoolrail::subscribe('orders', 'event-orders', RecordingMessageHandler::class)
+        ->onConnection('events');
+
+    $start = Mockery::mock(StartConsumerProcess::class);
+    $start->expects('ensureSupported');
+    $start->shouldNotReceive('__invoke');
+    app()->instance(StartConsumerProcess::class, $start);
+
+    $termination = Mockery::mock(TerminationSignal::class);
+    $termination->shouldNotReceive('current');
+    app()->instance(TerminationSignal::class, $termination);
+
+    $reported = null;
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->expects('report')
+        ->once()
+        ->with(Mockery::type(ConfigurationException::class))
+        ->andReturnUsing(function (ConfigurationException $exception) use (&$reported): void {
+            $reported = $exception;
+        });
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    // --- Act / Assert ---
+    $this->artisan('spoolrail event-orders')
+        ->expectsOutputToContain('Spoolrail consumer setting [exception_cooldown] must be a non-negative integer.')
+        ->assertFailed();
+
+    expect($reported)->toBeInstanceOf(ConfigurationException::class);
 });
 
 test('preflights lazy driver configuration before process supervision', function (): void {
@@ -150,7 +191,12 @@ test('preflights lazy driver configuration before process supervision', function
     $termination->shouldNotReceive('current');
     app()->instance(TerminationSignal::class, $termination);
 
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->expects('report')->once()->with(Mockery::type(ConfigurationException::class));
+    app()->instance(ExceptionHandler::class, $exceptions);
+
     // --- Act / Assert ---
-    expect(fn () => $this->artisan('spoolrail event-orders')->run())
-        ->toThrow(InvalidConfigException::class, 'setting [scheme] must be [amqp] or [amqps]');
+    $this->artisan('spoolrail event-orders')
+        ->expectsOutputToContain('setting [scheme] must be [amqp] or [amqps]')
+        ->assertFailed();
 });

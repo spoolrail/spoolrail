@@ -11,7 +11,6 @@ use Illuminate\Support\Facades\Event;
 use Spoolrail\Spoolrail\Contracts\CanBatchSettlement;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Delivery;
-use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Jobs\HandleMessageJob;
 use Spoolrail\Spoolrail\Message;
@@ -207,14 +206,11 @@ test('settles valid deliveries while surfacing live exactly-once partial acknowl
     // --- Assert ---
     expect($redeliveredStale->receipt->ackId)->not->toBe($staleDelivery->receipt->ackId);
     expect($settledDeliveries)->toBe([$validDelivery]);
-    expect($settlementFailure)->toBeInstanceOf(ConsumptionException::class);
+    expect($settlementFailure)->toBeInstanceOf(ApiException::class);
+    expect($settlementFailure->getCode())->toBe(Code::INVALID_ARGUMENT);
+    expect($settlementFailure->getReason())->toBe('EXACTLY_ONCE_ACKID_FAILURE');
 
-    $apiException = $settlementFailure->getPrevious();
-    expect($apiException)->toBeInstanceOf(ApiException::class);
-    expect($apiException->getCode())->toBe(Code::INVALID_ARGUMENT);
-    expect($apiException->getReason())->toBe('EXACTLY_ONCE_ACKID_FAILURE');
-
-    $metadata = $apiException->getErrorInfoMetadata();
+    $metadata = $settlementFailure->getErrorInfoMetadata();
     expect($metadata)->toHaveKey($staleDelivery->receipt->ackId);
     expect($metadata[$staleDelivery->receipt->ackId])->toStartWith('PERMANENT_FAILURE_');
 });

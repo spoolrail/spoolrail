@@ -26,7 +26,8 @@ use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
 use Spoolrail\Spoolrail\Delivery;
-use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\PubSub\AcknowledgmentBatch;
 use Spoolrail\Spoolrail\PubSub\ConnectionConfig;
@@ -95,6 +96,8 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         try {
             $publication = $this->publication($body, $headers, $orderingKey);
             $result = $this->publisher->topic(ResourceName::topic($topic))->publish($publication);
+        } catch (ConfigurationException|InvalidMessageException $exception) {
+            throw $exception;
         } catch (InvalidArgumentException $exception) {
             throw PublicationException::notSent($exception);
         } catch (ServiceException $exception) {
@@ -120,7 +123,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         try {
             $promise = $this->subscriber->pullAsync($this->pullRequest($subscriptionPath));
         } catch (Throwable $exception) {
-            $fail(ConsumptionException::consumerStopped($exception));
+            $fail($exception);
 
             return;
         }
@@ -141,9 +144,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
                 $received($deliveries);
             },
-            function (Throwable $exception) use ($fail): void {
-                $fail(ConsumptionException::consumerStopped($exception));
-            },
+            $fail,
         );
     }
 
@@ -158,9 +159,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     private function pullResponse(mixed $response): PullResponse
     {
         if (! $response instanceof PullResponse) {
-            throw ConsumptionException::consumerStopped(
-                new UnexpectedValueException('Google Pub/Sub returned an invalid pull response.'),
-            );
+            throw new UnexpectedValueException('Google Pub/Sub returned an invalid pull response.');
         }
 
         return $response;
@@ -250,7 +249,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             $fail,
         ): void {
             if ($exception instanceof Throwable) {
-                $failure ??= ConsumptionException::settlementFailed($exception);
+                $failure ??= $exception;
             }
 
             $pending--;
@@ -306,7 +305,12 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     {
         $this->consumerReactor->cancelPending();
         $this->acknowledgmentRetries = [];
-        $this->subscriber->close();
+
+        try {
+            $this->subscriber->close();
+        } catch (Throwable) {
+            // Closing must stay safe during cleanup and teardown.
+        }
     }
 
     /**
@@ -367,6 +371,10 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
     private function publicationFailure(ServiceException $exception): PublicationException
     {
+        if ($exception->getCode() === Code::RESOURCE_EXHAUSTED) {
+            return PublicationException::notSent($exception);
+        }
+
         if (in_array($exception->getCode(), [
             Code::INVALID_ARGUMENT,
             Code::NOT_FOUND,
@@ -435,9 +443,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         $message = $received->getMessage();
 
         if ($ackId === '' || $message === null) {
-            throw ConsumptionException::consumerStopped(
-                new UnexpectedValueException('Google Pub/Sub returned an invalid message delivery.'),
-            );
+            throw new UnexpectedValueException('Google Pub/Sub returned an invalid message delivery.');
         }
 
         return new Delivery(
@@ -612,7 +618,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             return;
         }
 
-        $batch->recordFailure(ConsumptionException::settlementFailed($exception));
+        $batch->recordFailure($exception);
         $batch->finishOperation();
     }
 
@@ -681,7 +687,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         }
 
         if ($hasFailure) {
-            $batch->recordFailure(ConsumptionException::settlementFailed($exception));
+            $batch->recordFailure($exception);
         }
 
         $this->scheduleRetryOrFinish($batch, $retryable, $attempt, $now, $delay);
@@ -710,7 +716,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         }
 
         if ($hasExpired) {
-            $batch->recordFailure(ConsumptionException::settlementFailed($exception));
+            $batch->recordFailure($exception);
         }
 
         $this->scheduleRetryOrFinish($batch, $retryable, $attempt, $now, $delay);
@@ -750,7 +756,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
     private function isTransientAcknowledgmentException(Throwable $exception): bool
     {
-        if (! $this->config->exactlyOnce() || ! $exception instanceof ApiException) {
+        if (! $exception instanceof ApiException) {
             return false;
         }
 

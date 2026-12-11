@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail;
 
 use Carbon\CarbonImmutable;
-use InvalidArgumentException;
 use Ramsey\Uuid\Uuid;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 
 readonly class Message
 {
@@ -29,9 +29,7 @@ readonly class Message
     public static function make(string $type, array $payload): self
     {
         if (! self::isValidType($type)) {
-            throw new InvalidArgumentException(
-                'The message type must be a non-empty valid UTF-8 string of at most 255 bytes.',
-            );
+            throw InvalidMessageException::invalidType();
         }
 
         return new self(

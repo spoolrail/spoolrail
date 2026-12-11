@@ -7,12 +7,16 @@ namespace Spoolrail\Spoolrail\Outbox;
 use Closure;
 use Illuminate\Contracts\Config\Repository;
 use Illuminate\Contracts\Debug\ExceptionHandler;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\OutboxException;
+use Spoolrail\Spoolrail\Support\ConfigValue;
 use Symfony\Component\Process\Process;
 use Throwable;
 
 class OutboxDispatcher
 {
+    public const int REPORTED_FAILURE_EXIT_CODE = 70;
+
     private const int WORKER_POLL_PAUSE_MICROSECONDS = 10_000;
 
     private bool $usesWorkers = false;
@@ -37,6 +41,7 @@ class OutboxDispatcher
     public function __invoke(Closure $writeOutput): bool
     {
         $concurrencyLimit = $this->concurrencyLimit();
+        $this->validateExceptionCooldown();
         $this->usesWorkers = $concurrencyLimit > 1;
         $highestPublicationId = OutboxPublication::highestId();
 
@@ -148,7 +153,7 @@ class OutboxDispatcher
             try {
                 $this->startWorker($assignment, $writeOutput);
             } catch (Throwable $exception) {
-                $this->report($exception);
+                $this->report(OutboxException::workerCouldNotStart($exception));
                 $succeeded = false;
             }
         }
@@ -182,8 +187,15 @@ class OutboxDispatcher
                         continue;
                     }
 
-                    if ($worker->wait() !== 0) {
+                    $exitCode = $worker->wait();
+
+                    if ($exitCode !== 0) {
                         $succeeded = false;
+                        $failure = $this->unreportedWorkerFailure($worker, $exitCode);
+
+                        if ($failure instanceof OutboxException) {
+                            $this->report($failure);
+                        }
                     }
                 } catch (Throwable $exception) {
                     $this->report($exception);
@@ -202,19 +214,47 @@ class OutboxDispatcher
         return $succeeded;
     }
 
-    private function concurrencyLimit(): int
+    private function unreportedWorkerFailure(Process $worker, int $exitCode): ?OutboxException
     {
-        $concurrency = $this->config->get('spoolrail.outbox.concurrency', 1);
+        if ($worker->hasBeenSignaled()) {
+            if ($this->stopSignal !== null && $worker->getTermSignal() === $this->stopSignal) {
+                return null;
+            }
 
-        if (is_string($concurrency)) {
-            $concurrency = filter_var($concurrency, FILTER_VALIDATE_INT);
+            return OutboxException::workerExitedUnexpectedly(
+                "was terminated by signal [{$worker->getTermSignal()}]",
+            );
         }
 
-        if (! is_int($concurrency) || $concurrency < 1) {
-            throw InvalidConfigException::invalidOutboxConcurrency();
+        if ($exitCode === self::REPORTED_FAILURE_EXIT_CODE) {
+            return null;
+        }
+
+        return OutboxException::workerExitedUnexpectedly("exited with code [$exitCode]");
+    }
+
+    private function concurrencyLimit(): int
+    {
+        $concurrency = ConfigValue::parseInt(
+            $this->config->get('spoolrail.outbox.concurrency', 1),
+        );
+
+        if ($concurrency === null || $concurrency < 1) {
+            throw ConfigurationException::invalidOutboxConcurrency();
         }
 
         return $concurrency;
+    }
+
+    private function validateExceptionCooldown(): void
+    {
+        $cooldown = ConfigValue::parseInt(
+            $this->config->get('spoolrail.outbox.exception_cooldown', 300),
+        );
+
+        if ($cooldown === null || $cooldown < 0) {
+            throw ConfigurationException::invalidOutboxExceptionCooldown();
+        }
     }
 
     private function report(Throwable $exception): void

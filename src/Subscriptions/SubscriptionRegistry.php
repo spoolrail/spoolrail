@@ -7,7 +7,7 @@ namespace Spoolrail\Spoolrail\Subscriptions;
 use ReflectionClass;
 use ReflectionException;
 use Spoolrail\Spoolrail\Contracts\MessageHandler;
-use Spoolrail\Spoolrail\Exceptions\InvalidSubscriptionException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Topology\LogicalName;
 
 class SubscriptionRegistry
@@ -21,17 +21,17 @@ class SubscriptionRegistry
     /**
      * @param  class-string  $handler
      *
-     * @throws InvalidSubscriptionException
+     * @throws ConfigurationException
      * @throws ReflectionException
      */
     public function subscribe(string $topic, string $name, string $handler): Subscription
     {
         if (! LogicalName::isValidTopic($topic)) {
-            throw InvalidSubscriptionException::invalidTopic($topic);
+            throw ConfigurationException::invalidSubscriptionTopic($topic);
         }
 
         if (! LogicalName::isValidSubscription($name)) {
-            throw InvalidSubscriptionException::invalidName($name);
+            throw ConfigurationException::invalidSubscriptionName($name);
         }
 
         $handler = $this->requireConcreteHandler($handler);
@@ -50,12 +50,18 @@ class SubscriptionRegistry
     public function findOrFail(string $name): Subscription
     {
         return $this->subscriptions[$name]
-            ?? throw InvalidSubscriptionException::notRegistered($name);
+            ?? throw ConfigurationException::subscriptionNotRegistered($name);
+    }
+
+    public function findForQueuedMessage(string $name): ?Subscription
+    {
+        return $this->subscriptions[$this->drainTargets[$name] ?? $name] ?? null;
     }
 
     public function resolveForQueuedMessage(string $name): Subscription
     {
-        return $this->findOrFail($this->drainTargets[$name] ?? $name);
+        return $this->findForQueuedMessage($name)
+            ?? throw ConfigurationException::subscriptionNotRegistered($this->drainTargets[$name] ?? $name);
     }
 
     /**
@@ -74,12 +80,8 @@ class SubscriptionRegistry
      */
     private function requireConcreteHandler(string $handler): string
     {
-        if (! is_a($handler, MessageHandler::class, true)) {
-            throw InvalidSubscriptionException::invalidHandler($handler);
-        }
-
-        if (! new ReflectionClass($handler)->isInstantiable()) {
-            throw InvalidSubscriptionException::invalidHandler($handler);
+        if (! is_a($handler, MessageHandler::class, true) || ! new ReflectionClass($handler)->isInstantiable()) {
+            throw ConfigurationException::invalidSubscriptionHandler($handler);
         }
 
         return $handler;
@@ -88,7 +90,7 @@ class SubscriptionRegistry
     private function ensureNameIsAvailable(string $name): void
     {
         if (isset($this->subscriptions[$name]) || isset($this->drainTargets[$name])) {
-            throw InvalidSubscriptionException::duplicateName($name);
+            throw ConfigurationException::subscriptionAlreadyRegistered($name);
         }
     }
 

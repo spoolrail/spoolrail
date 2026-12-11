@@ -8,6 +8,7 @@ use Carbon\CarbonImmutable;
 use Closure;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Connection\AbstractConnection;
+use PhpAmqpLib\Exception\AMQPProtocolChannelException;
 use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
 use PhpAmqpLib\Wire\AMQPTable;
@@ -17,9 +18,12 @@ use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
 use Spoolrail\Spoolrail\Delivery;
-use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\ConsumerException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\Exceptions\SpoolrailException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
 use Spoolrail\Spoolrail\RabbitMq\Connector;
 use Spoolrail\Spoolrail\RabbitMq\ResourceName;
@@ -82,10 +86,14 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
                 $body,
                 $this->messageProperties($body, $headers),
             );
-        } catch (SpoolrailException $exception) {
+        } catch (ConfigurationException|InvalidMessageException|PublicationException $exception) {
             $this->discardConnection();
 
             throw $exception;
+        } catch (TopologyException $exception) {
+            $this->discardConnection();
+
+            throw PublicationException::rejected($exception);
         } catch (Throwable $exception) {
             $this->discardConnection();
 
@@ -107,6 +115,14 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
             $this->discardConnection();
 
             throw $exception;
+        } catch (AMQPProtocolChannelException $exception) {
+            $this->discardConnection();
+
+            if (in_array($exception->getCode(), [403, 404, 406], true)) {
+                throw PublicationException::rejected($exception);
+            }
+
+            throw PublicationException::outcomeUnknown($exception);
         } catch (Throwable $exception) {
             $this->discardConnection();
 
@@ -147,7 +163,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
                 throw $exception;
             }
 
-            throw ConsumptionException::consumerStopped($exception);
+            throw ConsumerException::consumerStopped($exception);
         }
     }
 
@@ -159,7 +175,14 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         Closure $acknowledged,
         Closure $fail,
     ): void {
-        $delivery->receipt->ack();
+        try {
+            $delivery->receipt->ack();
+        } catch (Throwable $exception) {
+            $this->discardConnection();
+
+            throw ConsumerException::settlementFailed($exception);
+        }
+
         $acknowledged();
     }
 
@@ -171,7 +194,14 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         Closure $released,
         Closure $fail,
     ): void {
-        $delivery->receipt->nack(true);
+        try {
+            $delivery->receipt->nack(true);
+        } catch (Throwable $exception) {
+            $this->discardConnection();
+
+            throw ConsumerException::settlementFailed($exception);
+        }
+
         $released();
     }
 
@@ -187,7 +217,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         } catch (Throwable $exception) {
             $this->discardConnection();
 
-            throw ConsumptionException::consumerStopped($exception);
+            throw ConsumerException::consumerStopped($exception);
         }
     }
 

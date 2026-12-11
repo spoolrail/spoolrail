@@ -9,7 +9,7 @@ use DateTimeImmutable;
 use DateTimeZone;
 use JsonException;
 use Ramsey\Uuid\Uuid;
-use Spoolrail\Spoolrail\Exceptions\InvalidMessageEnvelopeException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 
 class MessageEnvelope
 {
@@ -17,7 +17,11 @@ class MessageEnvelope
 
     public function encode(Message $message): string
     {
-        return json_encode($this->toArray($message), JSON_THROW_ON_ERROR);
+        try {
+            return json_encode($this->toArray($message), JSON_THROW_ON_ERROR);
+        } catch (JsonException $exception) {
+            throw InvalidMessageException::encodingFailed($exception);
+        }
     }
 
     /**
@@ -41,16 +45,16 @@ class MessageEnvelope
     public function decode(string $json): Message
     {
         try {
-            $envelope = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+            $decoded = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
         } catch (JsonException $exception) {
-            throw InvalidMessageEnvelopeException::malformedJson($exception);
+            throw InvalidMessageException::malformedJson($exception);
         }
 
-        if (! is_array($envelope) || ! str_starts_with(ltrim($json), '{')) {
-            throw InvalidMessageEnvelopeException::mustBeObject();
+        if (! is_array($decoded) || ! str_starts_with(ltrim($json), '{')) {
+            throw InvalidMessageException::mustBeObject();
         }
 
-        return $this->fromArray($envelope);
+        return $this->fromArray($decoded);
     }
 
     /**
@@ -78,7 +82,7 @@ class MessageEnvelope
          * version change need not require consumers to be deployed first.
          */
         if (! is_string($id) || ! Uuid::isValid($id)) {
-            throw InvalidMessageEnvelopeException::invalidId();
+            throw InvalidMessageException::invalidId();
         }
 
         return $id;
@@ -95,7 +99,7 @@ class MessageEnvelope
             return $type;
         }
 
-        throw InvalidMessageEnvelopeException::invalidType();
+        throw InvalidMessageException::invalidEnvelopeType();
     }
 
     /**
@@ -110,7 +114,7 @@ class MessageEnvelope
             return $payload;
         }
 
-        throw InvalidMessageEnvelopeException::payloadMustBeArray();
+        throw InvalidMessageException::payloadMustBeArray();
     }
 
     /**
@@ -121,7 +125,7 @@ class MessageEnvelope
         $timestamp = $envelope['published_at'] ?? null;
 
         if (! is_string($timestamp) || str_contains($timestamp, "\0")) {
-            throw InvalidMessageEnvelopeException::invalidTimestamp();
+            throw InvalidMessageException::invalidTimestamp();
         }
 
         /*
@@ -158,6 +162,6 @@ class MessageEnvelope
             }
         }
 
-        throw InvalidMessageEnvelopeException::invalidTimestamp();
+        throw InvalidMessageException::invalidTimestamp();
     }
 }

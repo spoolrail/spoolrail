@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
-use Spoolrail\Spoolrail\Exceptions\InvalidMessageEnvelopeException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
 use Spoolrail\Spoolrail\TransportContext;
@@ -46,6 +46,16 @@ test('encodes the exact wire envelope', function (): void {
     expect($json)->toBe($expected);
 });
 
+test('wraps JSON encoding failures into InvalidMessageException', function (): void {
+    $message = Message::make('order.created', ['invalid' => NAN]);
+
+    expect(fn (): string => (new MessageEnvelope)->encode($message))
+        ->toThrow(function (InvalidMessageException $exception): void {
+            expect($exception->getMessage())->toBe('The message envelope could not be encoded as JSON.');
+            expect($exception->getPrevious())->toBeInstanceOf(JsonException::class);
+        });
+});
+
 test('decodes only supported fields from a wire envelope', function (): void {
     // --- Arrange ---
     $id = '01890a5d-ac96-774b-bcd0-48f622f3e798';
@@ -83,7 +93,7 @@ test('rejects JSON values that are not object envelopes', function (string $json
     $envelope = new MessageEnvelope;
 
     expect(fn (): Message => $envelope->decode($json))
-        ->toThrow(InvalidMessageEnvelopeException::class, 'The message envelope must be a JSON object.');
+        ->toThrow(InvalidMessageException::class, 'The message envelope must be a JSON object.');
 })->with([
     'array' => '[]',
     'scalar' => 'null',
@@ -91,7 +101,7 @@ test('rejects JSON values that are not object envelopes', function (string $json
 
 test('rejects malformed JSON', function (): void {
     expect(fn (): Message => (new MessageEnvelope)->decode(''))
-        ->toThrow(function (InvalidMessageEnvelopeException $exception): void {
+        ->toThrow(function (InvalidMessageException $exception): void {
             expect($exception->getMessage())->toBe('The message envelope must contain valid JSON.');
             expect($exception->getPrevious())->toBeInstanceOf(JsonException::class);
         });
@@ -102,7 +112,7 @@ test('rejects wire envelopes missing a required field', function (string $field)
     $json = createMessageEnvelopeJson(missing: $field);
 
     expect(fn (): Message => $envelope->decode($json))
-        ->toThrow(InvalidMessageEnvelopeException::class);
+        ->toThrow(InvalidMessageException::class);
 })->with([
     'ID' => 'id',
     'type' => 'type',
@@ -116,7 +126,7 @@ test('rejects malformed message IDs', function (): void {
 
     expect(fn (): Message => $envelope->decode($json))
         ->toThrow(
-            InvalidMessageEnvelopeException::class,
+            InvalidMessageException::class,
             'The message envelope must contain a valid UUID.',
         );
 });
@@ -127,7 +137,7 @@ test('rejects invalid message types', function (mixed $type): void {
 
     expect(fn (): Message => $envelope->decode($json))
         ->toThrow(
-            InvalidMessageEnvelopeException::class,
+            InvalidMessageException::class,
             'The message envelope must contain a non-empty valid UTF-8 type of at most 255 bytes.',
         );
 })->with([
@@ -142,7 +152,7 @@ test('rejects payloads that are not arrays', function (): void {
 
     expect(fn (): Message => $envelope->decode($json))
         ->toThrow(
-            InvalidMessageEnvelopeException::class,
+            InvalidMessageException::class,
             'The message envelope must contain an array payload.',
         );
 });
@@ -168,7 +178,7 @@ test('rejects invalid publication timestamps', function (string $timestamp): voi
     $json = createMessageEnvelopeJson(['published_at' => $timestamp]);
 
     expect(fn (): Message => (new MessageEnvelope)->decode($json))
-        ->toThrow(InvalidMessageEnvelopeException::class);
+        ->toThrow(InvalidMessageException::class);
 })->with([
     'missing timezone' => '2026-07-15T14:23:08',
     'impossible date' => '2026-02-30T14:23:08Z',

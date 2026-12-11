@@ -5,13 +5,18 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Console;
 
 use Illuminate\Console\Command;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use InvalidArgumentException;
-use Spoolrail\Spoolrail\Exceptions\SubscriptionPruningException;
+use Spoolrail\Spoolrail\Console\Concerns\RendersSpoolrailErrors;
+use Spoolrail\Spoolrail\Exceptions\SpoolrailException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\SpoolrailManager;
 use Spoolrail\Spoolrail\Topology\PlanSubscriptionPruning;
 
 class PruneSubscriptionsCommand extends Command
 {
+    use RendersSpoolrailErrors;
+
     protected $signature = 'spoolrail:prune-subscriptions
                             {--connection= : Spoolrail connection to inspect}
                             {--retired-prefix= : Former ownership prefix to delete completely}
@@ -22,6 +27,7 @@ class PruneSubscriptionsCommand extends Command
     public function handle(
         PlanSubscriptionPruning $planSubscriptionPruning,
         SpoolrailManager $manager,
+        ExceptionHandler $exceptions,
     ): int {
         try {
             $connectionOption = $this->filledOption(
@@ -38,12 +44,11 @@ class PruneSubscriptionsCommand extends Command
             return self::FAILURE;
         }
 
-        $connectionName = $connectionOption ?? $manager->defaultConnectionName();
-
         try {
+            $connectionName = $connectionOption ?? $manager->defaultConnectionName();
             $pruningPlan = $planSubscriptionPruning($connectionName, $retiredPrefix);
-        } catch (SubscriptionPruningException $exception) {
-            $this->components->error($exception->getMessage());
+        } catch (SpoolrailException $exception) {
+            $this->renderSpoolrailError($exception);
 
             return self::FAILURE;
         }
@@ -63,7 +68,18 @@ class PruneSubscriptionsCommand extends Command
             return self::FAILURE;
         }
 
-        $pruningPlan->apply();
+        try {
+            $pruningPlan->apply();
+        } catch (TopologyException $exception) {
+            $this->reportAndRenderSpoolrailError($exceptions, $exception);
+
+            return self::FAILURE;
+        } catch (SpoolrailException $exception) {
+            $this->renderSpoolrailError($exception);
+
+            return self::FAILURE;
+        }
+
         $this->reportDeletions($pruningPlan->resourceNames);
 
         return self::SUCCESS;

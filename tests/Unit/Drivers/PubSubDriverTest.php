@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Google\ApiCore\ApiException;
 use Google\ApiCore\InsecureCredentialsWrapper;
+use Google\ApiCore\Transport\TransportInterface;
 use Google\Cloud\Core\Exception\ServiceException;
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\Topic;
@@ -19,7 +20,6 @@ use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Drivers\PubSubDriver;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
-use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\PubSub\ConnectionConfig;
 use Spoolrail\Spoolrail\PubSub\Receipt;
@@ -68,6 +68,29 @@ test('reports an uncertain Pub/Sub transport failure as unknown', function (): v
 
     // --- Assert ---
     expect($caught?->outcome)->toBe(PublicationOutcome::Unknown);
+    expect($caught?->getPrevious())->toBe($failure);
+});
+
+test('reports Pub/Sub resource exhaustion as not sent so publication can retry', function (): void {
+    // --- Arrange ---
+    $failure = new ServiceException('Quota exceeded.', Code::RESOURCE_EXHAUSTED);
+    $topic = Mockery::mock(Topic::class);
+    $topic->expects('publish')->once()->andThrow($failure);
+    $publisher = Mockery::mock(PubSubClient::class);
+    $publisher->expects('topic')->with('orders')->andReturn($topic);
+    $driver = pubSubDriver($publisher);
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $driver->publish('orders', pubSubMessageBody(), []);
+    } catch (PublicationException $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught?->outcome)->toBe(PublicationOutcome::NotSent);
     expect($caught?->getPrevious())->toBe($failure);
 });
 
@@ -174,7 +197,7 @@ test('keeps a sibling Pub/Sub receive usable after one subscription returns an i
     }
 
     // --- Assert ---
-    expect($warehouseFailure)->toBeInstanceOf(ConsumptionException::class);
+    expect($warehouseFailure)->toBeInstanceOf(UnexpectedValueException::class);
     expect($billingDeliveries)->toHaveCount(1);
     expect($billingDeliveries[0]->body)->toBe(pubSubMessageBody());
 });
@@ -220,8 +243,8 @@ test('reports a permanent exactly-once acknowledgment failure for its delivery',
     }
 
     // --- Assert ---
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious()?->getCode())->toBe(Code::INVALID_ARGUMENT);
+    expect($failure)->toBeInstanceOf(ApiException::class);
+    expect($failure->getCode())->toBe(Code::INVALID_ARGUMENT);
 });
 
 test('retries a transient exactly-once acknowledgment without blocking another receive', function (): void {
@@ -398,8 +421,8 @@ test('stops retrying a transient exactly-once acknowledgment before overshooting
     // --- Assert ---
     expect($acknowledged)->toBeFalse();
     expect($ackAttempts)->toBe(4);
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious()?->getCode())->toBe(Code::UNAVAILABLE);
+    expect($failure)->toBeInstanceOf(ApiException::class);
+    expect($failure->getCode())->toBe(Code::UNAVAILABLE);
     $driver->close();
 });
 
@@ -453,7 +476,7 @@ test('does not schedule an acknowledgment retry that lands on the acknowledgment
     // --- Assert ---
     expect($acknowledged)->toBeFalse();
     expect($ackAttempts)->toBe(1);
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure)->toBeInstanceOf(ApiException::class);
     $driver->close();
 });
 
@@ -511,7 +534,7 @@ test('counts elapsed time since receive against the acknowledgment retry budget'
     // --- Assert ---
     expect($acknowledged)->toBeFalse();
     expect($ackAttempts)->toBe(2);
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure)->toBeInstanceOf(ApiException::class);
     $driver->close();
 });
 
@@ -742,8 +765,8 @@ test('reports confirmed deliveries alongside failure when an exactly-once batch 
     // --- Assert ---
     expect($calls)->toBe(1);
     expect($settled)->toBe([$deliveries[0], $deliveries[1]]);
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious()?->getCode())->toBe(Code::INVALID_ARGUMENT);
+    expect($failure)->toBeInstanceOf(ApiException::class);
+    expect($failure->getCode())->toBe(Code::INVALID_ARGUMENT);
     expect($requests)->toHaveCount(2);
     expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
         ->toBe(['ack-id-2']);
@@ -789,7 +812,7 @@ test('stops retrying a transient exactly-once per-ack-ID failure that exceeds th
     // --- Assert ---
     expect($calls)->toBe(1);
     expect($settled)->toBe([$deliveries[0]]);
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
+    expect($failure)->toBeInstanceOf(ApiException::class);
     expect($requests)->toHaveCount(1);
     $driver->close();
 });
@@ -840,8 +863,8 @@ test('retries only deliveries within their acknowledgment deadline budget after 
     // --- Assert ---
     expect($calls)->toBe(1);
     expect($settled)->toBe([$freshDelivery]);
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious()?->getCode())->toBe(Code::UNAVAILABLE);
+    expect($failure)->toBeInstanceOf(ApiException::class);
+    expect($failure->getCode())->toBe(Code::UNAVAILABLE);
     expect($requests)->toHaveCount(2);
     expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
         ->toBe(['ack-fresh']);
@@ -943,12 +966,88 @@ test('chunks batched releases within the Pub/Sub request byte budget and reports
     // --- Assert ---
     expect($releasedCalls)->toBe(0);
     expect($failures)->toHaveCount(1);
-    expect($failures[0])->toBeInstanceOf(ConsumptionException::class);
+    expect($failures[0])->toBeInstanceOf(ApiException::class);
     expect($requests)->toHaveCount(2);
     expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
         ->toBe([$ackOne, $ackTwo]);
     expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
         ->toBe([$ackThree]);
+});
+
+test('retries transient acknowledgment errors on standard subscriptions too', function (): void {
+    // --- Arrange ---
+    $requests = [];
+    $handler = new GuzzleMockHandler([
+        pubSubPullResponse(1),
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(503, ['Content-Type' => 'application/json'], json_encode([
+                'error' => [
+                    'code' => 503,
+                    'message' => 'Pub/Sub is temporarily unavailable.',
+                    'status' => 'UNAVAILABLE',
+                ],
+            ], JSON_THROW_ON_ERROR));
+        },
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+    ]);
+    $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10, exactlyOnce: false);
+    $driver->now = 100.0;
+    $delivery = null;
+    $driver->receive('warehouse-orders', function (array $received) use (&$delivery): void {
+        $delivery = $received[0];
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $acknowledged = false;
+    $failure = null;
+    $driver->acknowledge(
+        $delivery,
+        function () use (&$acknowledged): void {
+            $acknowledged = true;
+        },
+        function (Throwable $exception) use (&$failure): void {
+            $failure = $exception;
+        },
+    );
+    $driver->waitForConsumerIo();
+    $driver->now = 101.0;
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($acknowledged)->toBeTrue();
+    expect($failure)->toBeNull();
+    expect($requests)->toHaveCount(2);
+    $driver->close();
+});
+
+test('suppresses subscriber close errors during driver teardown', function (): void {
+    config()->set('spoolrail.prefix', 'warehouse');
+
+    $transport = Mockery::mock(TransportInterface::class);
+    $transport->expects('close')->once()->andThrow(new RuntimeException('Already closed.'));
+    $subscriber = new SubscriberClient([
+        'transport' => $transport,
+        'credentials' => new InsecureCredentialsWrapper,
+    ]);
+
+    $driver = new PubSubDriver(
+        new ConnectionConfig('pubsub', ['project_id' => 'spoolrail']),
+        Mockery::mock(PubSubClient::class),
+        $subscriber,
+        Mockery::mock(CanManageTopology::class),
+        app(OwnershipPrefix::class),
+        new CurlMultiHandler(['select_timeout' => 0.001]),
+        1,
+    );
+
+    $driver->close();
 });
 
 function pubSubDriver(
@@ -980,12 +1079,14 @@ function pubSubDriver(
 function clockedPubSubDriver(
     ?GuzzleMockHandler $subscriberHandler = null,
     int $acknowledgmentDeadline = 30,
+    bool $exactlyOnce = true,
 ): ClockedPubSubDriver {
     config()->set('spoolrail.prefix', 'warehouse');
 
     $config = new ConnectionConfig('pubsub', [
         'project_id' => 'spoolrail',
         'acknowledgment_deadline' => $acknowledgmentDeadline,
+        'exactly_once' => $exactlyOnce,
     ]);
     $handler = $subscriberHandler ?? new GuzzleMockHandler;
     $options = $config->subscriberClientOptions($handler);

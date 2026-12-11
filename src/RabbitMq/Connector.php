@@ -8,7 +8,7 @@ use Exception;
 use PhpAmqpLib\Connection\AbstractConnection;
 use PhpAmqpLib\Connection\AMQPConnectionConfig;
 use PhpAmqpLib\Connection\AMQPConnectionFactory;
-use Spoolrail\Spoolrail\Exceptions\RabbitMqTopologyException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 
 class Connector
 {
@@ -35,16 +35,12 @@ class Connector
     {
         $version = $this->serverVersion($amqpConnection);
 
-        if (! is_string($version)) {
+        if (! is_string($version) || version_compare($version, Version::MINIMUM, '<')) {
             $amqpConnection->close();
 
-            throw RabbitMqTopologyException::unsupportedVersion('unknown');
-        }
+            $reportedVersion = is_string($version) ? $version : 'unknown';
 
-        if (version_compare($version, Version::MINIMUM, '<')) {
-            $amqpConnection->close();
-
-            throw RabbitMqTopologyException::unsupportedVersion($version);
+            throw TopologyException::unsupportedRabbitMqVersion($reportedVersion, Version::MINIMUM);
         }
     }
 

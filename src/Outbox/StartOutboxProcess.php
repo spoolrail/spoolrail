@@ -6,7 +6,7 @@ namespace Spoolrail\Spoolrail\Outbox;
 
 use Closure;
 use Illuminate\Contracts\Foundation\Application;
-use Spoolrail\Spoolrail\Exceptions\OutboxProcessException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Symfony\Component\Process\Process;
 
 class StartOutboxProcess
@@ -23,15 +23,15 @@ class StartOutboxProcess
     public function ensureSupported(): void
     {
         if (! function_exists('proc_open')) {
-            throw OutboxProcessException::unsupportedRuntime('the [proc_open] function is unavailable.');
+            throw ConfigurationException::unsupportedOutboxRuntime('the [proc_open] function is unavailable.');
         }
 
         if (! function_exists('pcntl_signal')) {
-            throw OutboxProcessException::unsupportedRuntime('the PCNTL extension is unavailable.');
+            throw ConfigurationException::unsupportedOutboxRuntime('the PCNTL extension is unavailable.');
         }
 
         if (! is_file($this->artisan)) {
-            throw OutboxProcessException::unsupportedRuntime("the Artisan entrypoint [$this->artisan] does not exist.");
+            throw ConfigurationException::unsupportedOutboxRuntime("the Artisan entrypoint [$this->artisan] does not exist.");
         }
     }
 

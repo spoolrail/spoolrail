@@ -6,9 +6,9 @@ namespace Spoolrail\Spoolrail;
 
 use Carbon\CarbonImmutable;
 use Closure;
+use Illuminate\Container\Container;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Sleep;
-use InvalidArgumentException;
-use LogicException;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Contracts\Driver;
@@ -19,10 +19,12 @@ use Spoolrail\Spoolrail\Events\MessagePublishing;
 use Spoolrail\Spoolrail\Events\MessageStaged;
 use Spoolrail\Spoolrail\Events\MessageStaging;
 use Spoolrail\Spoolrail\Events\MessageStagingFailed;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Exceptions\MessageTooLargeException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\Outbox\OutboxPublication;
+use Spoolrail\Spoolrail\Support\ConfigValue;
 use Spoolrail\Spoolrail\Topology\LogicalName;
 use Throwable;
 
@@ -38,13 +40,8 @@ class Connection
 
     private const int AWS_STRING_DATA_TYPE_BYTES = 6;
 
-    /** @var Driver<covariant mixed>|null */
-    private ?Driver $resolvedDriver = null;
-
-    /**
-     * @var (Closure(): Driver<covariant mixed>)|null
-     */
-    private ?Closure $resolveDriver = null;
+    /** @var Driver<covariant mixed>|(Closure(): Driver<covariant mixed>) */
+    private Driver|Closure $driver;
 
     /**
      * @param  Driver<covariant mixed>|(Closure(): Driver<covariant mixed>)  $driver
@@ -56,11 +53,7 @@ class Connection
         private string $connectionName = 'default',
         private ?Closure $transformHeadersCallback = null,
     ) {
-        if ($driver instanceof Driver) {
-            $this->resolvedDriver = $driver;
-        } else {
-            $this->resolveDriver = $driver;
-        }
+        $this->driver = $driver;
     }
 
     /**
@@ -73,9 +66,7 @@ class Connection
         ?string $orderingKey = null,
     ): Message {
         if (! LogicalName::isValidTopic($topic)) {
-            throw new InvalidArgumentException(
-                "Topic [$topic] must contain between 3 and 251 ASCII characters, begin with a letter, otherwise contain only letters, digits, hyphens, and underscores, and avoid transport-reserved beginnings.",
-            );
+            throw InvalidMessageException::invalidTopic($topic);
         }
 
         $headers = $this->validatedHeaders($headers);
@@ -249,7 +240,9 @@ class Connection
                 $orderingKey,
             );
         } catch (Throwable $failure) {
-            $failure = $this->asPublicationException($failure);
+            if (! $failure instanceof ConfigurationException && ! $failure instanceof InvalidMessageException) {
+                $failure = $this->asPublicationException($failure);
+            }
 
             $this->dispatch(new MessagePublicationFailed(
                 $this->connectionName,
@@ -293,6 +286,10 @@ class Connection
 
                 return;
             } catch (Throwable $failure) {
+                if ($failure instanceof ConfigurationException || $failure instanceof InvalidMessageException) {
+                    throw $unknownFailure ?? $failure;
+                }
+
                 $failure = $this->asPublicationException($failure);
                 $unknownFailure = $this->latestUnknownFailure($failure, $unknownFailure);
 
@@ -317,21 +314,40 @@ class Connection
 
         try {
             $candidate = ($this->transformHeadersCallback)($headers);
+        } catch (Throwable $exception) {
+            $this->reportException($exception);
 
-            if (! is_array($candidate)) {
-                return $headers;
-            }
+            return $headers;
+        }
 
+        if (! is_array($candidate)) {
+            return $headers;
+        }
+
+        try {
             $candidate = $this->validatedHeaders($candidate);
+        } catch (InvalidMessageException) {
+            return $headers;
+        }
 
-            if ($this->publicationBytes($body, $candidate) > self::MAX_PUBLICATION_BYTES) {
-                return $headers;
-            }
-        } catch (Throwable) {
+        if ($this->publicationBytes($body, $candidate) > self::MAX_PUBLICATION_BYTES) {
             return $headers;
         }
 
         return $candidate;
+    }
+
+    private function reportException(Throwable $exception): void
+    {
+        try {
+            $container = Container::getInstance();
+
+            if ($container->bound(ExceptionHandler::class)) {
+                $container->make(ExceptionHandler::class)->report($exception);
+            }
+        } catch (Throwable) {
+            // Reporting failures must not interrupt publication.
+        }
     }
 
     private function dispatch(object $event): void
@@ -367,10 +383,10 @@ class Connection
 
     private function publisherRetrySetting(string $setting, int $default): int
     {
-        $value = config("spoolrail.publisher_retries.$setting", $default);
+        $value = ConfigValue::parseInt(config("spoolrail.publisher_retries.$setting", $default));
 
-        if (! is_int($value) || $value < 0) {
-            throw InvalidConfigException::invalidPublisherRetrySetting($setting);
+        if ($value === null || $value < 0) {
+            throw ConfigurationException::invalidPublisherRetrySetting($setting);
         }
 
         return $value;
@@ -383,9 +399,7 @@ class Connection
     private function validatedHeaders(array $headers): array
     {
         if (count($headers) > self::MAX_HEADERS) {
-            throw new InvalidArgumentException(
-                'A message publication may contain at most 10 headers.',
-            );
+            throw InvalidMessageException::tooManyHeaders(self::MAX_HEADERS);
         }
 
         $validated = [];
@@ -404,15 +418,11 @@ class Connection
             ! is_string($key)
             || preg_match('/\A[a-z][a-z0-9]*(?:-[a-z0-9]+)*\z/', $key) !== 1
         ) {
-            throw new InvalidArgumentException(
-                'Message header keys must begin with a lowercase letter and contain only lowercase letters, digits, and single hyphens between non-empty segments.',
-            );
+            throw InvalidMessageException::invalidHeaderKey();
         }
 
         if (strlen($key) > self::MAX_HEADER_KEY_BYTES) {
-            throw new InvalidArgumentException(
-                "Message header [$key] exceeds the 128-byte limit.",
-            );
+            throw InvalidMessageException::headerKeyTooLong($key, self::MAX_HEADER_KEY_BYTES);
         }
 
         return $key;
@@ -421,21 +431,15 @@ class Connection
     private function ensureHeaderValueIsPortable(string $key, mixed $value): string
     {
         if (! is_string($value)) {
-            throw new InvalidArgumentException(
-                "Message header [$key] must have a string value.",
-            );
+            throw InvalidMessageException::headerValueMustBeString($key);
         }
 
         if (preg_match('/./su', $value) !== 1) {
-            throw new InvalidArgumentException(
-                "Message header [$key] must have a non-empty valid UTF-8 value.",
-            );
+            throw InvalidMessageException::invalidHeaderValue($key);
         }
 
         if (strlen($value) > self::MAX_HEADER_VALUE_BYTES) {
-            throw new InvalidArgumentException(
-                "Message header [$key] exceeds the 1024-byte value limit.",
-            );
+            throw InvalidMessageException::headerValueTooLong($key, self::MAX_HEADER_VALUE_BYTES);
         }
 
         return $value;
@@ -448,9 +452,7 @@ class Connection
         }
 
         if (preg_match('/\A[\x21-\x7E]{1,128}\z/', $orderingKey) !== 1) {
-            throw new InvalidArgumentException(
-                'The ordering key must contain between 1 and 128 printable ASCII characters without spaces.',
-            );
+            throw InvalidMessageException::invalidOrderingKey();
         }
     }
 
@@ -483,8 +485,8 @@ class Connection
      */
     public function close(): void
     {
-        if ($this->resolvedDriver instanceof CanClose) {
-            $this->resolvedDriver->close();
+        if ($this->driver instanceof CanClose) {
+            $this->driver->close();
         }
     }
 
@@ -503,15 +505,11 @@ class Connection
      */
     private function driver(): Driver
     {
-        if ($this->resolvedDriver instanceof Driver) {
-            return $this->resolvedDriver;
+        if ($this->driver instanceof Driver) {
+            return $this->driver;
         }
 
-        if (! $this->resolveDriver instanceof Closure) {
-            throw new LogicException('The Spoolrail connection has no driver resolver.');
-        }
-
-        return $this->resolvedDriver = ($this->resolveDriver)();
+        return $this->driver = ($this->driver)();
     }
 
     private function outboxEnabled(): bool

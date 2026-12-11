@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\RabbitMq;
 
-use Illuminate\Support\Arr;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Support\ConfigValue;
 
 readonly class ConnectionConfig
 {
@@ -25,18 +25,23 @@ readonly class ConnectionConfig
     ) {
         $this->scheme();
         $this->hosts();
+        $this->port();
+        $this->username();
+        $this->password();
+        $this->virtualHost();
+        $this->caFile();
+        $this->connectionTimeout();
+        $this->heartbeat();
+        $this->publisherConfirmTimeout();
+        $this->prefetch();
     }
 
     public function scheme(): string
     {
-        $scheme = Arr::string($this->config, 'scheme', 'amqp');
+        $scheme = $this->string($this->config, 'scheme', 'amqp', 'scheme');
 
         if (! in_array($scheme, ['amqp', 'amqps'], true)) {
-            throw InvalidConfigException::rabbitMqSetting(
-                $this->connectionName,
-                'scheme',
-                'must be [amqp] or [amqps]',
-            );
+            $this->reject('scheme', 'must be [amqp] or [amqps]');
         }
 
         return $scheme;
@@ -47,89 +52,111 @@ readonly class ConnectionConfig
      */
     public function hosts(): array
     {
-        if (array_key_exists('host', $this->config) && array_key_exists('hosts', $this->config)) {
-            throw InvalidConfigException::rabbitMqSetting(
-                $this->connectionName,
-                'hosts',
-                'cannot be configured together with [host]',
-            );
+        $hasHost = array_key_exists('host', $this->config) && $this->config['host'] !== null;
+        $hasHosts = array_key_exists('hosts', $this->config) && $this->config['hosts'] !== null;
+
+        if ($hasHost && $hasHosts) {
+            $this->reject('hosts', 'cannot be configured together with [host]');
         }
 
-        $hosts = Arr::wrap($this->config['hosts'] ?? $this->config['host'] ?? '127.0.0.1');
-
-        if ($hosts === []) {
-            throw InvalidConfigException::rabbitMqSetting(
-                $this->connectionName,
-                'hosts',
-                'must be a non-empty list of hostnames',
-            );
+        if ($hasHosts) {
+            return $this->hostList($this->config['hosts']);
         }
 
-        return array_map(
-            fn (int|string $key): string => Arr::string($hosts, $key),
-            array_keys($hosts),
-        );
+        if ($hasHost) {
+            $host = $this->config['host'];
+
+            if (! is_string($host) || trim($host) === '') {
+                $this->reject('host', 'must be a non-empty string');
+            }
+
+            return [$host];
+        }
+
+        return ['127.0.0.1'];
     }
 
     public function port(): int
     {
-        return $this->integer('port', 5_672);
+        return $this->integerInRange('port', 5_672, 1, 65_535);
     }
 
     public function username(): string
     {
-        return Arr::string($this->config, 'username', 'guest');
+        return $this->string($this->config, 'username', 'guest', 'username');
     }
 
     public function password(): string
     {
-        return Arr::string($this->config, 'password', 'guest');
+        return $this->string($this->config, 'password', 'guest', 'password');
     }
 
     public function virtualHost(): string
     {
-        return Arr::string($this->config, 'vhost', '/');
+        return $this->string($this->config, 'vhost', '/', 'vhost');
     }
 
     public function caFile(): ?string
     {
-        return isset($this->config['ca_file'])
-            ? Arr::string($this->config, 'ca_file')
-            : null;
+        return $this->optionalString($this->config, 'ca_file', 'ca_file');
     }
 
     public function connectionTimeout(): int
     {
-        return $this->integer('connection_timeout', 3);
+        return $this->positiveInteger('connection_timeout', 3);
     }
 
     public function heartbeat(): int
     {
-        return $this->integer('heartbeat', 60);
+        return $this->integerInRange('heartbeat', 60, 0, 65_535);
     }
 
     public function publisherConfirmTimeout(): int
     {
-        return $this->integer('publisher_confirm_timeout', 60);
+        return $this->positiveInteger('publisher_confirm_timeout', 60);
     }
 
     public function prefetch(): int
     {
-        return $this->integer('prefetch', 10);
+        return $this->integerInRange('prefetch', 10, 1, 65_535);
     }
 
     public function management(): ManagementConfig
     {
-        $config = Arr::array($this->config, 'management', []);
+        $config = $this->config['management'] ?? [];
+
+        if (! is_array($config)) {
+            $this->reject('management', 'must be an array');
+        }
 
         return new ManagementConfig(
             $this->managementUrl($config),
-            Arr::string($config, 'username', $this->username()),
-            Arr::string($config, 'password', $this->password()),
-            isset($config['ca_file'])
-                ? Arr::string($config, 'ca_file')
-                : null,
+            $this->string($config, 'username', $this->username(), 'management.username'),
+            $this->string($config, 'password', $this->password(), 'management.password'),
+            $this->optionalString($config, 'ca_file', 'management.ca_file'),
         );
+    }
+
+    /**
+     * @return non-empty-list<string>
+     */
+    private function hostList(mixed $hosts): array
+    {
+        if (! is_array($hosts) || $hosts === [] || ! array_is_list($hosts)) {
+            $this->reject('hosts', 'must be a non-empty list of hostnames');
+        }
+
+        $validated = [];
+
+        foreach ($hosts as $host) {
+            if (! is_string($host) || trim($host) === '') {
+                $this->reject('hosts', 'must be a non-empty list of hostnames');
+            }
+
+            $validated[] = $host;
+        }
+
+        return $validated;
     }
 
     /**
@@ -137,8 +164,12 @@ readonly class ConnectionConfig
      */
     private function managementUrl(array $config): string
     {
-        $url = Arr::string($config, 'url', 'http://127.0.0.1:15672');
-        $parts = (array) parse_url($url);
+        $url = $this->string($config, 'url', 'http://127.0.0.1:15672', 'management.url');
+        $parts = parse_url($url);
+
+        if (! is_array($parts)) {
+            $this->rejectManagementUrl();
+        }
 
         if (! in_array($parts['scheme'] ?? null, ['http', 'https'], true)) {
             $this->rejectManagementUrl();
@@ -157,18 +188,72 @@ readonly class ConnectionConfig
 
     private function rejectManagementUrl(): never
     {
-        throw InvalidConfigException::rabbitMqSetting(
-            $this->connectionName,
+        $this->reject(
             'management.url',
             'must be an HTTP or HTTPS endpoint without embedded credentials, query, or fragment',
         );
     }
 
-    private function integer(string $key, int $default): int
+    /**
+     * @param  array<array-key, mixed>  $source
+     */
+    private function string(array $source, string $key, string $default, string $setting): string
     {
-        /** @var int|numeric-string $value */
-        $value = $this->config[$key] ?? $default;
+        $value = $source[$key] ?? $default;
 
-        return (int) $value;
+        if (! is_string($value)) {
+            $this->reject($setting, 'must be a string');
+        }
+
+        return $value;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $source
+     */
+    private function optionalString(array $source, string $key, string $setting): ?string
+    {
+        $value = $source[$key] ?? null;
+
+        if ($value === null || $value === '') {
+            return null;
+        }
+
+        if (! is_string($value) || trim($value) === '') {
+            $this->reject($setting, 'must be null or a non-empty string');
+        }
+
+        return $value;
+    }
+
+    private function positiveInteger(string $key, int $default): int
+    {
+        $value = ConfigValue::parseInt($this->config[$key] ?? $default);
+
+        if ($value === null || $value < 1) {
+            $this->reject($key, 'must be a positive integer');
+        }
+
+        return $value;
+    }
+
+    private function integerInRange(string $key, int $default, int $min, int $max): int
+    {
+        $value = ConfigValue::parseInt($this->config[$key] ?? $default);
+
+        if ($value === null || $value < $min || $value > $max) {
+            $this->reject($key, "must be an integer from $min through $max");
+        }
+
+        return $value;
+    }
+
+    private function reject(string $setting, string $requirement): never
+    {
+        throw ConfigurationException::rabbitMqSetting(
+            $this->connectionName,
+            $setting,
+            $requirement,
+        );
     }
 }

@@ -14,7 +14,8 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\PromiseInterface;
 use JsonException;
 use Psr\Http\Message\RequestInterface;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Support\ConfigValue;
 use Throwable;
 
 readonly class ConnectionConfig
@@ -75,9 +76,9 @@ readonly class ConnectionConfig
 
     public function receiveBatchSize(): int
     {
-        $value = $this->config['receive_batch_size'] ?? 10;
+        $value = ConfigValue::parseInt($this->config['receive_batch_size'] ?? 10);
 
-        if (! is_int($value) || $value < 1 || $value > 1_000) {
+        if ($value === null || $value < 1 || $value > 1_000) {
             $this->reject('receive_batch_size', 'must be an integer from 1 through 1000');
         }
 
@@ -86,9 +87,9 @@ readonly class ConnectionConfig
 
     public function acknowledgmentDeadline(): int
     {
-        $value = $this->config['acknowledgment_deadline'] ?? 30;
+        $value = ConfigValue::parseInt($this->config['acknowledgment_deadline'] ?? 30);
 
-        if (! is_int($value) || $value < 10 || $value > 600) {
+        if ($value === null || $value < 10 || $value > 600) {
             $this->reject('acknowledgment_deadline', 'must be an integer from 10 through 600');
         }
 
@@ -211,8 +212,8 @@ readonly class ConnectionConfig
 
         try {
             $credential = json_decode($contents, true, flags: JSON_THROW_ON_ERROR);
-        } catch (JsonException) {
-            $this->reject('credentials', 'must contain valid JSON');
+        } catch (JsonException $exception) {
+            $this->reject('credentials', 'must contain valid JSON', $exception);
         }
 
         if (! is_array($credential) || ($credential['type'] ?? null) !== 'service_account') {
@@ -224,8 +225,8 @@ readonly class ConnectionConfig
             $credentials->useJwtAccessWithScope();
 
             return new FetchAuthTokenCache($credentials, [], new MemoryCacheItemPool);
-        } catch (Throwable) {
-            $this->reject('credentials', 'must contain a valid service-account credential');
+        } catch (Throwable $exception) {
+            $this->reject('credentials', 'must contain a valid service-account credential', $exception);
         }
     }
 
@@ -267,12 +268,13 @@ readonly class ConnectionConfig
         $this->reject('endpoint', 'must be a hostname with an optional port');
     }
 
-    private function reject(string $setting, string $requirement): never
+    private function reject(string $setting, string $requirement, ?Throwable $previous = null): never
     {
-        throw InvalidConfigException::pubSubSetting(
+        throw ConfigurationException::pubSubSetting(
             $this->connectionName,
             $setting,
             $requirement,
+            $previous,
         );
     }
 }

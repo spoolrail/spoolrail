@@ -6,7 +6,8 @@ use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Spoolrail\Spoolrail\Contracts\Driver;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\OutboxException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\Outbox\OutboxAssignment;
@@ -112,7 +113,8 @@ test('waits for healthy workers without replacing a failed worker', function ():
 
     $failed = Mockery::mock(Process::class);
     $failed->expects('isRunning')->once()->andReturnFalse();
-    $failed->expects('wait')->once()->andReturn(1);
+    $failed->expects('wait')->once()->andReturn(OutboxDispatcher::REPORTED_FAILURE_EXIT_CODE);
+    $failed->expects('hasBeenSignaled')->once()->andReturnFalse();
 
     $healthy = Mockery::mock(Process::class);
     $healthy->expects('isRunning')->once()->andReturnFalse();
@@ -123,11 +125,109 @@ test('waits for healthy workers without replacing a failed worker', function ():
     $startProcess->expects('__invoke')->twice()->andReturn($failed, $healthy);
     app()->instance(StartOutboxProcess::class, $startProcess);
 
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->shouldNotReceive('report');
+    app()->instance(ExceptionHandler::class, $handler);
+
     // --- Act ---
     $exitCode = $this->artisan('spoolrail:publish')->run();
 
     // --- Assert ---
     expect($exitCode)->toBe(1);
+});
+
+test('reports unexpected non-zero worker exits but suppresses cooperative shutdown signal exits', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.concurrency', 2);
+    stageOutboxLane('events', 'orders', 1);
+    stageOutboxLane('events', 'returns', 1);
+
+    $crashed = Mockery::mock(Process::class);
+    $crashed->expects('isRunning')->once()->andReturnFalse();
+    $crashed->expects('wait')->once()->andReturn(255);
+    $crashed->expects('hasBeenSignaled')->once()->andReturnFalse();
+
+    $killed = Mockery::mock(Process::class);
+    $killed->expects('isRunning')->once()->andReturnFalse();
+    $killed->expects('wait')->once()->andReturn(137);
+    $killed->expects('hasBeenSignaled')->once()->andReturnTrue();
+    $killed->expects('getTermSignal')->once()->andReturn(SIGKILL);
+
+    $startProcess = Mockery::mock(StartOutboxProcess::class);
+    $startProcess->expects('ensureSupported');
+    $startProcess->expects('__invoke')->twice()->andReturn($crashed, $killed);
+
+    $reported = [];
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->expects('report')
+        ->twice()
+        ->andReturnUsing(function (OutboxException $exception) use (&$reported): void {
+            $reported[] = $exception->getMessage();
+        });
+
+    $dispatcher = new OutboxDispatcher(
+        app('config'),
+        app(PublishOutbox::class),
+        $startProcess,
+        $handler,
+    );
+
+    // --- Act ---
+    $succeeded = $dispatcher(static function (): void {});
+
+    // --- Assert ---
+    expect($succeeded)->toBeFalse();
+    expect($reported)->toBe([
+        'Spoolrail outbox worker process exited with code [255].',
+        'Spoolrail outbox worker process was terminated by signal [9].',
+    ]);
+});
+
+test('does not report worker termination caused by the cooperative stop signal', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.concurrency', 2);
+    stageOutboxLane('events', 'orders', 1);
+
+    $dispatcher = null;
+    $worker = Mockery::mock(Process::class);
+    $worker->expects('isRunning')
+        ->times(3)
+        ->andReturnUsing(function () use (&$dispatcher): bool {
+            static $calls = 0;
+            $calls++;
+
+            if ($calls === 1) {
+                $dispatcher->stop(SIGTERM);
+
+                return true;
+            }
+
+            return $calls === 2;
+        });
+    $worker->expects('signal')->once()->with(SIGTERM);
+    $worker->expects('wait')->once()->andReturn(143);
+    $worker->expects('hasBeenSignaled')->once()->andReturnTrue();
+    $worker->expects('getTermSignal')->once()->andReturn(SIGTERM);
+
+    $startProcess = Mockery::mock(StartOutboxProcess::class);
+    $startProcess->expects('ensureSupported');
+    $startProcess->expects('__invoke')->once()->andReturn($worker);
+
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->shouldNotReceive('report');
+
+    $dispatcher = new OutboxDispatcher(
+        app('config'),
+        app(PublishOutbox::class),
+        $startProcess,
+        $handler,
+    );
+
+    // --- Act ---
+    $succeeded = $dispatcher(static function (): void {});
+
+    // --- Assert ---
+    expect($succeeded)->toBeFalse();
 });
 
 test('forwards cooperative termination to every worker and waits for them', function (): void {
@@ -255,10 +355,23 @@ test('rejects invalid concurrency before discovering lanes or starting workers',
     app()->instance(StartOutboxProcess::class, $startProcess);
 
     // --- Act / Assert ---
-    expect(fn () => $this->artisan('spoolrail:publish')->run())
+    expect(fn () => app(OutboxDispatcher::class)(static function (): void {}))
         ->toThrow(
-            InvalidConfigException::class,
+            ConfigurationException::class,
             'Spoolrail outbox concurrency must be a positive integer.',
+        );
+});
+
+test('rejects invalid exception cooldown before checking for pending rows', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.exception_cooldown', -1);
+    Schema::drop('outbox_publications');
+
+    // --- Act / Assert ---
+    expect(fn () => app(OutboxDispatcher::class)(static function (): void {}))
+        ->toThrow(
+            ConfigurationException::class,
+            'Spoolrail outbox exception cooldown must be a non-negative integer.',
         );
 });
 

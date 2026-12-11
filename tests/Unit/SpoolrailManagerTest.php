@@ -10,7 +10,6 @@ use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
-use Spoolrail\Spoolrail\Exceptions\ConsumptionException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\PubSub\Receipt as PubSubReceipt;
 use Spoolrail\Spoolrail\SnsSqs\Receipt as SnsSqsReceipt;
@@ -105,10 +104,9 @@ test('rejects SQS HTTP 400 settlement responses as SqsException through the cons
     // --- Assert ---
     expect($requests)->toBe(1);
     expect($acknowledged)->toBeFalse();
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious())->toBeInstanceOf(SqsException::class);
-    expect($failure->getPrevious()->getAwsErrorCode())->toBe('ReceiptHandleIsInvalid');
-    expect($failure->getPrevious()->getStatusCode())->toBe(400);
+    expect($failure)->toBeInstanceOf(SqsException::class);
+    expect($failure->getAwsErrorCode())->toBe('ReceiptHandleIsInvalid');
+    expect($failure->getStatusCode())->toBe(400);
 });
 
 test('retries and rejects SQS HTTP 503 settlement responses as SqsException through the consumer HTTP stack', function (): void {
@@ -163,9 +161,8 @@ test('retries and rejects SQS HTTP 503 settlement responses as SqsException thro
     // --- Assert ---
     expect($requests)->toBe(3);
     expect($acknowledged)->toBeFalse();
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious())->toBeInstanceOf(SqsException::class);
-    expect($failure->getPrevious()->getStatusCode())->toBe(503);
+    expect($failure)->toBeInstanceOf(SqsException::class);
+    expect($failure->getStatusCode())->toBe(503);
 });
 
 test('rejects Pub/Sub HTTP 400 exactly-once settlement responses as ApiException through the consumer HTTP stack', function (): void {
@@ -231,11 +228,10 @@ test('rejects Pub/Sub HTTP 400 exactly-once settlement responses as ApiException
     // --- Assert ---
     expect($requests)->toBe(1);
     expect($acknowledged)->toBeFalse();
-    expect($failure)->toBeInstanceOf(ConsumptionException::class);
-    expect($failure->getPrevious())->toBeInstanceOf(ApiException::class);
-    expect($failure->getPrevious()->getCode())->toBe(Code::INVALID_ARGUMENT);
-    expect($failure->getPrevious()->getReason())->toBe('EXACTLY_ONCE_ACKID_FAILURE');
-    expect($failure->getPrevious()->getErrorInfoMetadata())->toBe([
+    expect($failure)->toBeInstanceOf(ApiException::class);
+    expect($failure->getCode())->toBe(Code::INVALID_ARGUMENT);
+    expect($failure->getReason())->toBe('EXACTLY_ONCE_ACKID_FAILURE');
+    expect($failure->getErrorInfoMetadata())->toBe([
         'ack-1' => 'PERMANENT_FAILURE_INVALID_ACK_ID',
     ]);
 });

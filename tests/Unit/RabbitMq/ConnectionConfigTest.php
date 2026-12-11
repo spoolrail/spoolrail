@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
 use Spoolrail\Spoolrail\RabbitMq\ManagementConfig;
 
@@ -83,9 +83,36 @@ test('preserves the configured order of multiple RabbitMQ hosts', function (): v
     ]);
 });
 
-test('rejects conflicting host forms, empty host lists, and unsupported schemes', function (array $config, string $setting): void {
+test('tolerates a null host alongside a hosts list and normalizes blank CA file paths to null', function (): void {
+    $config = new ConnectionConfig('events', [
+        'host' => null,
+        'hosts' => ['rabbit-a.internal', 'rabbit-b.internal'],
+        'ca_file' => '',
+        'management' => [
+            'ca_file' => '',
+        ],
+    ]);
+
+    expect($config->hosts())->toBe(['rabbit-a.internal', 'rabbit-b.internal']);
+    expect($config->caFile())->toBeNull();
+    expect($config->management()->caFile)->toBeNull();
+});
+
+test('keeps management validation lazy until management configuration is requested', function (): void {
+    $config = new ConnectionConfig('events', [
+        'management' => [
+            'url' => 'not-a-valid-url',
+        ],
+    ]);
+
+    expect($config->hosts())->toBe(['127.0.0.1']);
+    expect(fn (): ManagementConfig => $config->management())
+        ->toThrow(ConfigurationException::class, 'setting [management.url]');
+});
+
+test('rejects invalid AMQP settings eagerly', function (array $config, string $setting): void {
     expect(fn (): ConnectionConfig => new ConnectionConfig('events', $config))
-        ->toThrow(function (InvalidConfigException $exception) use ($setting): void {
+        ->toThrow(function (ConfigurationException $exception) use ($setting): void {
             expect($exception->getMessage())->toContain("setting [$setting]");
         });
 })->with([
@@ -94,7 +121,24 @@ test('rejects conflicting host forms, empty host lists, and unsupported schemes'
         'hosts' => ['rabbit-b.internal'],
     ], 'hosts'],
     'empty hosts list' => [['hosts' => []], 'hosts'],
+    'associative hosts array' => [['hosts' => ['primary' => 'rabbit-a.internal']], 'hosts'],
+    'string hosts value' => [['hosts' => 'rabbit-a.internal'], 'hosts'],
+    'blank hostname in hosts' => [['hosts' => ['   ']], 'hosts'],
+    'non-string host' => [['host' => 123], 'host'],
+    'blank host' => [['host' => '   '], 'host'],
     'unsupported scheme' => [['scheme' => 'https'], 'scheme'],
+    'port below minimum' => [['port' => 0], 'port'],
+    'port above maximum' => [['port' => 65_536], 'port'],
+    'non-canonical port string' => [['port' => '+5672'], 'port'],
+    'boolean prefetch' => [['prefetch' => true], 'prefetch'],
+    'prefetch below minimum' => [['prefetch' => 0], 'prefetch'],
+    'prefetch above maximum' => [['prefetch' => 65_536], 'prefetch'],
+    'negative heartbeat' => [['heartbeat' => -1], 'heartbeat'],
+    'heartbeat above maximum' => [['heartbeat' => 65_536], 'heartbeat'],
+    'zero connection timeout' => [['connection_timeout' => 0], 'connection_timeout'],
+    'zero confirm timeout' => [['publisher_confirm_timeout' => 0], 'publisher_confirm_timeout'],
+    'non-string username' => [['username' => 42], 'username'],
+    'non-string ca_file' => [['ca_file' => ['cert.pem']], 'ca_file'],
 ]);
 
 test('allows one management credential to override its corresponding AMQP credential', function (): void {
@@ -117,7 +161,7 @@ test('rejects management URLs with credentials, queries, or fragments', function
     ]);
 
     expect(fn (): ManagementConfig => $config->management())
-        ->toThrow(function (InvalidConfigException $exception) use ($setting): void {
+        ->toThrow(function (ConfigurationException $exception) use ($setting): void {
             expect($exception->getMessage())->toContain("setting [$setting]");
         });
 })->with([
@@ -140,7 +184,7 @@ test('never includes configured credentials in config diagnostics', function ():
     ]);
 
     expect(fn (): ManagementConfig => $connectionConfig->management())
-        ->toThrow(function (InvalidConfigException $exception): void {
+        ->toThrow(function (ConfigurationException $exception): void {
             expect($exception->getMessage())
                 ->not->toContain('topology')
                 ->not->toContain('management-secret');

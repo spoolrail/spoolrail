@@ -2,8 +2,7 @@
 
 declare(strict_types=1);
 
-use Spoolrail\Spoolrail\Exceptions\PubSubTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologyPreflightException;
+use Illuminate\Console\Command;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
@@ -174,17 +173,14 @@ test('fails immutable ordering preflight before creating or updating resources',
         ->onConnection('pubsub');
 
     // --- Act ---
-    try {
-        $this->artisan('spoolrail:ensure-topology')->run();
-    } catch (TopologyPreflightException $exception) {
-        $caught = $exception;
-    }
+    $exitCode = $this->artisan('spoolrail:ensure-topology')
+        ->expectsOutputToContain('Spoolrail topology preflight failed.')
+        ->expectsOutputToContain('[pubsub]')
+        ->expectsOutputToContain('use a replacement subscription name')
+        ->run();
 
     // --- Assert ---
-    expect($caught?->failuresByConnection['pubsub'] ?? null)
-        ->toBeInstanceOf(PubSubTopologyException::class);
-    expect($caught?->failuresByConnection['pubsub']->getMessage() ?? '')
-        ->toContain('use a replacement subscription name');
+    expect($exitCode)->toBe(Command::FAILURE);
     expect($this->pubSubSubscription('warehouse-orders')->info()['enableExactlyOnceDelivery'] ?? false)
         ->toBeFalse();
     expect($this->pubSubTopic('returns')->exists())->toBeFalse();

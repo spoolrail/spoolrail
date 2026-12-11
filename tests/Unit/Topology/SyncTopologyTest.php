@@ -6,9 +6,8 @@ use Illuminate\Support\Sleep;
 use Spoolrail\Spoolrail\Connection;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
-use Spoolrail\Spoolrail\Exceptions\TopologyPreflightException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\SpoolrailManager;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
 use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
@@ -38,7 +37,7 @@ test('replans every connection and applies only remaining changes after an ambig
         ->andReturnUsing(function () use (&$events): never {
             $events[] = 'apply second';
 
-            throw TopologySyncRequiresRetryException::afterFailure(new RuntimeException('Response lost.'));
+            throw TopologyException::retryable('Response lost.', new RuntimeException('Response lost.'));
         });
     $replannedSecondPlan = Mockery::mock(TopologyPlan::class);
     $replannedSecondPlan->expects('apply')
@@ -120,7 +119,7 @@ test('does not retry or apply plans when preflight finds a permanent failure', f
     $retryingTopology = Mockery::mock(CanManageTopology::class);
     $retryingTopology->expects('planSync')
         ->once()
-        ->andThrow(TopologySyncRequiresRetryException::afterFailure(new RuntimeException('Rate limited.')));
+        ->andThrow(TopologyException::retryable('Rate limited.', new RuntimeException('Rate limited.')));
     $permanentFailure = new RuntimeException('Permission denied.');
     $failingTopology = Mockery::mock(CanManageTopology::class);
     $failingTopology->expects('planSync')->once()->andThrow($permanentFailure);
@@ -155,7 +154,7 @@ test('does not retry or apply plans when preflight finds a permanent failure', f
             $subscriptions,
             app(OwnershipPrefix::class),
         ))();
-    } catch (TopologyPreflightException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
@@ -197,7 +196,7 @@ test('restarts preflight without applying partial plans after a retryable discov
             $planningAttempts++;
 
             if ($planningAttempts === 1) {
-                throw TopologySyncRequiresRetryException::afterFailure(new RuntimeException('Rate limited.'));
+                throw TopologyException::retryable('Rate limited.', new RuntimeException('Rate limited.'));
             }
 
             return $secondPlan;
@@ -238,14 +237,17 @@ test('restarts preflight without applying partial plans after a retryable discov
     ]);
 });
 
-test('retries topology synchronization once after a one-second wait', function (): void {
+test('retries topology synchronization once after a one-second wait and rethrows the TopologyException directly', function (): void {
     // --- Arrange ---
     Sleep::fake();
-    $failure = new RuntimeException('Broker response remained unavailable.');
+    $failure = TopologyException::retryable(
+        'Broker response remained unavailable.',
+        new RuntimeException('Socket closed.'),
+    );
     $plan = Mockery::mock(TopologyPlan::class);
     $plan->expects('apply')
         ->twice()
-        ->andThrow(TopologySyncRequiresRetryException::afterFailure($failure));
+        ->andThrow($failure);
 
     $topology = Mockery::mock(CanManageTopology::class);
     $topology->expects('planSync')->twice()->andReturn($plan);
@@ -324,11 +326,11 @@ test('requires an ownership prefix before managed topology preflight', function 
             $subscriptions,
             app(OwnershipPrefix::class),
         ))();
-    } catch (TopologyPreflightException $exception) {
+    } catch (TopologyException $exception) {
         $failure = $exception;
     }
 
-    expect($failure)->toBeInstanceOf(TopologyPreflightException::class)
+    expect($failure)->toBeInstanceOf(TopologyException::class)
         ->and($failure?->failuresByConnection['managed'] ?? null)
-        ->toBeInstanceOf(InvalidConfigException::class);
+        ->toBeInstanceOf(ConfigurationException::class);
 });

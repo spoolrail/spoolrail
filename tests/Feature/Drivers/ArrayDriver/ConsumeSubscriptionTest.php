@@ -2,11 +2,12 @@
 
 declare(strict_types=1);
 
+use Illuminate\Console\Command;
 use Illuminate\Queue\Events\JobFailed;
 use Illuminate\Queue\ManuallyFailedException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
-use Spoolrail\Spoolrail\Exceptions\InvalidSubscriptionException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
@@ -23,16 +24,19 @@ test('rejects a queued-message drain name as an active subscription', function (
     Spoolrail::subscribe('orders', 'warehouse-order-processing-v2', RecordingMessageHandler::class)
         ->drainMessagesQueuedFor('warehouse-order-processing');
 
-    expect(fn () => $this->artisan('spoolrail warehouse-order-processing')->run())
-        ->toThrow(InvalidSubscriptionException::class);
+    $exitCode = $this->artisan('spoolrail warehouse-order-processing')
+        ->expectsOutputToContain('Subscription [warehouse-order-processing] has not been registered.')
+        ->run();
+
+    expect($exitCode)->toBe(Command::FAILURE);
 });
 
 test('rejects an unknown subscription', function (): void {
-    expect(fn () => $this->artisan('spoolrail missing-subscription')->run())
-        ->toThrow(
-            InvalidSubscriptionException::class,
-            'Subscription [missing-subscription] has not been registered.',
-        );
+    $exitCode = $this->artisan('spoolrail missing-subscription')
+        ->expectsOutputToContain('Subscription [missing-subscription] has not been registered.')
+        ->run();
+
+    expect($exitCode)->toBe(Command::FAILURE);
 });
 
 test('uses the subscription Laravel Queue connection and queue overrides', function (): void {
@@ -127,13 +131,11 @@ test('rejects an open transaction on the database Queue connection without losin
 
     // --- Act ---
     try {
-        $failure = null;
-
-        try {
-            $this->artisan('spoolrail transaction-orders')->run();
-        } catch (Throwable $exception) {
-            $failure = $exception;
-        }
+        $exitCode = $this->artisan('spoolrail transaction-orders')
+            ->expectsOutputToContain(
+                "Laravel's database Queue cannot accept a Spoolrail handoff while its connection has an open transaction. Commit or roll back that transaction before consuming, or use another Queue connection.",
+            )
+            ->run();
 
         $queuedBeforeRollback = $database->table('jobs')->count();
     } finally {
@@ -144,13 +146,11 @@ test('rejects an open transaction on the database Queue connection without losin
         }
     }
 
-    $this->artisan('spoolrail transaction-orders')->run();
+    $afterRollback = $this->artisan('spoolrail transaction-orders')->run();
 
     // --- Assert ---
-    expect($failure)->toBeInstanceOf(LogicException::class);
-    expect($failure?->getMessage())->toBe(
-        "Laravel's database Queue cannot accept a Spoolrail handoff while its connection has an open transaction. Commit or roll back that transaction before consuming, or use another Queue connection.",
-    );
+    expect($exitCode)->toBe(Command::FAILURE);
+    expect($afterRollback)->toBe(Command::SUCCESS);
     expect($queuedBeforeRollback)->toBe(0);
     expect($database->table('jobs')->pluck('queue')->all())->toBe(['default']);
 })->with([
@@ -299,7 +299,7 @@ test('preserves the original Laravel failure when the queued subscription no lon
 
     // --- Assert ---
     expect($failedJobs)->toHaveCount(1);
-    expect($failedJobs[0]->exception)->toBeInstanceOf(InvalidSubscriptionException::class);
+    expect($failedJobs[0]->exception)->toBeInstanceOf(ConfigurationException::class);
     expect(RecordingMessageHandler::$failedMessages)->toBe([]);
 });
 

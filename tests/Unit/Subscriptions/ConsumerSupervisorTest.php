@@ -2,16 +2,18 @@
 
 declare(strict_types=1);
 
+use Illuminate\Cache\RateLimiter;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\Log;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerConfig;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerProcess;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerSupervisor;
 use Spoolrail\Spoolrail\Subscriptions\StartConsumerProcess;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionConsumer;
 use Spoolrail\Spoolrail\Subscriptions\TerminationSignal;
+use Spoolrail\Spoolrail\Support\ThrottledReporter;
 use Symfony\Component\Process\Process;
 
 test('validates every selected subscription before starting a child', function (): void {
@@ -28,6 +30,7 @@ test('validates every selected subscription before starting a child', function (
     $config = Mockery::mock(ConsumerConfig::class);
     $config->expects('processes')->once()->andReturn(1);
     $config->expects('idleWaitMilliseconds')->once()->andReturn(100);
+    $config->expects('exceptionCooldown')->once()->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->shouldNotReceive('current');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -37,7 +40,7 @@ test('validates every selected subscription before starting a child', function (
         $start,
         $termination,
         $config,
-        $exceptions,
+        new ThrottledReporter(app(RateLimiter::class), $exceptions),
     );
 
     // --- Act / Assert ---
@@ -71,6 +74,7 @@ test('assigns subscriptions evenly to the configured number of static children',
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(3);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
+    $config->allows('exceptionCooldown')->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->expects('current')->twice()->andReturn('before', 'after');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -109,6 +113,7 @@ test('starts no empty children when process capacity exceeds subscriptions', fun
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(5);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
+    $config->allows('exceptionCooldown')->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->expects('current')->twice()->andReturn('before', 'after');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -167,6 +172,7 @@ test('restarts a failed group with the same assignment while its sibling stays r
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(2);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
+    $config->allows('exceptionCooldown')->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->expects('current')->times(3)->andReturn('before', 'before', 'after');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -226,6 +232,7 @@ test('kills unresponsive groups after one shared shutdown deadline', function ()
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(2);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
+    $config->allows('exceptionCooldown')->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->expects('current')->twice()->andReturn('before', 'after');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -257,8 +264,8 @@ test('kills unresponsive groups after one shared shutdown deadline', function ()
     expect($killedAt['warehouse-orders'] - $signaledAt['warehouse-orders'])->toBe(10.0);
 });
 
-test('rejects invalid consumer settings without starting children', function (string $setting): void {
-    config()->set("spoolrail.consumer.$setting", 0);
+test('rejects invalid consumer settings without starting children', function (string $setting, mixed $value, string $requirement): void {
+    config()->set("spoolrail.consumer.$setting", $value);
     $consumer = Mockery::mock(SubscriptionConsumer::class);
     $consumer->allows('ensureCanConsume');
     $start = Mockery::mock(StartConsumerProcess::class);
@@ -272,20 +279,73 @@ test('rejects invalid consumer settings without starting children', function (st
         $start,
         $termination,
         app(ConsumerConfig::class),
-        $exceptions,
+        new ThrottledReporter(app(RateLimiter::class), $exceptions),
     );
 
     expect(fn (): bool => $supervisor->supervise(
         ['warehouse-orders'],
         static function (): void {},
     ))->toThrow(
-        InvalidConfigException::class,
-        "consumer setting [$setting] must be a positive integer",
+        ConfigurationException::class,
+        "consumer setting [$setting] $requirement",
     );
 })->with([
-    'process count' => 'processes',
-    'idle wait' => 'idle_wait_milliseconds',
+    'process count' => ['processes', 0, 'must be a positive integer'],
+    'idle wait' => ['idle_wait_milliseconds', 0, 'must be a positive integer'],
+    'exception cooldown' => ['exception_cooldown', -1, 'must be a non-negative integer'],
 ]);
+
+test('throttles repeated termination signal read failures during supervision', function (): void {
+    // --- Arrange ---
+    $consumer = Mockery::mock(SubscriptionConsumer::class);
+    $consumer->expects('ensureCanConsume')->with('warehouse-orders');
+
+    $start = Mockery::mock(StartConsumerProcess::class);
+    $start->expects('ensureSupported');
+    $start->expects('__invoke')
+        ->once()
+        ->andReturnUsing(static fn (array $group): ConsumerProcess => runningConsumerProcess($group));
+
+    $config = Mockery::mock(ConsumerConfig::class);
+    $config->allows('processes')->andReturn(1);
+    $config->allows('idleWaitMilliseconds')->andReturn(100);
+    $config->allows('exceptionCooldown')->andReturn(60);
+
+    $calls = 0;
+    $termination = Mockery::mock(TerminationSignal::class);
+    $termination->expects('current')
+        ->times(4)
+        ->andReturnUsing(static function () use (&$calls): string {
+            $calls++;
+
+            if ($calls === 1) {
+                return 'before';
+            }
+
+            if ($calls < 4) {
+                throw new RuntimeException('Cache unavailable.');
+            }
+
+            return 'after';
+        });
+
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->expects('report')->once()->with(Mockery::type(ConsumerException::class));
+
+    $supervisor = controlledConsumerSupervisor(
+        $consumer,
+        $start,
+        $termination,
+        $config,
+        $exceptions,
+    );
+
+    // --- Act ---
+    $clean = $supervisor->supervise(['warehouse-orders'], static function (): void {});
+
+    // --- Assert ---
+    expect($clean)->toBeTrue();
+});
 
 /** @param  non-empty-list<string>  $subscriptionNames */
 function runningConsumerProcess(array $subscriptionNames): ConsumerProcess
@@ -387,7 +447,7 @@ function controlledConsumerSupervisor(
         $start,
         $termination,
         $config,
-        $exceptions,
+        new ThrottledReporter(app(RateLimiter::class), $exceptions),
     );
 }
 

@@ -10,8 +10,7 @@ use Aws\Sns\SnsClient;
 use Aws\Sqs\SqsClient;
 use Closure;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
-use Spoolrail\Spoolrail\Exceptions\SnsSqsTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Throwable;
 
 class PendingTopology implements TopologyPlan
@@ -136,10 +135,9 @@ class PendingTopology implements TopologyPlan
             )->get('TopicArn');
 
             if ($createdArn !== $topic['arn']) {
-                throw SnsSqsTopologyException::unexpectedCreatedResource(
-                    $topic['arn'],
-                    is_string($createdArn) ? $createdArn : 'unknown',
-                );
+                $reportedArn = is_string($createdArn) ? $createdArn : 'unknown';
+
+                throw TopologyException::unexpectedAwsResourceArn($reportedArn, $topic['arn']);
             }
         }
     }
@@ -197,15 +195,14 @@ class PendingTopology implements TopologyPlan
         try {
             return $request();
         } catch (AwsException $exception) {
-            $failure = SnsSqsTopologyException::operationFailed($operation, $exception);
-
-            if ($failure->shouldRetry()) {
-                throw TopologySyncRequiresRetryException::afterFailure($failure);
-            }
-
-            throw $failure;
+            throw TopologyException::operationFailed(
+                'AWS',
+                $operation,
+                $exception,
+                retryable: Topology::isRetryable($exception),
+            );
         } catch (Throwable $exception) {
-            throw SnsSqsTopologyException::operationFailed($operation, $exception);
+            throw TopologyException::operationFailed('AWS', $operation, $exception);
         }
     }
 }

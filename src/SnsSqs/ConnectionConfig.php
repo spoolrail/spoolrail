@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\SnsSqs;
 
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Support\ConfigValue;
 
 readonly class ConnectionConfig
 {
@@ -86,9 +87,9 @@ readonly class ConnectionConfig
 
     public function receiveBatchSize(): int
     {
-        $value = $this->config['receive_batch_size'] ?? 10;
+        $value = ConfigValue::parseInt($this->config['receive_batch_size'] ?? 10);
 
-        if (! is_int($value) || $value < 1 || $value > 10) {
+        if ($value === null || $value < 1 || $value > 10) {
             $this->reject('receive_batch_size', 'must be an integer from 1 through 10');
         }
 
@@ -97,9 +98,9 @@ readonly class ConnectionConfig
 
     public function visibilityTimeout(): int
     {
-        $value = $this->config['visibility_timeout'] ?? 30;
+        $value = ConfigValue::parseInt($this->config['visibility_timeout'] ?? 30);
 
-        if (! is_int($value) || $value < 1 || $value > 43_200) {
+        if ($value === null || $value < 1 || $value > 43_200) {
             $this->reject('visibility_timeout', 'must be an integer from 1 through 43200');
         }
 
@@ -212,9 +213,9 @@ readonly class ConnectionConfig
 
     private function positiveInteger(string $key, int $default): int
     {
-        $value = $this->config[$key] ?? $default;
+        $value = ConfigValue::parseInt($this->config[$key] ?? $default);
 
-        if (! is_int($value) || $value < 1) {
+        if ($value === null || $value < 1) {
             $this->reject($key, 'must be a positive integer');
         }
 
@@ -223,7 +224,7 @@ readonly class ConnectionConfig
 
     private function reject(string $setting, string $requirement): never
     {
-        throw InvalidConfigException::snsSqsSetting(
+        throw ConfigurationException::snsSqsSetting(
             $this->connectionName,
             $setting,
             $requirement,

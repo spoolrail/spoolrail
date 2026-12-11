@@ -125,3 +125,32 @@ test('drains promise callbacks settled during a handler tick on the same wait ca
     expect($promise->getState())->not->toBe(PromiseInterface::PENDING);
     expect($settled)->toBeTrue();
 });
+
+test('continues cancelling remaining operations when one cancel callback throws', function (): void {
+    // --- Arrange ---
+    $cancelled = [];
+    $reactor = new GuzzleConsumerReactor(
+        new CurlMultiHandler(['select_timeout' => 0.001]),
+        100,
+    );
+
+    $first = new Promise(
+        cancelFn: static function (): never {
+            throw new RuntimeException('Cancel failed.');
+        },
+    );
+    $second = new Promise(
+        cancelFn: function () use (&$cancelled): void {
+            $cancelled[] = 'second';
+        },
+    );
+
+    $reactor->track($first, static function (): void {}, static function (): void {});
+    $reactor->track($second, static function (): void {}, static function (): void {});
+
+    // --- Act ---
+    $reactor->cancelPending();
+
+    // --- Assert ---
+    expect($cancelled)->toBe(['second']);
+});

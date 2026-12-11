@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
-use Spoolrail\Spoolrail\Exceptions\RabbitMqManagementException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
 use Spoolrail\Spoolrail\RabbitMq\ManagementClient;
 
@@ -170,7 +171,7 @@ test('rejects an invalid paginated queue response', function (): void {
 
     expect(fn (): array => $client->queuesOwnedBy('warehouse-production'))
         ->toThrow(
-            RabbitMqManagementException::class,
+            TopologyException::class,
             'RabbitMQ connection [events] Management API returned an invalid response while listing queues owned by prefix [warehouse-production].',
         );
 });
@@ -195,10 +196,8 @@ test('reports Management API authentication and permission failures without cred
     );
 
     expect(fn (): array => $client->overview())
-        ->toThrow(function (RabbitMqManagementException $exception) use ($status): void {
-            expect($exception->connectionName)->toBe('events');
-            expect($exception->operation)->toBe('reading the broker version');
-            expect($exception->status)->toBe($status);
+        ->toThrow(function (TopologyException $exception) use ($status): void {
+            expect($exception->retryable)->toBeFalse();
             expect($exception->getMessage())
                 ->toBe("RabbitMQ connection [events] Management API returned HTTP $status while reading the broker version.")
                 ->not->toContain('runtime-secret')
@@ -230,10 +229,8 @@ test('preserves TLS request failure diagnostics without surfacing credentials', 
     );
 
     expect(fn (): array => $client->overview())
-        ->toThrow(function (RabbitMqManagementException $exception): void {
-            expect($exception->connectionName)->toBe('events');
-            expect($exception->operation)->toBe('reading the broker version');
-            expect($exception->status)->toBeNull();
+        ->toThrow(function (TopologyException $exception): void {
+            expect($exception->retryable)->toBeTrue();
             expect($exception->getMessage())->toBe(
                 'RabbitMQ connection [events] Management API request failed while reading the broker version.',
             );
@@ -245,4 +242,63 @@ test('preserves TLS request failure diagnostics without surfacing credentials', 
                 ->not->toContain('runtime-secret')
                 ->not->toContain('control-secret');
         });
+});
+
+test('propagates lazy management configuration errors without wrapping them in a retryable topology error', function (): void {
+    $http = new Factory;
+    $http->fake();
+    $client = new ManagementClient(
+        new ConnectionConfig('events', [
+            'management' => [
+                'url' => 'https://admin:secret@management.internal:15671/api',
+            ],
+        ]),
+        $http,
+    );
+
+    expect(fn (): array => $client->overview())
+        ->toThrow(ConfigurationException::class, 'setting [management.url]');
+});
+
+test('deletes an exchange with if-unused and treats a missing exchange as deleted', function (): void {
+    $http = new Factory;
+    $http->fake([
+        '*' => $http->response(status: 404),
+    ]);
+    $client = new ManagementClient(new ConnectionConfig('events', []), $http);
+
+    $client->deleteExchangeIfUnused('orders');
+
+    $http->assertSent(function (Request $request): bool {
+        parse_str(parse_url($request->url(), PHP_URL_QUERY) ?: '', $query);
+
+        return $request->method() === 'DELETE'
+            && parse_url($request->url(), PHP_URL_PATH) === '/api/exchanges/%2F/orders'
+            && $query === ['if-unused' => 'true'];
+    });
+});
+
+test('maps exchange-in-use delete rejections to a topic-has-bindings topology failure', function (int $status, array $body): void {
+    $http = new Factory;
+    $http->fake([
+        '*' => $http->response($body, $status),
+    ]);
+    $client = new ManagementClient(new ConnectionConfig('events', []), $http);
+
+    expect(fn () => $client->deleteExchangeIfUnused('orders'))
+        ->toThrow(TopologyException::class, 'RabbitMQ topic [orders] cannot be deleted while it has bindings.');
+})->with([
+    'HTTP 412 precondition failed' => [412, []],
+    'HTTP 400 precondition_failed body' => [400, ['error' => 'bad_request', 'reason' => "PRECONDITION_FAILED - exchange 'orders' in vhost '/' in use"]],
+]);
+
+test('does not misclassify unrelated HTTP 400 exchange delete failures as bindings', function (): void {
+    $http = new Factory;
+    $http->fake([
+        '*' => $http->response(['error' => 'bad_request', 'reason' => 'invalid vhost encoding'], 400),
+    ]);
+    $client = new ManagementClient(new ConnectionConfig('events', []), $http);
+
+    expect(fn () => $client->deleteExchangeIfUnused('orders'))
+        ->toThrow(TopologyException::class, 'HTTP 400 while deleting topic [orders]');
 });

@@ -9,7 +9,9 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
-use Spoolrail\Spoolrail\Exceptions\OutboxPublicationException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
+use Spoolrail\Spoolrail\Exceptions\OutboxException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
@@ -429,7 +431,7 @@ test('reports every failed attempt when the reporting cache is unavailable', fun
     );
 
     $limiter = Mockery::mock(RateLimiter::class);
-    $limiter->shouldReceive('tooManyAttempts')
+    $limiter->shouldReceive('attempt')
         ->twice()
         ->andThrow(new RuntimeException('Cache unavailable.'));
     app()->instance(RateLimiter::class, $limiter);
@@ -472,7 +474,7 @@ test('throttles contextual failure reports per row', function (): void {
     $handler = Mockery::mock(ExceptionHandler::class);
     $handler->shouldReceive('report')
         ->once()
-        ->andReturnUsing(function (OutboxPublicationException $exception) use (&$reported): void {
+        ->andReturnUsing(function (OutboxException $exception) use (&$reported): void {
             $reported[] = $exception;
         });
     app()->instance(ExceptionHandler::class, $handler);
@@ -493,7 +495,7 @@ test('throttles contextual failure reports per row', function (): void {
     expect($secondRow->updated_at)->not->toBe($firstUpdatedAt);
     expect($reported)->toHaveCount(1);
     expect($reported[0]->outboxId)->toBe($rowId);
-    expect($reported[0]->logicalMessage)->toEqual($message);
+    expect($reported[0]->messageId)->toBe($message->id);
     expect($reported[0]->connectionName)->toBe('events');
     expect($reported[0]->topic)->toBe('orders');
     expect($reported[0]->outcome)->toBe(PublicationOutcome::Unknown);
@@ -553,6 +555,205 @@ test('logs recovery after deleting a previously failed row', function (): void {
     // --- Assert ---
     expect($firstExitCode)->toBe(1);
     expect($secondExitCode)->toBe(0);
+});
+
+test('disables exception throttling when outbox exception cooldown is zero', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.exception_cooldown', 0);
+    config()->set('spoolrail.connections.events', ['driver' => 'failing']);
+
+    $driver = Mockery::mock(Driver::class);
+    $driver->allows('consume');
+    $driver->shouldReceive('publish')
+        ->twice()
+        ->andThrow(PublicationException::notSent(new RuntimeException('Broker unavailable.')));
+
+    Spoolrail::extend('failing', static fn (): Driver => $driver);
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+    );
+
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->expects('report')->twice();
+    app()->instance(ExceptionHandler::class, $handler);
+
+    // --- Act ---
+    $firstExitCode = $this->artisan('spoolrail:publish')->run();
+    $secondExitCode = $this->artisan('spoolrail:publish')->run();
+
+    // --- Assert ---
+    expect($firstExitCode)->toBe(1);
+    expect($secondExitCode)->toBe(1);
+});
+
+test('rejects invalid outbox exception cooldown in PublishOutbox', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.exception_cooldown', -1);
+
+    // --- Act / Assert ---
+    expect(fn () => app(PublishOutbox::class)(new OutboxAssignment(1, [1])))
+        ->toThrow(
+            ConfigurationException::class,
+            'Spoolrail outbox exception cooldown must be a non-negative integer.',
+        );
+});
+
+test('skips a lane head that disappears before reloading without advancing the lane', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.connections.events', ['driver' => 'array']);
+
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['sequence' => 'first']),
+    );
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['sequence' => 'second']),
+    );
+
+    $assignment = currentOutboxAssignment();
+    $firstRowId = $assignment->laneHeadIds[0];
+
+    OutboxPublication::retrieved(function (OutboxPublication $row) use ($firstRowId): void {
+        static $deleted = false;
+
+        if (! $deleted && $row->id === $firstRowId && ! array_key_exists('topic', $row->getAttributes())) {
+            $deleted = true;
+            DB::table('outbox_publications')->where('id', $firstRowId)->delete();
+        }
+    });
+
+    try {
+        // --- Act ---
+        $succeeded = app(PublishOutbox::class)($assignment);
+
+        // --- Assert ---
+        expect($succeeded)->toBeTrue();
+        expect(DB::table('outbox_publications')->count())->toBe(1);
+    } finally {
+        OutboxPublication::flushEventListeners();
+    }
+});
+
+test('isolates corrupt stored rows and reports OutboxException without crashing sibling lanes', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.connections.events', ['driver' => 'recording']);
+
+    $publishedTopics = [];
+    $driver = Mockery::mock(Driver::class);
+    $driver->allows('consume');
+    $driver->expects('publish')
+        ->once()
+        ->andReturnUsing(function (string $topic) use (&$publishedTopics): void {
+            $publishedTopics[] = $topic;
+        });
+    Spoolrail::extend('recording', static fn (): Driver => $driver);
+
+    $corruptId = DB::table('outbox_publications')->insertGetId([
+        'connection' => 'events',
+        'topic' => 'orders',
+        'message' => '"corrupt"',
+        'headers' => '[]',
+        'ordering_key' => null,
+        'last_error' => null,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    Spoolrail::connection('events')->publish(
+        'returns',
+        Message::make('return.created', ['order_id' => 42]),
+    );
+
+    $reported = [];
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->expects('report')
+        ->once()
+        ->andReturnUsing(function (OutboxException $exception) use (&$reported): void {
+            $reported[] = $exception;
+        });
+    app()->instance(ExceptionHandler::class, $handler);
+
+    // --- Act ---
+    $exitCode = $this->artisan('spoolrail:publish')->run();
+
+    // --- Assert ---
+    expect($exitCode)->toBe(1);
+    expect($publishedTopics)->toBe(['returns']);
+    expect($reported)->toHaveCount(1);
+    expect($reported[0]->outboxId)->toBe($corruptId);
+    expect($reported[0]->messageId)->toBeNull();
+    expect($reported[0]->outcome)->toBeNull();
+    expect($reported[0]->getPrevious())->toBeInstanceOf(InvalidMessageException::class);
+});
+
+test('reports post-publish deletion failure without calling recordFailure and halts only that lane', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.connections.events', ['driver' => 'recording']);
+
+    $publishedTopics = [];
+    $driver = Mockery::mock(Driver::class);
+    $driver->allows('consume');
+    $driver->expects('publish')
+        ->twice()
+        ->andReturnUsing(function (string $topic) use (&$publishedTopics): void {
+            $publishedTopics[] = $topic;
+        });
+    Spoolrail::extend('recording', static fn (): Driver => $driver);
+
+    $firstMessage = Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['sequence' => 'first']),
+    );
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['sequence' => 'second']),
+    );
+    Spoolrail::connection('events')->publish(
+        'returns',
+        Message::make('return.created', ['sequence' => 'returns-1']),
+    );
+
+    $firstRowId = (int) DB::table('outbox_publications')
+        ->where('topic', 'orders')
+        ->min('id');
+
+    OutboxPublication::deleting(function (OutboxPublication $row) use ($firstRowId): void {
+        if ($row->id === $firstRowId) {
+            throw new RuntimeException('Database delete failed.');
+        }
+    });
+
+    $reported = [];
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->expects('report')
+        ->once()
+        ->andReturnUsing(function (OutboxException $exception) use (&$reported): void {
+            $reported[] = $exception;
+        });
+    app()->instance(ExceptionHandler::class, $handler);
+
+    try {
+        // --- Act ---
+        $exitCode = $this->artisan('spoolrail:publish')->run();
+
+        // --- Assert ---
+        $firstRow = DB::table('outbox_publications')->where('id', $firstRowId)->sole();
+
+        expect($exitCode)->toBe(1);
+        expect($publishedTopics)->toBe(['orders', 'returns']);
+        expect($firstRow->last_error)->toBeNull();
+        expect(DB::table('outbox_publications')->where('topic', 'orders')->count())->toBe(2);
+        expect(DB::table('outbox_publications')->where('topic', 'returns')->count())->toBe(0);
+        expect($reported)->toHaveCount(1);
+        expect($reported[0]->outboxId)->toBe($firstRowId);
+        expect($reported[0]->messageId)->toBe($firstMessage->id);
+        expect($reported[0]->getMessage())->toContain('could not delete the outbox row');
+        expect($reported[0]->getPrevious()?->getMessage())->toBe('Database delete failed.');
+    } finally {
+        OutboxPublication::flushEventListeners();
+    }
 });
 
 function currentOutboxAssignment(): OutboxAssignment

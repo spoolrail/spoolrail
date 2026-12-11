@@ -7,7 +7,7 @@ namespace Spoolrail\Spoolrail\Subscriptions;
 use Illuminate\Contracts\Queue\Queue;
 use Illuminate\Queue\SyncQueue;
 use Spoolrail\Spoolrail\Delivery;
-use Spoolrail\Spoolrail\Exceptions\InvalidMessageEnvelopeException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 
 /** @internal */
 class SubscriptionLane
@@ -15,7 +15,7 @@ class SubscriptionLane
     /** @var list<Delivery<mixed>> */
     private array $buffer = [];
 
-    /** @var list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageEnvelopeException}> */
+    /** @var list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageException}> */
     private array $pendingAcknowledgments = [];
 
     private ?float $oldestPendingAcknowledgmentAt = null;
@@ -99,7 +99,7 @@ class SubscriptionLane
     /** @param  Delivery<mixed>  $delivery */
     public function queueAcknowledgment(
         Delivery $delivery,
-        ?InvalidMessageEnvelopeException $discarded,
+        ?InvalidMessageException $discarded,
         float $now,
     ): void {
         $this->active = null;
@@ -132,14 +132,14 @@ class SubscriptionLane
     }
 
     /**
-     * @return non-empty-list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageEnvelopeException}>
+     * @return non-empty-list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageException}>
      */
     public function beginAcknowledgmentFlush(): array
     {
         $this->acknowledging = true;
         $this->acknowledgingSince = $this->oldestPendingAcknowledgmentAt;
 
-        /** @var non-empty-list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageEnvelopeException}> $entries */
+        /** @var non-empty-list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageException}> $entries */
         $entries = $this->pendingAcknowledgments;
         $this->pendingAcknowledgments = [];
         $this->oldestPendingAcknowledgmentAt = null;

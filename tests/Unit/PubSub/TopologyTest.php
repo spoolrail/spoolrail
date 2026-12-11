@@ -2,14 +2,14 @@
 
 declare(strict_types=1);
 
+use Google\Cloud\Core\Exception\NotFoundException;
 use Google\Cloud\Core\Exception\ServiceException;
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\Subscription as PubSubSubscription;
 use Google\Cloud\PubSub\Topic;
 use Google\Rpc\Code;
 use Spoolrail\Spoolrail\Contracts\TopologyPlan;
-use Spoolrail\Spoolrail\Exceptions\PubSubTopologyException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\PubSub\ConnectionConfig;
 use Spoolrail\Spoolrail\PubSub\Topology;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
@@ -39,7 +39,7 @@ test('rejects a same-named subscription attached to another topic', function ():
         [pubSubSubscription()],
         'warehouse',
     ))->toThrow(
-        PubSubTopologyException::class,
+        TopologyException::class,
         'must belong to topic [projects/spoolrail/topics/orders]',
     );
 });
@@ -69,7 +69,7 @@ test('rejects a same-named subscription configured for push delivery', function 
         [pubSubSubscription()],
         'warehouse',
     ))->toThrow(
-        PubSubTopologyException::class,
+        TopologyException::class,
         'must use pull delivery',
     );
 });
@@ -88,13 +88,65 @@ test('requests a fresh synchronization after a transient discovery failure', fun
 
     try {
         $topology->planSync([pubSubSubscription()], 'warehouse');
-    } catch (TopologySyncRequiresRetryException $exception) {
+    } catch (TopologyException $exception) {
         $caught = $exception;
     }
 
     // --- Assert ---
-    expect($caught?->getPrevious())->toBeInstanceOf(PubSubTopologyException::class);
-    expect($caught?->getPrevious()?->getPrevious())->toBe($failure);
+    expect($caught)->toBeInstanceOf(TopologyException::class);
+    expect($caught?->retryable)->toBeTrue();
+    expect($caught?->getPrevious())->toBe($failure);
+});
+
+test('ignores Code::NOT_FOUND when deleting a Pub/Sub subscription but surfaces Code::UNIMPLEMENTED', function (): void {
+    $missing = Mockery::mock(PubSubSubscription::class);
+    $missing->expects('delete')->once()->andThrow(new NotFoundException('Subscription not found.', Code::NOT_FOUND));
+    $missingClient = Mockery::mock(PubSubClient::class);
+    $missingClient->expects('subscription')->once()->with('warehouse-old')->andReturn($missing);
+
+    pubSubTopology($missingClient)->deleteSubscription('warehouse-old');
+
+    $unimplemented = Mockery::mock(PubSubSubscription::class);
+    $unimplemented->expects('delete')->once()->andThrow(new NotFoundException('Unimplemented.', Code::UNIMPLEMENTED));
+    $unimplementedClient = Mockery::mock(PubSubClient::class);
+    $unimplementedClient->expects('subscription')->once()->with('warehouse-old')->andReturn($unimplemented);
+
+    expect(fn () => pubSubTopology($unimplementedClient)->deleteSubscription('warehouse-old'))
+        ->toThrow(TopologyException::class, 'deleting subscription [warehouse-old]');
+});
+
+test('masks Code::NOT_FOUND strictly on final topic delete and never on subscriptions or Code::UNIMPLEMENTED', function (): void {
+    // 1. Final delete with Code::NOT_FOUND is masked
+    $alreadyDeletedTopic = Mockery::mock(Topic::class);
+    $alreadyDeletedTopic->expects('info')->once()->andReturn(['name' => 'projects/spoolrail/topics/orders']);
+    $alreadyDeletedTopic->expects('subscriptions')->once()->andReturn([]);
+    $alreadyDeletedTopic->expects('delete')->once()->andThrow(new NotFoundException('Already deleted.', Code::NOT_FOUND));
+    $clientA = Mockery::mock(PubSubClient::class);
+    $clientA->expects('topic')->once()->with('orders')->andReturn($alreadyDeletedTopic);
+
+    pubSubTopology($clientA)->deleteTopic('orders');
+
+    // 2. Final delete with Code::UNIMPLEMENTED is NOT masked
+    $unimplementedTopic = Mockery::mock(Topic::class);
+    $unimplementedTopic->expects('info')->once()->andReturn(['name' => 'projects/spoolrail/topics/orders']);
+    $unimplementedTopic->expects('subscriptions')->once()->andReturn([]);
+    $unimplementedTopic->expects('delete')->once()->andThrow(new NotFoundException('Unimplemented.', Code::UNIMPLEMENTED));
+    $clientB = Mockery::mock(PubSubClient::class);
+    $clientB->expects('topic')->once()->with('orders')->andReturn($unimplementedTopic);
+
+    expect(fn () => pubSubTopology($clientB)->deleteTopic('orders'))
+        ->toThrow(TopologyException::class, 'deleting topic [orders]');
+
+    // 3. subscriptions() throwing NotFoundException is NOT masked
+    $subscriptionsNotFoundTopic = Mockery::mock(Topic::class);
+    $subscriptionsNotFoundTopic->expects('info')->once()->andReturn(['name' => 'projects/spoolrail/topics/orders']);
+    $subscriptionsNotFoundTopic->expects('subscriptions')->once()->andThrow(new NotFoundException('Missing during list.', Code::NOT_FOUND));
+    $subscriptionsNotFoundTopic->shouldNotReceive('delete');
+    $clientC = Mockery::mock(PubSubClient::class);
+    $clientC->expects('topic')->once()->with('orders')->andReturn($subscriptionsNotFoundTopic);
+
+    expect(fn () => pubSubTopology($clientC)->deleteTopic('orders'))
+        ->toThrow(TopologyException::class, 'deleting topic [orders]');
 });
 
 test('finds only undeclared application-owned subscriptions', function (): void {

@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Topology;
 
 use Illuminate\Contracts\Config\Repository;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 
 class OwnershipPrefix
 {
@@ -22,7 +22,7 @@ class OwnershipPrefix
         $prefix = $this->config->get('spoolrail.prefix');
 
         if ($prefix === null || $prefix === '') {
-            throw InvalidConfigException::missingOwnershipPrefix();
+            throw ConfigurationException::missingOwnershipPrefix();
         }
 
         return $this->validate($prefix);
@@ -36,7 +36,7 @@ class OwnershipPrefix
             || preg_match(self::PATTERN, $prefix) !== 1
             || str_starts_with(strtolower($prefix), 'goog')
         ) {
-            throw InvalidConfigException::invalidOwnershipPrefix();
+            throw ConfigurationException::invalidOwnershipPrefix();
         }
 
         return $prefix;
@@ -45,7 +45,7 @@ class OwnershipPrefix
     public function validateFormer(mixed $prefix): string
     {
         if (! is_string($prefix) || preg_match(self::PATTERN, $prefix) !== 1) {
-            throw InvalidConfigException::invalidFormerOwnershipPrefix();
+            throw ConfigurationException::invalidFormerOwnershipPrefix();
         }
 
         return $prefix;

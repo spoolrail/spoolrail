@@ -6,8 +6,7 @@ namespace Spoolrail\Spoolrail\Topology;
 
 use Illuminate\Support\Sleep;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
-use Spoolrail\Spoolrail\Exceptions\TopologyPreflightException;
-use Spoolrail\Spoolrail\Exceptions\TopologySyncRequiresRetryException;
+use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\SpoolrailManager;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
@@ -27,15 +26,15 @@ class SyncTopology
 
         try {
             return $this->syncOnce($subscriptionsByConnection);
-        } catch (TopologySyncRequiresRetryException) {
+        } catch (TopologyException $exception) {
+            if (! $exception->retryable) {
+                throw $exception;
+            }
+
             Sleep::for(1)->second();
         }
 
-        try {
-            return $this->syncOnce($subscriptionsByConnection);
-        } catch (TopologySyncRequiresRetryException $exception) {
-            throw $exception->getPrevious() ?? $exception;
-        }
+        return $this->syncOnce($subscriptionsByConnection);
     }
 
     /**
@@ -62,18 +61,24 @@ class SyncTopology
                     $subscriptions,
                     $this->prefix->current(),
                 );
-            } catch (TopologySyncRequiresRetryException $exception) {
-                $retryException ??= $exception;
+            } catch (TopologyException $exception) {
+                if ($exception->retryable) {
+                    $retryException ??= $exception;
+
+                    continue;
+                }
+
+                $failuresByConnection[$connectionName] = $exception;
             } catch (Throwable $failure) {
                 $failuresByConnection[$connectionName] = $failure;
             }
         }
 
         if ($failuresByConnection !== []) {
-            throw new TopologyPreflightException($failuresByConnection);
+            throw TopologyException::preflightFailed($failuresByConnection);
         }
 
-        if ($retryException instanceof TopologySyncRequiresRetryException) {
+        if ($retryException instanceof TopologyException) {
             throw $retryException;
         }
 

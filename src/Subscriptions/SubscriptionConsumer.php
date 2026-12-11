@@ -4,25 +4,26 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Subscriptions;
 
-use Illuminate\Cache\RateLimiter;
-use Illuminate\Contracts\Config\Repository;
-use Illuminate\Contracts\Debug\ExceptionHandler;
+use Exception;
 use Illuminate\Contracts\Queue\Factory as QueueFactory;
 use Illuminate\Contracts\Queue\Queue;
 use Illuminate\Queue\DatabaseQueue;
 use Illuminate\Support\Facades\Log;
 use JsonException;
-use LogicException;
 use PDO;
 use Spoolrail\Spoolrail\Contracts\CanBatchSettlement;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
-use Spoolrail\Spoolrail\Exceptions\InvalidMessageEnvelopeException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
+use Spoolrail\Spoolrail\Exceptions\SpoolrailException;
+use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
 use Spoolrail\Spoolrail\SpoolrailManager;
+use Spoolrail\Spoolrail\Support\ThrottledReporter;
 use Spoolrail\Spoolrail\TransportContext;
 use Throwable;
 
@@ -41,9 +42,7 @@ class SubscriptionConsumer
         private QueueFactory $queues,
         private QueueHandoff $queueHandoff,
         private ConsumerConfig $config,
-        private ExceptionHandler $exceptions,
-        private RateLimiter $limiter,
-        private Repository $configuration,
+        private ThrottledReporter $reporter,
     ) {}
 
     /**
@@ -54,36 +53,42 @@ class SubscriptionConsumer
         $idleWaitMilliseconds = $this->config->idleWaitMilliseconds();
         [$driver, $connectionName, $driverName, $lanes] = $this->resolve($subscriptionNames);
 
-        for (; ;) {
-            $now = $this->now();
-            $this->logRecoveries($lanes, $now);
-            $this->startReceives($driver, $lanes, $now);
-            $handoffAttempted = $this->handoffOne(
-                $driver,
-                $driverName,
-                $connectionName,
-                $lanes,
-                $now,
-            );
-            $afterHandoff = $handoffAttempted ? $this->now() : $now;
-            $acknowledgmentsFlushed = $this->flushAcknowledgments($driver, $lanes, $afterHandoff);
-            $releasesStarted = $this->startReleases($driver, $lanes);
+        try {
+            for (; ;) {
+                $now = $this->now();
+                $this->logRecoveries($lanes, $now);
+                $this->startReceives($driver, $lanes, $now);
+                $handoffAttempted = $this->handoffOne(
+                    $driver,
+                    $driverName,
+                    $connectionName,
+                    $lanes,
+                    $now,
+                );
+                $afterHandoff = $handoffAttempted ? $this->now() : $now;
+                $acknowledgmentsFlushed = $this->flushAcknowledgments($driver, $lanes, $afterHandoff);
+                $releasesStarted = $this->startReleases($driver, $lanes);
 
-            if ($this->shouldStop($lanes, $stopWhenIdle)) {
-                $this->closeDriver($driver);
+                if ($this->shouldStop($lanes, $stopWhenIdle)) {
+                    $this->closeDriver($driver);
 
-                return;
-            }
-            if ($this->hasOverdueAcknowledgmentInFlight($lanes, $afterHandoff)) {
+                    return;
+                }
+                if ($this->hasOverdueAcknowledgmentInFlight($lanes, $afterHandoff)) {
+                    $this->waitForProgress($driver, $idleWaitMilliseconds);
+
+                    continue;
+                }
+                if ($handoffAttempted || $acknowledgmentsFlushed || $releasesStarted) {
+                    continue;
+                }
+
                 $this->waitForProgress($driver, $idleWaitMilliseconds);
-
-                continue;
             }
-            if ($handoffAttempted || $acknowledgmentsFlushed || $releasesStarted) {
-                continue;
-            }
-
-            $this->waitForProgress($driver, $idleWaitMilliseconds);
+        } catch (SpoolrailException $exception) {
+            throw $exception;
+        } catch (Exception $exception) {
+            throw ConsumerException::consumerStopped($exception);
         }
     }
 
@@ -103,6 +108,7 @@ class SubscriptionConsumer
      */
     private function resolve(array $subscriptionNames): array
     {
+        $this->config->exceptionCooldown();
         $defaultConnection = $this->manager->defaultConnectionName();
         $connectionName = null;
         $lanes = [];
@@ -113,7 +119,7 @@ class SubscriptionConsumer
             $connectionName ??= $laneConnection;
 
             if ($laneConnection !== $connectionName) {
-                throw new LogicException('A consumer process cannot mix Spoolrail connections.');
+                throw ConfigurationException::mixedConsumerConnections();
             }
 
             $queue = $this->queues->connection($subscription->queueConnectionName());
@@ -211,13 +217,22 @@ class SubscriptionConsumer
         $delivery = $lane->activateNextDelivery();
 
         try {
-            $discarded = $this->handoff($delivery, $driverName, $connectionName, $lane);
+            $result = $this->handoff($delivery, $driverName, $connectionName, $lane);
         } catch (Throwable $exception) {
             $lane->failedBeforeAcknowledgment($this->now());
             $this->report($lane, $exception);
 
             return true;
         }
+
+        if ($result === HandoffOutcome::InProgress) {
+            $lane->failedBeforeAcknowledgment($this->now());
+            $this->logHandoffInProgress($lane, $delivery);
+
+            return true;
+        }
+
+        $discarded = $result instanceof InvalidMessageException ? $result : null;
 
         if ($driver instanceof CanBatchSettlement) {
             $lane->queueAcknowledgment($delivery, $discarded, $now);
@@ -230,7 +245,7 @@ class SubscriptionConsumer
             function () use ($lane, $delivery, $discarded): void {
                 $lane->acknowledged();
 
-                if ($discarded instanceof InvalidMessageEnvelopeException) {
+                if ($discarded instanceof InvalidMessageException) {
                     $this->reportDiscard($lane, $delivery, $discarded);
                 }
             },
@@ -290,7 +305,7 @@ class SubscriptionConsumer
     }
 
     /**
-     * @param  list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageEnvelopeException}>  $entries
+     * @param  list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageException}>  $entries
      * @param  list<Delivery<mixed>>  $acknowledged
      */
     private function reportBatchDiscards(
@@ -310,7 +325,7 @@ class SubscriptionConsumer
 
         foreach ($entries as $entry) {
             if (
-                $entry['discarded'] instanceof InvalidMessageEnvelopeException
+                $entry['discarded'] instanceof InvalidMessageException
                 && isset($acknowledgedIds[spl_object_id($entry['delivery'])])
             ) {
                 $this->reportDiscard($lane, $entry['delivery'], $entry['discarded']);
@@ -387,7 +402,7 @@ class SubscriptionConsumer
         string $driverName,
         string $connectionName,
         SubscriptionLane $lane,
-    ): ?InvalidMessageEnvelopeException {
+    ): InvalidMessageException|HandoffOutcome|null {
         $subscription = $lane->subscription;
         $transport = new TransportContext(
             driver: $driverName,
@@ -401,107 +416,104 @@ class SubscriptionConsumer
             orderingKey: $delivery->orderingKey,
         );
 
-        try {
-            $message = $this->envelope->decode($delivery->body);
-        } catch (InvalidMessageEnvelopeException $exception) {
-            return $this->discardInvalidMessage($delivery->body, $transport, $exception);
+        $decoded = $this->decodeDelivery($delivery->body, $transport);
+
+        if (! $decoded instanceof Message) {
+            return $decoded;
         }
 
-        $this->queueHandoff->push($subscription, $message->withTransport($transport), $lane->queue);
-
-        return null;
+        return $this->queueHandoff->push(
+            $subscription,
+            $decoded->withTransport($transport),
+            $lane->queue,
+        );
     }
 
-    private function discardInvalidMessage(
+    private function decodeDelivery(
         string $body,
         TransportContext $transport,
-        InvalidMessageEnvelopeException $exception,
-    ): ?InvalidMessageEnvelopeException {
+    ): Message|InvalidMessageException|null {
         try {
-            $envelope = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
-        } catch (JsonException $jsonException) {
-            if (in_array($jsonException->getCode(), [
+            $decoded = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+        } catch (JsonException $exception) {
+            if (in_array($exception->getCode(), [
                 JSON_ERROR_STATE_MISMATCH,
                 JSON_ERROR_CTRL_CHAR,
                 JSON_ERROR_SYNTAX,
                 JSON_ERROR_UTF8,
                 JSON_ERROR_UTF16,
             ], true)) {
-                return $exception;
+                return InvalidMessageException::malformedJson($exception);
             }
 
-            throw $exception;
+            throw InvalidMessageException::malformedJson($exception);
         }
 
-        if (! is_array($envelope)) {
-            return $exception;
+        if (! is_array($decoded)) {
+            return InvalidMessageException::mustBeObject();
         }
 
-        if (! $this->manager->shouldDiscardInvalidMessage($envelope, $transport)) {
-            throw $exception;
-        }
+        try {
+            return $this->envelope->fromArray($decoded);
+        } catch (InvalidMessageException $exception) {
+            if (! $this->manager->shouldDiscardInvalidMessage($decoded, $transport)) {
+                throw $exception;
+            }
 
-        return null;
+            return null;
+        }
     }
 
     /** @param Delivery<mixed> $delivery */
     private function reportDiscard(
         SubscriptionLane $lane,
         Delivery $delivery,
-        InvalidMessageEnvelopeException $exception,
+        InvalidMessageException $exception,
     ): void {
-        if (! $this->shouldReportDiscard($lane, $exception)) {
-            return;
-        }
+        $subscription = $lane->subscription->name();
+        $key = "spoolrail:consumer:discard:$subscription:".hash('sha256', $exception->getMessage());
 
-        try {
-            Log::error('Spoolrail discarded an invalid message classified as non-retryable.', [
-                'subscription' => $lane->subscription->name(),
-                'transport_message_id' => $delivery->transportMessageId,
-                'body_fingerprint' => hash('sha256', $delivery->body),
-                'reason' => $exception->getMessage(),
-            ]);
-        } catch (Throwable) {
-            // Reporting must not interrupt consumption after settlement.
-        }
+        $this->reporter->run(
+            $key,
+            $this->config->exceptionCooldown(),
+            static function () use ($subscription, $delivery, $exception): void {
+                Log::error('Spoolrail discarded an invalid message classified as non-retryable.', [
+                    'subscription' => $subscription,
+                    'transport_message_id' => $delivery->transportMessageId,
+                    'body_fingerprint' => hash('sha256', $delivery->body),
+                    'reason' => $exception->getMessage(),
+                ]);
+            },
+        );
     }
 
-    private function shouldReportDiscard(
-        SubscriptionLane $lane,
-        InvalidMessageEnvelopeException $exception,
-    ): bool {
-        $cooldown = $this->configuration->get('spoolrail.consumer.exception_cooldown', 300);
-
-        if (! is_int($cooldown) || $cooldown < 1) {
-            return true;
-        }
-
+    /** @param Delivery<mixed> $delivery */
+    private function logHandoffInProgress(SubscriptionLane $lane, Delivery $delivery): void
+    {
         $subscription = $lane->subscription->name();
-        $reason = $exception->getMessage();
-        $key = "spoolrail:consumer:discard:$subscription:".hash('sha256', $reason);
 
-        try {
-            return $this->limiter->attempt(
-                $key,
-                1,
-                static fn (): bool => true,
-                $cooldown,
-            ) !== false;
-        } catch (Throwable) {
-            return true;
-        }
+        $this->reporter->run(
+            "spoolrail:consumer:handoff-in-progress:$subscription",
+            $this->config->exceptionCooldown(),
+            static function () use ($subscription, $delivery): void {
+                Log::warning('Spoolrail deferred a message because its Queue handoff is already in progress.', [
+                    'subscription' => $subscription,
+                    'transport_message_id' => $delivery->transportMessageId,
+                ]);
+            },
+        );
     }
 
     private function report(SubscriptionLane $lane, Throwable $exception): void
     {
-        try {
-            $this->exceptions->report(ConsumerException::subscriptionFailed(
-                $lane->subscription->name(),
-                $exception,
-            ));
-        } catch (Throwable) {
-            // Reporting must not interrupt healthy sibling lanes.
-        }
+        $subscription = $lane->subscription->name();
+        $rootCauseClass = ThrottledReporter::rootCauseClass($exception);
+
+        $this->reporter->reportException(
+            "spoolrail:consumer:subscription:$subscription:$rootCauseClass",
+            $this->config->exceptionCooldown(),
+            ConsumerException::subscriptionFailed($subscription, $exception),
+        );
     }
 
     private function logRecovery(string $subscription): void
@@ -565,9 +577,7 @@ class SubscriptionConsumer
             return;
         }
 
-        throw new LogicException(
-            "Laravel's database Queue cannot accept a Spoolrail handoff while its connection has an open transaction. Commit or roll back that transaction before consuming, or use another Queue connection.",
-        );
+        throw ConsumerException::openDatabaseTransaction();
     }
 
     private function hasOpenTransaction(DatabaseQueue $queue): bool

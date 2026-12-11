@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Events;
 
-use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\Message;
+use Throwable;
 
 readonly class MessagePublicationFailed
 {
@@ -18,6 +18,6 @@ readonly class MessagePublicationFailed
         public Message $message,
         public array $headers,
         public ?string $orderingKey,
-        public PublicationException $exception,
+        public Throwable $exception,
     ) {}
 }

@@ -6,7 +6,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Spoolrail\Spoolrail\Contracts\Driver;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\Outbox\OutboxPublication;
@@ -128,7 +128,7 @@ test('rejects an invalid outbox database connection', function (): void {
 
     // --- Assert ---
     expect($publish)->toThrow(
-        InvalidConfigException::class,
+        ConfigurationException::class,
         'Spoolrail outbox connection must be null or a non-empty Laravel database connection name.',
     );
 });

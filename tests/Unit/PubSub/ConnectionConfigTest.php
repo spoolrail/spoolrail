@@ -12,7 +12,7 @@ use Google\Cloud\PubSub\V1\PullRequest;
 use Google\Rpc\Code;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\Psr7\Response;
-use Spoolrail\Spoolrail\Exceptions\InvalidConfigException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\PubSub\ConnectionConfig;
 
 beforeEach(function (): void {
@@ -193,7 +193,7 @@ test('rejects emulator routing alongside an explicit production endpoint', funct
     expect(fn (): ConnectionConfig => new ConnectionConfig('production', [
         'project_id' => 'warehouse-production',
         'endpoint' => 'europe-west1-pubsub.googleapis.com:443',
-    ]))->toThrow(InvalidConfigException::class, '[endpoint] cannot be configured together with PUBSUB_EMULATOR_HOST');
+    ]))->toThrow(ConfigurationException::class, '[endpoint] cannot be configured together with PUBSUB_EMULATOR_HOST');
 });
 
 test('rejects emulator routing before loading explicit credentials', function (): void {
@@ -204,7 +204,7 @@ test('rejects emulator routing before loading explicit credentials', function ()
     expect(fn (): ConnectionConfig => new ConnectionConfig('production', [
         'project_id' => 'warehouse-production',
         'credentials' => '/not-mounted/production-credentials.json',
-    ]))->toThrow(InvalidConfigException::class, '[credentials] cannot be configured together with PUBSUB_EMULATOR_HOST');
+    ]))->toThrow(ConfigurationException::class, '[credentials] cannot be configured together with PUBSUB_EMULATOR_HOST');
 });
 
 test('rejects emulator conflicts introduced after configuration construction', function (): void {
@@ -217,9 +217,9 @@ test('rejects emulator conflicts introduced after configuration construction', f
 
     // --- Act & Assert ---
     expect(fn (): array => $config->singleAttemptClientOptions())
-        ->toThrow(InvalidConfigException::class, '[endpoint] cannot be configured together with PUBSUB_EMULATOR_HOST');
+        ->toThrow(ConfigurationException::class, '[endpoint] cannot be configured together with PUBSUB_EMULATOR_HOST');
     expect(fn (): array => $config->subscriberClientOptions(new MockHandler))
-        ->toThrow(InvalidConfigException::class, '[endpoint] cannot be configured together with PUBSUB_EMULATOR_HOST');
+        ->toThrow(ConfigurationException::class, '[endpoint] cannot be configured together with PUBSUB_EMULATOR_HOST');
 });
 
 test('rejects a malformed emulator address instead of falling back to production', function (string $host): void {
@@ -228,7 +228,7 @@ test('rejects a malformed emulator address instead of falling back to production
 
     // --- Act & Assert ---
     expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', ['project_id' => 'warehouse']))
-        ->toThrow(InvalidConfigException::class, '[PUBSUB_EMULATOR_HOST]');
+        ->toThrow(ConfigurationException::class, '[PUBSUB_EMULATOR_HOST]');
 })->with([' ', '0', 'http://pubsub:8085', 'pubsub:8085/path', 'pubsub:0', 'pubsub:65536', '[::1]:8085']);
 
 test('rejects HTTP 400 exactly-once acknowledgment responses as ApiException with ErrorInfo metadata', function (): void {
@@ -334,7 +334,7 @@ test('rejects an explicit credential instead of falling back to ADC', function (
         expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', [
             'project_id' => 'spoolrail-production',
             'credentials' => $path,
-        ]))->toThrow(InvalidConfigException::class, $message);
+        ]))->toThrow(ConfigurationException::class, $message);
     } finally {
         unlink($path);
     }
@@ -344,21 +344,55 @@ test('rejects an explicit credential instead of falling back to ADC', function (
     'incomplete service account' => [json_encode(['type' => 'service_account'], JSON_THROW_ON_ERROR), 'must contain a valid service-account credential'],
 ]);
 
+test('accepts canonical base-10 integer strings for Pub/Sub numeric settings', function (): void {
+    $config = new ConnectionConfig('pubsub', [
+        'project_id' => 'spoolrail-production',
+        'receive_batch_size' => '25',
+        'acknowledgment_deadline' => '45',
+    ]);
+
+    expect($config->receiveBatchSize())->toBe(25);
+    expect($config->acknowledgmentDeadline())->toBe(45);
+});
+
+test('preserves the underlying cause when parsing or loading explicit credentials fails', function (string $contents, string $message): void {
+    // --- Arrange ---
+    $path = tempnam(sys_get_temp_dir(), 'spoolrail-pubsub-');
+    file_put_contents($path, $contents);
+
+    try {
+        // --- Act & Assert ---
+        expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', [
+            'project_id' => 'spoolrail-production',
+            'credentials' => $path,
+        ]))->toThrow(function (ConfigurationException $exception) use ($message): void {
+            expect($exception->getMessage())->toContain($message);
+            expect($exception->getPrevious())->toBeInstanceOf(Throwable::class);
+        });
+    } finally {
+        unlink($path);
+    }
+})->with([
+    'invalid JSON' => ['{', 'must contain valid JSON'],
+    'incomplete service account' => [json_encode(['type' => 'service_account'], JSON_THROW_ON_ERROR), 'must contain a valid service-account credential'],
+]);
+
 test('rejects invalid connection settings', function (array $changes, string $message): void {
     expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', [
         'project_id' => 'spoolrail-production',
         ...$changes,
-    ]))->toThrow(InvalidConfigException::class, $message);
+    ]))->toThrow(ConfigurationException::class, $message);
 })->with([
     'project ID' => [['project_id' => ''], 'must be a non-empty string'],
     'endpoint URL' => [['endpoint' => 'https://pubsub.googleapis.com'], 'must be a hostname with an optional port'],
     'endpoint port' => [['endpoint' => 'pubsub.googleapis.com:65536'], 'must be a hostname with an optional port'],
     'message ordering' => [['message_ordering' => 'true'], 'must be a boolean'],
     'exactly once' => [['exactly_once' => 1], 'must be a boolean'],
-    'non-integer receive batch size' => [['receive_batch_size' => '1'], 'must be an integer from 1 through 1000'],
+    'non-canonical receive batch size' => [['receive_batch_size' => '+1'], 'must be an integer from 1 through 1000'],
+    'boolean receive batch size' => [['receive_batch_size' => true], 'must be an integer from 1 through 1000'],
     'receive batch size below minimum' => [['receive_batch_size' => 0], 'must be an integer from 1 through 1000'],
     'receive batch size above maximum' => [['receive_batch_size' => 1_001], 'must be an integer from 1 through 1000'],
-    'non-integer acknowledgment deadline' => [['acknowledgment_deadline' => '30'], 'must be an integer from 10 through 600'],
+    'non-canonical acknowledgment deadline' => [['acknowledgment_deadline' => ' 30 '], 'must be an integer from 10 through 600'],
     'acknowledgment deadline below minimum' => [['acknowledgment_deadline' => 9], 'must be an integer from 10 through 600'],
     'acknowledgment deadline above maximum' => [['acknowledgment_deadline' => 601], 'must be an integer from 10 through 600'],
     'missing credential file' => [['credentials' => '/missing/spoolrail-pubsub.json'], 'must identify a readable JSON file'],

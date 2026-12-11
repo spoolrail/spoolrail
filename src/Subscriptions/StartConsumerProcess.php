@@ -6,7 +6,7 @@ namespace Spoolrail\Spoolrail\Subscriptions;
 
 use Closure;
 use Illuminate\Contracts\Foundation\Application;
-use Spoolrail\Spoolrail\Exceptions\ConsumerException;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Symfony\Component\Process\Process;
 
 /** @internal */
@@ -22,15 +22,15 @@ class StartConsumerProcess
     public function ensureSupported(): void
     {
         if (! function_exists('proc_open')) {
-            throw ConsumerException::unsupportedProcessRuntime('the [proc_open] function is unavailable.');
+            throw ConfigurationException::unsupportedProcessRuntime('the [proc_open] function is unavailable.');
         }
 
         if (! function_exists('pcntl_signal')) {
-            throw ConsumerException::unsupportedProcessRuntime('the PCNTL extension is unavailable.');
+            throw ConfigurationException::unsupportedProcessRuntime('the PCNTL extension is unavailable.');
         }
 
         if (! is_file($this->artisan)) {
-            throw ConsumerException::unsupportedProcessRuntime("the Artisan entrypoint [$this->artisan] does not exist.");
+            throw ConfigurationException::unsupportedProcessRuntime("the Artisan entrypoint [$this->artisan] does not exist.");
         }
     }
 

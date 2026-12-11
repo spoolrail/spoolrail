@@ -3,12 +3,15 @@
 declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Sleep;
 use Spoolrail\Spoolrail\Connection;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Exceptions\MessageTooLargeException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\Message;
@@ -137,6 +140,35 @@ test('allows publication retries to be disabled', function (): void {
     expect($caught)->toBe($failure);
 });
 
+test('accepts canonical integer strings for publisher retry settings', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.publisher_retries', [
+        'times' => '1',
+        'delay_milliseconds' => '25',
+    ]);
+    Sleep::fake();
+
+    $attempts = 0;
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')
+        ->twice()
+        ->andReturnUsing(function () use (&$attempts): void {
+            $attempts++;
+
+            if ($attempts === 1) {
+                throw PublicationException::notSent(new RuntimeException('Broker unavailable.'));
+            }
+        });
+    $connection = new Connection($driver, new MessageEnvelope);
+
+    // --- Act ---
+    $connection->publish('orders', Message::make('order.created', []));
+
+    // --- Assert ---
+    expect($attempts)->toBe(2);
+    Sleep::assertSequence([Sleep::for(25)->milliseconds()]);
+});
+
 test('rejects an invalid publisher retry setting before broker I/O', function (string $setting, mixed $value): void {
     config()->set("spoolrail.publisher_retries.$setting", $value);
     $driver = Mockery::mock(Driver::class);
@@ -145,12 +177,76 @@ test('rejects an invalid publisher retry setting before broker I/O', function (s
 
     expect(fn (): Message => $connection->publish('orders', Message::make('order.created', [])))
         ->toThrow(
-            InvalidArgumentException::class,
+            ConfigurationException::class,
             "Spoolrail publisher retry setting [$setting] must be a non-negative integer.",
         );
 })->with([
     'negative retry count' => ['times', -1],
-    'non-integer delay' => ['delay_milliseconds', '1000'],
+    'non-canonical plus string' => ['delay_milliseconds', '+1000'],
+    'padded string' => ['delay_milliseconds', ' 1000 '],
+    'leading zero string' => ['times', '01'],
+    'non-numeric string' => ['delay_milliseconds', '1000ms'],
+    'boolean' => ['times', true],
+    'float' => ['delay_milliseconds', 1.5],
+]);
+
+test('does not retry or wrap driver ConfigurationException or InvalidMessageException', function (Throwable $failure): void {
+    // --- Arrange ---
+    Sleep::fake();
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')->once()->andThrow($failure);
+    $connection = new Connection($driver, new MessageEnvelope);
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $connection->publish('orders', Message::make('order.created', []));
+    } catch (Throwable $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBe($failure);
+    Sleep::assertNeverSlept();
+})->with([
+    'configuration' => [fn () => ConfigurationException::undefinedConnection('events')],
+    'invalid message' => [fn () => InvalidMessageException::invalidTopic('bad')],
+]);
+
+test('retains a sticky unknown outcome when a later attempt throws ConfigurationException or InvalidMessageException', function (Throwable $laterFailure): void {
+    // --- Arrange ---
+    config()->set('spoolrail.publisher_retries', [
+        'times' => 2,
+        'delay_milliseconds' => 0,
+    ]);
+    $ambiguous = PublicationException::outcomeUnknown(new RuntimeException('Response lost.'));
+    $attempt = 0;
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')
+        ->twice()
+        ->andReturnUsing(function () use (&$attempt, $ambiguous, $laterFailure): never {
+            $attempt++;
+
+            throw $attempt === 1 ? $ambiguous : $laterFailure;
+        });
+    $connection = new Connection($driver, new MessageEnvelope);
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $connection->publish('orders', Message::make('order.created', []));
+    } catch (Throwable $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBe($ambiguous);
+    expect($caught?->outcome)->toBe(PublicationOutcome::Unknown);
+})->with([
+    'configuration' => [fn () => ConfigurationException::undefinedConnection('events')],
+    'invalid message' => [fn () => InvalidMessageException::invalidTopic('bad')],
 ]);
 
 test('retains an unknown outcome when a later attempt conclusively fails', function (): void {
@@ -372,7 +468,7 @@ test('rejects a non-portable ordering key before driver I/O', function (string $
         Message::make('order.created', []),
         orderingKey: $orderingKey,
     ))->toThrow(
-        InvalidArgumentException::class,
+        InvalidMessageException::class,
         'The ordering key must contain between 1 and 128 printable ASCII characters without spaces.',
     );
 })->with([
@@ -416,7 +512,9 @@ test('rejects payloads that cannot cross the JSON boundary before raw publicatio
     );
 
     // --- Assert ---
-    expect($action)->toThrow(JsonException::class);
+    expect($action)->toThrow(function (InvalidMessageException $exception): void {
+        expect($exception->getPrevious())->toBeInstanceOf(JsonException::class);
+    });
     $driver->shouldNotHaveReceived('publish');
 });
 
@@ -513,7 +611,7 @@ test('rejects an eleventh header before driver I/O', function (): void {
         Message::make('order.created', []),
         $headers,
     ))->toThrow(
-        InvalidArgumentException::class,
+        InvalidMessageException::class,
         'A message publication may contain at most 10 headers.',
     );
 });
@@ -528,7 +626,7 @@ test('rejects header keys outside the portable grammar before driver I/O', funct
         Message::make('order.created', []),
         $headers,
     ))->toThrow(
-        InvalidArgumentException::class,
+        InvalidMessageException::class,
         'Message header keys must begin with a lowercase letter',
     );
 })->with([
@@ -552,7 +650,7 @@ test('rejects a header key over 128 ASCII bytes before driver I/O', function ():
         Message::make('order.created', []),
         [$key => 'value'],
     ))->toThrow(
-        InvalidArgumentException::class,
+        InvalidMessageException::class,
         "Message header [$key] exceeds the 128-byte limit.",
     );
 });
@@ -566,7 +664,7 @@ test('rejects header values outside the portable string contract before driver I
         'orders',
         Message::make('order.created', []),
         ['correlation-id' => $value],
-    ))->toThrow(InvalidArgumentException::class, $message);
+    ))->toThrow(InvalidMessageException::class, $message);
 })->with([
     'non-string' => [42, 'must have a string value'],
     'empty' => ['', 'must have a non-empty valid UTF-8 value'],
@@ -591,7 +689,39 @@ test('accepts a topic at the portable limit and rejects the next character befor
 
     // --- Assert ---
     expect($rejectOverLimit)->toThrow(
-        InvalidArgumentException::class,
+        InvalidMessageException::class,
         "Topic [$topicOverLimit] must contain between 3 and 251 ASCII characters",
     );
+});
+
+test('reports throwing header transformer exceptions while publishing fail-open even when reporting crashes', function (): void {
+    // --- Arrange ---
+    $transformerFailure = new RuntimeException('Tracer unavailable.');
+    $reported = [];
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->expects('report')
+        ->once()
+        ->andReturnUsing(function (Throwable $exception) use (&$reported): never {
+            $reported[] = $exception;
+
+            throw new RuntimeException('Reporter unavailable.');
+        });
+    app()->instance(ExceptionHandler::class, $handler);
+
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')
+        ->once()
+        ->with('orders', Mockery::type('string'), ['correlation-id' => 'A-42'], null);
+
+    $connection = new Connection(
+        driver: $driver,
+        envelope: new MessageEnvelope,
+        transformHeadersCallback: static fn (): never => throw $transformerFailure,
+    );
+
+    // --- Act ---
+    $connection->publish('orders', Message::make('order.created', []), ['correlation-id' => 'A-42']);
+
+    // --- Assert ---
+    expect($reported)->toBe([$transformerFailure]);
 });

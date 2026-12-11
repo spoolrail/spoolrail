@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Ramsey\Uuid\Uuid;
+use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Message;
 
 test('creates an unpublished UUIDv7 message with a caller-defined payload', function (): void {
@@ -23,7 +24,7 @@ test('creates an unpublished UUIDv7 message with a caller-defined payload', func
 
 test('rejects empty and whitespace-only message types', function (string $type): void {
     expect(fn (): Message => Message::make($type, []))
-        ->toThrow(InvalidArgumentException::class);
+        ->toThrow(InvalidMessageException::class);
 })->with([
     'empty' => '',
     'whitespace' => " \t\n",
@@ -38,7 +39,7 @@ test('accepts a message type at the portable byte limit', function (): void {
 test('rejects message types that cannot cross the portable boundary', function (string $type): void {
     expect(fn (): Message => Message::make($type, []))
         ->toThrow(
-            InvalidArgumentException::class,
+            InvalidMessageException::class,
             'The message type must be a non-empty valid UTF-8 string of at most 255 bytes.',
         );
 })->with([
