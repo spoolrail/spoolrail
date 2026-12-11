@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail;
 
+use Aws\Credentials\CredentialProvider;
 use Aws\Handler\Guzzle\GuzzleHandler;
 use Aws\Sns\SnsClient;
 use Aws\Sqs\SqsClient;
@@ -14,6 +15,8 @@ use Google\Cloud\PubSub\V1\Client\SubscriberClient;
 use GuzzleHttp\Client;
 use GuzzleHttp\Handler\CurlMultiHandler;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Contracts\Config\Repository;
 use Illuminate\Contracts\Container\BindingResolutionException;
 use Illuminate\Contracts\Foundation\Application;
@@ -37,6 +40,7 @@ use Spoolrail\Spoolrail\SnsSqs\Topology as SnsSqsTopology;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerConfig;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
 use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
+use Throwable;
 
 class SpoolrailManager
 {
@@ -372,6 +376,11 @@ class SpoolrailManager
             ->idleWaitMilliseconds();
         $httpHandler = $this->newConsumerHttpHandler($idleWaitMilliseconds);
         $consumerOptions = $connectionConfig->clientOptions();
+
+        if ($connectionConfig->credentials() === null) {
+            $consumerOptions['credentials'] = $this->synchronousDefaultAwsCredentials($consumerOptions);
+        }
+
         $consumerOptions['http_handler'] = new GuzzleHandler(new Client([
             'handler' => HandlerStack::create($httpHandler),
         ]));
@@ -430,6 +439,26 @@ class SpoolrailManager
         return new CurlMultiHandler([
             'select_timeout' => $idleWaitMilliseconds / 1_000,
         ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $clientOptions
+     * @return Closure(): PromiseInterface
+     */
+    private function synchronousDefaultAwsCredentials(array $clientOptions): Closure
+    {
+        $defaultProvider = CredentialProvider::defaultProvider($clientOptions);
+
+        return static function () use ($defaultProvider): PromiseInterface {
+            try {
+                /** @var PromiseInterface $promise */
+                $promise = $defaultProvider();
+
+                return Create::promiseFor($promise->wait());
+            } catch (Throwable $exception) {
+                return Create::rejectionFor($exception);
+            }
+        };
     }
 
     /**
