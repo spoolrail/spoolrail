@@ -165,7 +165,7 @@ class SubscriptionConsumer
                 continue;
             }
 
-            $lane->receiveStarted($now);
+            $lane->receiveStarted();
             $driver->receive(
                 $lane->subscription->name(),
                 function (array $deliveries) use ($lane): void {
@@ -175,6 +175,10 @@ class SubscriptionConsumer
                     $this->receiveFailed($lane, $exception);
                 },
             );
+
+            if ($driver instanceof KeepsReceiveOpen && $lane->isReceiving()) {
+                $lane->receiveConfirmed($this->now());
+            }
         }
     }
 
@@ -188,7 +192,7 @@ class SubscriptionConsumer
         if ($this->stopping) {
             $lane->receivedAfterShutdown($deliveries);
         } else {
-            $lane->received($deliveries);
+            $lane->received($deliveries, $this->now());
         }
     }
 
@@ -197,7 +201,7 @@ class SubscriptionConsumer
         Throwable $exception,
     ): void {
         if ($this->stopping) {
-            $lane->received([]);
+            $lane->receivedAfterShutdown([]);
 
             return;
         }

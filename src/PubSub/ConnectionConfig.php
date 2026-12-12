@@ -21,6 +21,8 @@ use Throwable;
 
 readonly class ConnectionConfig
 {
+    private const int CONNECT_TIMEOUT_SECONDS = 3;
+
     private const string PUBSUB_SCOPE = 'https://www.googleapis.com/auth/pubsub';
 
     private ?FetchAuthTokenCache $credentials;
@@ -114,6 +116,7 @@ readonly class ConnectionConfig
             'projectId' => $this->projectId(),
             ...$options,
             'emulatorHost' => $options['hasEmulator'] ? $options['apiEndpoint'] : null,
+            'transportConfig' => $this->restTransportConfig(),
         ];
     }
 
@@ -134,17 +137,30 @@ readonly class ConnectionConfig
      */
     public function subscriberClientOptions(callable $httpHandler): array
     {
-        $client = new Client([
-            'handler' => HandlerStack::create($httpHandler),
-        ]);
-
         return [
             ...$this->transportOptions(),
             'disableRetries' => true,
-            'transportConfig' => [
-                'rest' => [
-                    'httpHandler' => [new Guzzle7HttpHandler($client), 'async'],
-                ],
+            'transportConfig' => $this->restTransportConfig($httpHandler),
+        ];
+    }
+
+    /**
+     * @param  (callable(RequestInterface, array<array-key, mixed>): PromiseInterface)|null  $httpHandler
+     * @return array{rest: array{httpHandler: array{0: Guzzle7HttpHandler, 1: 'async'}}}
+     */
+    private function restTransportConfig(?callable $httpHandler = null): array
+    {
+        $options = [
+            'connect_timeout' => self::CONNECT_TIMEOUT_SECONDS,
+        ];
+
+        if ($httpHandler !== null) {
+            $options['handler'] = HandlerStack::create($httpHandler);
+        }
+
+        return [
+            'rest' => [
+                'httpHandler' => [new Guzzle7HttpHandler(new Client($options)), 'async'],
             ],
         ];
     }

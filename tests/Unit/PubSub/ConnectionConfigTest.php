@@ -5,13 +5,18 @@ declare(strict_types=1);
 use Google\ApiCore\ApiException;
 use Google\Auth\Credentials\ServiceAccountCredentials;
 use Google\Auth\FetchAuthTokenCache;
+use Google\Auth\HttpHandler\Guzzle6HttpHandler;
+use Google\Auth\HttpHandler\Guzzle7HttpHandler;
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\V1\AcknowledgeRequest;
 use Google\Cloud\PubSub\V1\Client\PublisherClient;
 use Google\Cloud\PubSub\V1\Client\SubscriberClient;
 use Google\Cloud\PubSub\V1\PullRequest;
 use Google\Rpc\Code;
+use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\Response;
 use Psr\Http\Message\RequestInterface;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
@@ -534,6 +539,51 @@ test('rejects invalid connection settings', function (array $changes, string $me
     'acknowledgment deadline above maximum' => [['acknowledgment_deadline' => 601], 'must be an integer from 10 through 600'],
     'missing credential file' => [['credentials' => '/missing/spoolrail-pubsub.json'], 'must identify a readable JSON file'],
 ]);
+
+test('configures a three-second connect timeout on Pub/Sub subscriber HTTP requests', function (): void {
+    // --- Arrange ---
+    putenv('PUBSUB_EMULATOR_HOST=pubsub:8085');
+    $capturedOptions = null;
+    $handler = static function (RequestInterface $request, array $options) use (&$capturedOptions): PromiseInterface {
+        $capturedOptions = $options;
+
+        return Create::promiseFor(new Response(200, [], '{}'));
+    };
+    $config = new ConnectionConfig('pubsub', ['project_id' => 'warehouse']);
+    $subscriber = new SubscriberClient($config->subscriberClientOptions($handler));
+
+    // --- Act ---
+    $subscriber->pull(new PullRequest([
+        'subscription' => 'projects/warehouse/subscriptions/orders',
+        'max_messages' => 1,
+    ]));
+
+    // --- Assert ---
+    expect($capturedOptions)->toBeArray();
+    expect($capturedOptions)->toHaveKey('connect_timeout', 3);
+});
+
+test('configures a three-second connect timeout on Pub/Sub publish and topology HTTP clients', function (): void {
+    // --- Arrange ---
+    $config = new ConnectionConfig('pubsub', ['project_id' => 'warehouse']);
+
+    // --- Act ---
+    $options = $config->clientOptions();
+    $singleAttemptOptions = $config->singleAttemptClientOptions();
+
+    // --- Assert ---
+    foreach ([$options, $singleAttemptOptions] as $resolvedOptions) {
+        $httpHandler = $resolvedOptions['transportConfig']['rest']['httpHandler'] ?? null;
+
+        expect($httpHandler)->toBeArray();
+        expect($httpHandler[0] ?? null)->toBeInstanceOf(Guzzle7HttpHandler::class);
+
+        $client = new ReflectionProperty(Guzzle6HttpHandler::class, 'client')->getValue($httpHandler[0]);
+
+        expect($client)->toBeInstanceOf(Client::class);
+        expect($client->getConfig('connect_timeout'))->toBe(3);
+    }
+});
 
 /**
  * @param  array<string, mixed>  $credential

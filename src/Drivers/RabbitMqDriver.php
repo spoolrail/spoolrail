@@ -30,6 +30,7 @@ use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
 use Spoolrail\Spoolrail\RabbitMq\Connector;
 use Spoolrail\Spoolrail\RabbitMq\ConsumerConnection;
 use Spoolrail\Spoolrail\RabbitMq\ResourceName;
+use Spoolrail\Spoolrail\Subscriptions\KeepsReceiveOpen;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
 use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
 use Throwable;
@@ -37,7 +38,7 @@ use Throwable;
 /**
  * @implements Driver<AMQPMessage>
  */
-class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo, Driver
+class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerIo, Driver, KeepsReceiveOpen
 {
     private ?AbstractConnection $publisherConnection = null;
 
