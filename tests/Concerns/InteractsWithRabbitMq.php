@@ -80,6 +80,28 @@ trait InteractsWithRabbitMq
             ->throw();
     }
 
+    protected function deleteRabbitMqQueue(string $queue): void
+    {
+        $this->rabbitMqManagement
+            ->delete($this->rabbitMqResourcePath('queues', $queue))
+            ->throw();
+    }
+
+    protected function publishRawRabbitMqMessage(string $exchange, string $payload): void
+    {
+        $this->rabbitMqManagement
+            ->post(
+                $this->rabbitMqResourcePath('exchanges', $exchange).'/publish',
+                [
+                    'properties' => (object) [],
+                    'routing_key' => '',
+                    'payload' => $payload,
+                    'payload_encoding' => 'string',
+                ],
+            )
+            ->throw();
+    }
+
     protected function declareRabbitMqExchange(
         string $exchange,
         string $type = 'fanout',

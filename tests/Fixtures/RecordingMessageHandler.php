@@ -41,6 +41,8 @@ class RecordingMessageHandler implements MessageHandler
 
     public static int $handlerFailuresRemaining = 0;
 
+    public static ?string $failSubscription = null;
+
     public static ?string $middlewareMessageId = null;
 
     public static int $queuePolicyFailuresRemaining = 0;
@@ -61,7 +63,10 @@ class RecordingMessageHandler implements MessageHandler
         self::$attempts++;
         self::$attemptedMessages[] = $message;
 
-        if (self::$handlerFailuresRemaining > 0) {
+        if (
+            self::$handlerFailuresRemaining > 0
+            && (self::$failSubscription === null || $message->transport?->subscription === self::$failSubscription)
+        ) {
             self::$handlerFailuresRemaining--;
 
             throw new RuntimeException('Handler failed.');
@@ -117,6 +122,7 @@ class RecordingMessageHandler implements MessageHandler
         self::$callbackFailure = null;
         self::$failWithoutException = false;
         self::$handlerFailuresRemaining = 0;
+        self::$failSubscription = null;
         self::$middlewareMessageId = null;
         self::$queuePolicyFailuresRemaining = 0;
     }

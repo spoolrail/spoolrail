@@ -92,3 +92,31 @@ test('rejects a detected RabbitMQ version older than 4.3', function (): void {
             'RabbitMQ [4.2.9] is not supported; Spoolrail requires RabbitMQ 4.3 or later.',
         );
 });
+
+test('builds verified SSL stream context options for AMQPS consumer connections and null for plain AMQP', function (): void {
+    // --- Arrange ---
+    $connector = new Connector;
+    $secureConfig = new ConnectionConfig('events', [
+        'scheme' => 'amqps',
+        'host' => 'rabbit.internal',
+        'ca_file' => __FILE__,
+    ]);
+    $plainConfig = new ConnectionConfig('events', [
+        'scheme' => 'amqp',
+        'host' => 'rabbit.internal',
+    ]);
+
+    // --- Act ---
+    $secureContext = $connector->streamContext($connector->amqpConfiguration($secureConfig, 'rabbit.internal'));
+    $plainContext = $connector->streamContext($connector->amqpConfiguration($plainConfig, 'rabbit.internal'));
+
+    // --- Assert ---
+    expect($plainContext)->toBeNull();
+    expect(is_resource($secureContext))->toBeTrue();
+    expect(stream_context_get_options($secureContext)['ssl'] ?? [])->toBe([
+        'cafile' => __FILE__,
+        'verify_peer' => true,
+        'verify_peer_name' => true,
+        'crypto_method' => STREAM_CRYPTO_METHOD_ANY_CLIENT,
+    ]);
+});
