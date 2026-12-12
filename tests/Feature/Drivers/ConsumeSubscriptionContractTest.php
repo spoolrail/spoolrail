@@ -77,9 +77,9 @@ test('isolates a missing queue or subscription while a sibling lane continues co
         'pubsub' => $this->pubSubSubscription('missing-orders')->delete(),
     };
 
-    $consumer = app(SubscriptionConsumer::class);
+    $consumer = null;
     $secondPublished = false;
-    $advance = function () use ($connection, $consumer, &$secondPublished): void {
+    $advance = function () use ($connection, &$consumer, &$secondPublished): void {
         if (! $secondPublished && $this->consumerFailures !== [] && RecordingMessageHandler::$messages !== []) {
             $secondPublished = true;
             Spoolrail::connection($connection)->publish(
@@ -96,13 +96,18 @@ test('isolates a missing queue or subscription while a sibling lane continues co
     };
 
     $exceptions = Mockery::mock(ExceptionHandler::class);
-    $exceptions->shouldReceive('report')->andReturnUsing(
-        function (Throwable $exception) use ($advance): void {
-            $this->consumerFailures[] = $exception;
-            $advance();
-        },
-    );
+    $exceptions->expects('report')
+        ->atLeast()
+        ->once()
+        ->andReturnUsing(
+            function (Throwable $exception) use ($advance): void {
+                $this->consumerFailures[] = $exception;
+                $advance();
+            },
+        );
     app()->instance(ExceptionHandler::class, $exceptions);
+
+    $consumer = app(SubscriptionConsumer::class);
 
     Event::listen(JobProcessed::class, $advance);
 
