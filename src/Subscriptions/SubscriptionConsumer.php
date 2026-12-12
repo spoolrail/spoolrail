@@ -13,6 +13,7 @@ use JsonException;
 use PDO;
 use Spoolrail\Spoolrail\Contracts\CanBatchSettlement;
 use Spoolrail\Spoolrail\Contracts\CanClose;
+use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
@@ -24,6 +25,7 @@ use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
 use Spoolrail\Spoolrail\SpoolrailManager;
 use Spoolrail\Spoolrail\Support\ThrottledReporter;
+use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
 use Spoolrail\Spoolrail\TransportContext;
 use Throwable;
 
@@ -42,6 +44,7 @@ class SubscriptionConsumer
         private QueueFactory $queues,
         private QueueHandoff $queueHandoff,
         private ConsumerConfig $config,
+        private OwnershipPrefix $ownershipPrefix,
         private ThrottledReporter $reporter,
     ) {}
 
@@ -133,8 +136,14 @@ class SubscriptionConsumer
             $this->queueHandoff->expiry(),
         );
 
+        $driver = $this->manager->connection($connectionName)->consumerDriver();
+
+        if ($driver instanceof CanManageTopology) {
+            $this->ownershipPrefix->current();
+        }
+
         return [
-            $this->manager->connection($connectionName)->consumerDriver(),
+            $driver,
             $connectionName,
             $this->manager->driverName($connectionName),
             $lanes,

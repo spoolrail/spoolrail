@@ -200,3 +200,39 @@ test('preflights lazy driver configuration before process supervision', function
         ->expectsOutputToContain('setting [scheme] must be [amqp] or [amqps]')
         ->assertFailed();
 });
+
+test('preflights missing or invalid ownership prefix before process supervision', function (?string $prefix, string $expectedError): void {
+    // --- Arrange ---
+    config()->set('spoolrail.prefix', $prefix);
+    config()->set('spoolrail.connections.events', ['driver' => 'rabbitmq']);
+
+    Spoolrail::subscribe('orders', 'event-orders', RecordingMessageHandler::class)
+        ->onConnection('events');
+
+    $start = Mockery::mock(StartConsumerProcess::class);
+    $start->expects('ensureSupported');
+    $start->shouldNotReceive('__invoke');
+    app()->instance(StartConsumerProcess::class, $start);
+
+    $termination = Mockery::mock(TerminationSignal::class);
+    $termination->shouldNotReceive('current');
+    app()->instance(TerminationSignal::class, $termination);
+
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->expects('report')->once()->with(Mockery::type(ConfigurationException::class));
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    // --- Act / Assert ---
+    $this->artisan('spoolrail event-orders')
+        ->expectsOutputToContain($expectedError)
+        ->assertFailed();
+})->with([
+    'missing' => [
+        null,
+        'Spoolrail ownership prefix is required for receive-side operations.',
+    ],
+    'invalid' => [
+        'billing--v2',
+        'Spoolrail ownership prefix must contain at most 23 ASCII characters',
+    ],
+]);
