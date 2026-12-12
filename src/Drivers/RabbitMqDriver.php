@@ -6,10 +6,12 @@ namespace Spoolrail\Spoolrail\Drivers;
 
 use Carbon\CarbonImmutable;
 use Closure;
+use LogicException;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Connection\AbstractConnection;
+use PhpAmqpLib\Exception\AMQPBasicCancelException;
+use PhpAmqpLib\Exception\AMQPChannelClosedException;
 use PhpAmqpLib\Exception\AMQPProtocolChannelException;
-use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
 use PhpAmqpLib\Wire\AMQPTable;
 use Spoolrail\Spoolrail\Contracts\CanClose;
@@ -26,6 +28,7 @@ use Spoolrail\Spoolrail\Exceptions\SpoolrailException;
 use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
 use Spoolrail\Spoolrail\RabbitMq\Connector;
+use Spoolrail\Spoolrail\RabbitMq\ConsumerConnection;
 use Spoolrail\Spoolrail\RabbitMq\ResourceName;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
 use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
@@ -40,9 +43,17 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
 
     private ?AMQPChannel $publisherChannel = null;
 
-    private ?AbstractConnection $consumerConnection = null;
+    private ?ConsumerConnection $consumerConnection = null;
 
-    private ?AMQPChannel $consumerChannel = null;
+    /**
+     * @var array<string, AMQPChannel>
+     */
+    private array $consumerChannels = [];
+
+    /**
+     * @var array<int, string>
+     */
+    private array $channelSubscriptions = [];
 
     /**
      * @var array<string, array{received: Closure, fail: Closure}>
@@ -54,8 +65,10 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
      */
     private array $bufferedMessages = [];
 
-    /** @var array<string, true> */
-    private array $registeredConsumers = [];
+    /**
+     * @var array<string, Throwable>
+     */
+    private array $pendingFailures = [];
 
     public function __construct(
         private ConnectionConfig $config,
@@ -137,36 +150,36 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         Closure $received,
         Closure $fail,
     ): void {
-        $buffered = $this->bufferedMessages[$subscription] ?? [];
+        if (isset($this->pendingFailures[$subscription])) {
+            $failure = $this->pendingFailures[$subscription];
+            $this->closeOpenChannel($this->detachSubscription($subscription));
+            $fail($failure);
 
-        if (($message = array_shift($buffered)) instanceof AMQPMessage) {
-            $this->bufferedMessages[$subscription] = $buffered;
+            return;
+        }
+
+        if (($message = $this->shiftBufferedMessage($subscription)) instanceof AMQPMessage) {
             $received([$this->delivery($message)]);
 
             return;
         }
 
-        $this->pendingReceives[$subscription] = ['received' => $received, 'fail' => $fail];
-        $this->ensureConsumerRegistered($subscription);
-    }
+        if (isset($this->consumerChannels[$subscription])) {
+            $this->pendingReceives[$subscription] = ['received' => $received, 'fail' => $fail];
 
-    private function ensureConsumerRegistered(string $subscription): void
-    {
-        if (isset($this->registeredConsumers[$subscription])) {
             return;
         }
 
-        try {
-            $this->registerConsumer($subscription);
-        } catch (Throwable $exception) {
-            $this->discardConsumerConnection();
+        $channelFailure = $this->registerConsumer($subscription);
 
-            if ($exception instanceof SpoolrailException) {
-                throw $exception;
-            }
+        if ($channelFailure instanceof Throwable) {
+            $fail($channelFailure);
 
-            throw ConsumerException::consumerStopped($exception);
+            return;
         }
+
+        $this->pendingReceives[$subscription] = ['received' => $received, 'fail' => $fail];
+        $this->dispatchPendingReceive($subscription);
     }
 
     /**
@@ -177,12 +190,25 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         Closure $acknowledged,
         Closure $fail,
     ): void {
+        $channelFailure = null;
+
         try {
             $delivery->receipt->ack();
         } catch (Throwable $exception) {
-            $this->discardConsumerConnection();
+            if (! $this->isChannelScopedFailure($exception)) {
+                $this->discardConsumerConnection();
 
-            throw ConsumerException::settlementFailed($exception);
+                throw ConsumerException::settlementFailed($exception);
+            }
+
+            $this->detachChannel($delivery->receipt->getChannel());
+            $channelFailure = $exception;
+        }
+
+        if ($channelFailure instanceof Throwable) {
+            $fail($channelFailure);
+
+            return;
         }
 
         $acknowledged();
@@ -196,12 +222,35 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         Closure $released,
         Closure $fail,
     ): void {
-        try {
-            $delivery->receipt->nack(true);
-        } catch (Throwable $exception) {
+        $channel = $delivery->receipt->getChannel();
+
+        if (! $channel instanceof AMQPChannel) {
             $this->discardConsumerConnection();
 
-            throw ConsumerException::settlementFailed($exception);
+            throw ConsumerException::settlementFailed(
+                new LogicException('RabbitMQ delivery receipt has no channel.'),
+            );
+        }
+
+        $this->detachChannel($channel);
+        $channelFailure = null;
+
+        try {
+            $channel->close();
+        } catch (Throwable $exception) {
+            if (! $this->isChannelScopedFailure($exception)) {
+                $this->discardConsumerConnection();
+
+                throw ConsumerException::settlementFailed($exception);
+            }
+
+            $channelFailure = $exception;
+        }
+
+        if ($channelFailure instanceof Throwable) {
+            $fail($channelFailure);
+
+            return;
         }
 
         $released();
@@ -209,17 +258,37 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
 
     public function waitForConsumerIo(): void
     {
+        $connection = $this->consumerConnection;
+
+        if (! $connection instanceof ConsumerConnection) {
+            usleep($this->idleWaitMilliseconds * 1_000);
+
+            return;
+        }
+
         try {
-            $this->consumerChannel()->wait(
-                non_blocking: false,
-                timeout: $this->idleWaitMilliseconds / 1_000,
-            );
-        } catch (AMQPTimeoutException) {
-            // The scheduler uses this bounded idle return to revisit every lane.
+            $channel = $connection->waitForAnyChannel($this->idleWaitMilliseconds / 1_000);
         } catch (Throwable $exception) {
             $this->discardConsumerConnection();
 
             throw ConsumerException::consumerStopped($exception);
+        }
+
+        if (! $channel instanceof AMQPChannel) {
+            return;
+        }
+
+        $subscription = $this->channelSubscriptions[spl_object_id($channel)] ?? null;
+        $channelFailure = $this->waitChannel($channel, $connection->getReadTimeout());
+
+        if ($channelFailure instanceof Throwable) {
+            $this->handleChannelFailure($subscription, $channel, $channelFailure);
+
+            return;
+        }
+
+        if ($subscription !== null) {
+            $this->dispatchPendingReceive($subscription);
         }
     }
 
@@ -281,54 +350,195 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         return $this->publisherConnection ??= $this->connector->connect($this->config);
     }
 
-    private function registerConsumer(string $subscription): void
+    private function registerConsumer(string $subscription): ?Throwable
     {
         $queue = ResourceName::queue($this->ownershipPrefix->current(), $subscription);
-        $channel = $this->consumerChannel();
-        $channel->basic_consume(
-            $queue,
-            '',
-            false,
-            false,
-            false,
-            false,
-            function (AMQPMessage $message) use ($subscription): void {
-                $this->receiveMessage($subscription, $message);
-            },
-        );
+        $channel = null;
 
-        $this->registeredConsumers[$subscription] = true;
-    }
+        try {
+            $channel = $this->consumerConnection()->channel();
+            $channel->basic_qos(0, $this->config->prefetch(), false);
+            $channel->basic_consume(
+                $queue,
+                '',
+                false,
+                false,
+                false,
+                false,
+                function (AMQPMessage $message) use ($subscription): void {
+                    $this->bufferedMessages[$subscription][] = $message;
+                },
+            );
+        } catch (Throwable $exception) {
+            if ($this->isChannelScopedFailure($exception)) {
+                $this->closeOpenChannel($channel);
+                unset($this->bufferedMessages[$subscription]);
 
-    private function consumerChannel(): AMQPChannel
-    {
-        if ($this->consumerChannel instanceof AMQPChannel) {
-            return $this->consumerChannel;
+                return $exception;
+            }
+
+            $this->discardConsumerConnection();
+
+            if ($exception instanceof SpoolrailException) {
+                throw $exception;
+            }
+
+            throw ConsumerException::consumerStopped($exception);
         }
 
-        $channel = $this->consumerConnection()->channel();
-        $channel->basic_qos(0, $this->config->prefetch(), false);
+        $this->consumerChannels[$subscription] = $channel;
+        $this->channelSubscriptions[spl_object_id($channel)] = $subscription;
 
-        return $this->consumerChannel = $channel;
+        return null;
     }
 
-    private function consumerConnection(): AbstractConnection
+    private function consumerConnection(): ConsumerConnection
     {
-        return $this->consumerConnection ??= $this->connector->connect($this->config);
+        return $this->consumerConnection ??= $this->connector->connectConsumer($this->config);
     }
 
-    private function receiveMessage(string $subscription, AMQPMessage $message): void
+    private function isChannelScopedFailure(Throwable $exception): bool
     {
-        $operation = $this->pendingReceives[$subscription] ?? null;
+        return ($exception instanceof AMQPProtocolChannelException || $exception instanceof AMQPChannelClosedException)
+            && $this->isConsumerConnectionConnected();
+    }
 
-        if ($operation === null) {
-            $this->bufferedMessages[$subscription][] = $message;
+    private function isConsumerConnectionConnected(): bool
+    {
+        return $this->consumerConnection instanceof ConsumerConnection
+            && $this->consumerConnection->isConnected();
+    }
+
+    private function waitChannel(AMQPChannel $channel, float $timeout): ?Throwable
+    {
+        try {
+            $channel->wait(non_blocking: false, timeout: $timeout);
+        } catch (Throwable $exception) {
+            if ($exception instanceof AMQPBasicCancelException || $this->isChannelScopedFailure($exception)) {
+                return $exception;
+            }
+
+            $this->discardConsumerConnection();
+
+            throw ConsumerException::consumerStopped($exception);
+        }
+
+        return null;
+    }
+
+    private function handleChannelFailure(?string $subscription, AMQPChannel $channel, Throwable $failure): void
+    {
+        if ($subscription === null) {
+            if ($failure instanceof AMQPBasicCancelException) {
+                $this->closeOpenChannel($channel);
+            }
 
             return;
         }
 
+        $operation = $this->pendingReceives[$subscription] ?? null;
+
+        if ($operation === null) {
+            unset($this->bufferedMessages[$subscription]);
+            $this->pendingFailures[$subscription] ??= $failure;
+
+            return;
+        }
+
+        $this->detachSubscription($subscription);
+
+        if ($failure instanceof AMQPBasicCancelException) {
+            $this->closeOpenChannel($channel);
+        }
+
+        ($operation['fail'])($failure);
+    }
+
+    private function closeOpenChannel(?AMQPChannel $channel): void
+    {
+        if (! $channel instanceof AMQPChannel || ! $channel->is_open()) {
+            return;
+        }
+
+        try {
+            $channel->close();
+        } catch (Throwable $exception) {
+            if ($this->isChannelScopedFailure($exception)) {
+                return;
+            }
+
+            $this->discardConsumerConnection();
+
+            throw ConsumerException::consumerStopped($exception);
+        }
+    }
+
+    private function dispatchPendingReceive(string $subscription): void
+    {
+        if (! isset($this->pendingReceives[$subscription])) {
+            return;
+        }
+
+        $message = $this->shiftBufferedMessage($subscription);
+
+        if (! $message instanceof AMQPMessage) {
+            return;
+        }
+
+        $operation = $this->pendingReceives[$subscription];
         unset($this->pendingReceives[$subscription]);
+
         ($operation['received'])([$this->delivery($message)]);
+    }
+
+    private function shiftBufferedMessage(string $subscription): ?AMQPMessage
+    {
+        $buffered = $this->bufferedMessages[$subscription] ?? [];
+        $message = array_shift($buffered);
+
+        if (! $message instanceof AMQPMessage) {
+            return null;
+        }
+
+        if ($buffered === []) {
+            unset($this->bufferedMessages[$subscription]);
+        } else {
+            $this->bufferedMessages[$subscription] = $buffered;
+        }
+
+        return $message;
+    }
+
+    private function detachSubscription(string $subscription): ?AMQPChannel
+    {
+        $channel = $this->consumerChannels[$subscription] ?? null;
+        unset(
+            $this->consumerChannels[$subscription],
+            $this->pendingReceives[$subscription],
+            $this->bufferedMessages[$subscription],
+            $this->pendingFailures[$subscription],
+        );
+
+        if ($channel instanceof AMQPChannel) {
+            unset($this->channelSubscriptions[spl_object_id($channel)]);
+        }
+
+        return $channel;
+    }
+
+    private function detachChannel(?AMQPChannel $channel): void
+    {
+        if (! $channel instanceof AMQPChannel) {
+            return;
+        }
+
+        $channelId = spl_object_id($channel);
+        $subscription = $this->channelSubscriptions[$channelId] ?? null;
+        unset($this->channelSubscriptions[$channelId]);
+
+        if ($subscription !== null && ($this->consumerChannels[$subscription] ?? null) === $channel) {
+            $this->detachSubscription($subscription);
+        }
     }
 
     /**
@@ -442,10 +652,11 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
     {
         $connection = $this->consumerConnection;
         $this->consumerConnection = null;
-        $this->consumerChannel = null;
+        $this->consumerChannels = [];
+        $this->channelSubscriptions = [];
         $this->pendingReceives = [];
         $this->bufferedMessages = [];
-        $this->registeredConsumers = [];
+        $this->pendingFailures = [];
 
         $this->closeConnection($connection);
     }

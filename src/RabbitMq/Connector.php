@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\RabbitMq;
 
+use Closure;
 use Exception;
 use PhpAmqpLib\Connection\AbstractConnection;
 use PhpAmqpLib\Connection\AMQPConnectionConfig;
@@ -14,18 +15,18 @@ class Connector
 {
     public function connect(ConnectionConfig $config): AbstractConnection
     {
-        $hosts = $config->hosts();
-        $lastHost = array_pop($hosts);
+        return $this->connectWithFailover(
+            $config,
+            fn (string $host): AbstractConnection => $this->connectToHost($config, $host),
+        );
+    }
 
-        foreach ($hosts as $host) {
-            try {
-                return $this->connectToHost($config, $host);
-            } catch (Exception) {
-                // Try the next configured host while establishing the connection.
-            }
-        }
-
-        return $this->connectToHost($config, $lastHost);
+    public function connectConsumer(ConnectionConfig $config): ConsumerConnection
+    {
+        return $this->connectWithFailover(
+            $config,
+            fn (string $host): ConsumerConnection => $this->connectConsumerToHost($config, $host),
+        );
     }
 
     /**
@@ -90,9 +91,96 @@ class Connector
         return $amqpConfiguration;
     }
 
+    /**
+     * @internal
+     *
+     * @return resource|null
+     */
+    public function streamContext(AMQPConnectionConfig $amqpConfiguration)
+    {
+        $context = $amqpConfiguration->getStreamContext();
+
+        if (! $amqpConfiguration->isSecure()) {
+            return $context;
+        }
+
+        if ($context === null) {
+            $context = stream_context_create();
+        }
+
+        $options = array_filter([
+            'cafile' => $amqpConfiguration->getSslCaCert(),
+            'capath' => $amqpConfiguration->getSslCaPath(),
+            'local_cert' => $amqpConfiguration->getSslCert(),
+            'local_pk' => $amqpConfiguration->getSslKey(),
+            'verify_peer' => $amqpConfiguration->getSslVerify(),
+            'verify_peer_name' => $amqpConfiguration->getSslVerifyName(),
+            'passphrase' => $amqpConfiguration->getSslPassPhrase(),
+            'ciphers' => $amqpConfiguration->getSslCiphers(),
+            'security_level' => $amqpConfiguration->getSslSecurityLevel(),
+            'crypto_method' => $amqpConfiguration->getSslCryptoMethod(),
+        ], static fn (mixed $value): bool => $value !== null);
+
+        foreach ($options as $option => $value) {
+            stream_context_set_option($context, 'ssl', $option, $value);
+        }
+
+        return $context;
+    }
+
+    /**
+     * @template TConnection of AbstractConnection
+     *
+     * @param  Closure(string): TConnection  $connectToHost
+     * @return TConnection
+     */
+    private function connectWithFailover(ConnectionConfig $config, Closure $connectToHost): AbstractConnection
+    {
+        $hosts = $config->hosts();
+        $lastHost = array_pop($hosts);
+
+        foreach ($hosts as $host) {
+            try {
+                return $connectToHost($host);
+            } catch (Exception) {
+                // Try the next configured host while establishing the connection.
+            }
+        }
+
+        return $connectToHost($lastHost);
+    }
+
     private function connectToHost(ConnectionConfig $config, string $host): AbstractConnection
     {
         $amqpConnection = AMQPConnectionFactory::create($this->amqpConfiguration($config, $host));
+
+        $this->ensureVersionIsSupported($amqpConnection);
+
+        return $amqpConnection;
+    }
+
+    private function connectConsumerToHost(ConnectionConfig $config, string $host): ConsumerConnection
+    {
+        $amqpConfiguration = $this->amqpConfiguration($config, $host);
+        $amqpConnection = new ConsumerConnection(
+            $amqpConfiguration->getHost(),
+            $amqpConfiguration->getPort(),
+            $amqpConfiguration->getUser(),
+            $amqpConfiguration->getPassword(),
+            $amqpConfiguration->getVhost(),
+            $amqpConfiguration->isInsist(),
+            $amqpConfiguration->getLoginMethod(),
+            null,
+            $amqpConfiguration->getLocale(),
+            $amqpConfiguration->getConnectionTimeout(),
+            min($amqpConfiguration->getReadTimeout(), $amqpConfiguration->getWriteTimeout()),
+            $this->streamContext($amqpConfiguration),
+            $amqpConfiguration->isKeepalive(),
+            $amqpConfiguration->getHeartbeat(),
+            $amqpConfiguration->getChannelRPCTimeout(),
+            null,
+            $amqpConfiguration,
+        );
 
         $this->ensureVersionIsSupported($amqpConnection);
 
