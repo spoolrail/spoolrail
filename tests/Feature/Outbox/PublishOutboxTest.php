@@ -15,6 +15,7 @@ use Spoolrail\Spoolrail\Exceptions\OutboxException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
+use Spoolrail\Spoolrail\MessageEnvelope;
 use Spoolrail\Spoolrail\Outbox\OutboxAssignment;
 use Spoolrail\Spoolrail\Outbox\OutboxPublication;
 use Spoolrail\Spoolrail\Outbox\PublishOutbox;
@@ -754,6 +755,75 @@ test('reports post-publish deletion failure without calling recordFailure and ha
     } finally {
         OutboxPublication::flushEventListeners();
     }
+});
+
+test('reads pending rows from the write connection when a read replica lags', function (): void {
+    // --- Arrange ---
+    config()->set('database.connections.replicated', [
+        'driver' => 'sqlite',
+        'read' => ['database' => ':memory:'],
+        'write' => ['database' => ':memory:'],
+        'prefix' => '',
+        'sticky' => false,
+    ]);
+    config()->set('spoolrail.outbox.database_connection', 'replicated');
+    config()->set('spoolrail.connections.events', ['driver' => 'recording']);
+    DB::purge('replicated');
+    $this->migrateOutbox();
+
+    $publications = [];
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')
+        ->twice()
+        ->andReturnUsing(function (string $topic, string $body) use (&$publications): void {
+            $message = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+            $publications[] = [$topic, $message['payload']['sequence']];
+
+            if (count($publications) > 2) {
+                throw new RuntimeException('Unexpected repeated publication.');
+            }
+        });
+    Spoolrail::extend('recording', static fn (): Driver => $driver);
+
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['sequence' => 'first']),
+    );
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['sequence' => 'second']),
+    );
+
+    $staleMessage = Message::make('order.created', ['sequence' => 'stale'])
+        ->withPublishedAt(CarbonImmutable::parse('2026-08-06 12:00:00.000 UTC'));
+    $replicated = DB::connection('replicated');
+    $schemaSql = (string) $replicated->getPdo()
+        ->query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'outbox_publications'")
+        ->fetchColumn();
+    $readPdo = $replicated->getReadPdo();
+    $readPdo->exec($schemaSql);
+    $readPdo->prepare(
+        'INSERT INTO outbox_publications (id, connection, topic, message, headers, ordering_key, last_error, created_at, updated_at)
+         VALUES (1, ?, ?, ?, ?, NULL, NULL, ?, ?)',
+    )->execute([
+        'events',
+        'orders',
+        (new MessageEnvelope)->encode($staleMessage),
+        '[]',
+        '2026-08-06 12:00:00',
+        '2026-08-06 12:00:00',
+    ]);
+
+    // --- Act ---
+    $exitCode = $this->artisan('spoolrail:publish')->run();
+
+    // --- Assert ---
+    expect($exitCode)->toBe(0);
+    expect($publications)->toBe([
+        ['orders', 'first'],
+        ['orders', 'second'],
+    ]);
+    expect($replicated->table('outbox_publications')->useWritePdo()->count())->toBe(0);
 });
 
 function currentOutboxAssignment(): OutboxAssignment
