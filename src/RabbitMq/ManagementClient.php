@@ -34,10 +34,23 @@ class ManagementClient
      */
     public function virtualHost(): array
     {
-        return $this->read(
-            'vhosts/'.$this->segment($this->config->virtualHost()),
-            'reading the virtual host',
+        $operation = 'reading the virtual host';
+        $name = $this->config->virtualHost();
+
+        // Reading a single virtual host requires the administrator tag, while listing visible ones does not.
+        $virtualHost = array_find(
+            $this->requireListOfMaps(
+                $this->request('GET', 'vhosts', $operation, query: ['disable_stats' => 'true'])->json(),
+                $operation,
+            ),
+            static fn (array $virtualHost): bool => ($virtualHost['name'] ?? null) === $name,
         );
+
+        if ($virtualHost === null) {
+            $this->rejectInvalidResponse($operation);
+        }
+
+        return $virtualHost;
     }
 
     /**

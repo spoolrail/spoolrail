@@ -64,6 +64,25 @@ test('reports every RabbitMQ preflight failure before applying a valid plan', fu
     expect($this->rabbitMqQueueExists("$prefix--rabbit-orders"))->toBeFalse();
 });
 
+test('creates a missing subscription with a management user that is not an administrator', function (): void {
+    // --- Arrange ---
+    $username = $this->createRabbitMqUser(password: 'secret', tags: ['management']);
+    config()->set('spoolrail.connections.rabbitmq.management.username', $username);
+    config()->set('spoolrail.connections.rabbitmq.management.password', 'secret');
+
+    $queueName = app(OwnershipPrefix::class)->current().'--warehouse';
+
+    Spoolrail::subscribe('orders', 'warehouse', RecordingMessageHandler::class)
+        ->onConnection('rabbitmq');
+
+    // --- Act ---
+    $exitCode = $this->artisan('spoolrail:ensure-topology')->run();
+
+    // --- Assert ---
+    expect($exitCode)->toBe(0);
+    expect($this->rabbitMqQueueExists($queueName))->toBeTrue();
+});
+
 test('accepts repeated synchronization without replacing an existing quorum queue', function (): void {
     // --- Arrange ---
     $this->defaultToQuorumQueues();

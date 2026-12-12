@@ -17,6 +17,9 @@ trait InteractsWithRabbitMq
 
     private PendingRequest $rabbitMqManagement;
 
+    /** @var list<string> */
+    private array $rabbitMqUsers = [];
+
     protected function setUpInteractsWithRabbitMq(): void
     {
         $this->rabbitMqVhost = $this->isolatedVhostName();
@@ -29,7 +32,27 @@ trait InteractsWithRabbitMq
     protected function tearDownInteractsWithRabbitMq(): void
     {
         $this->disconnectFromRabbitMq();
+        $this->deleteRabbitMqUsers();
         $this->deleteIsolatedVhost();
+    }
+
+    /**
+     * @param  list<string>  $tags
+     */
+    protected function createRabbitMqUser(string $password, array $tags): string
+    {
+        $username = 'spoolrail-test-'.bin2hex(random_bytes(6));
+
+        $this->rabbitMqManagement
+            ->put('/api/users/'.rawurlencode($username), [
+                'password' => $password,
+                'tags' => $tags,
+            ])
+            ->throw();
+        $this->rabbitMqUsers[] = $username;
+        $this->grantAccessToIsolatedVhost($username);
+
+        return $username;
     }
 
     protected function defaultToQuorumQueues(): void
@@ -168,7 +191,9 @@ trait InteractsWithRabbitMq
             ->throw();
 
         try {
-            $this->grantSpoolrailAccessToIsolatedVhost();
+            $this->grantAccessToIsolatedVhost(
+                (string) config('spoolrail.connections.rabbitmq.username'),
+            );
         } catch (Throwable $exception) {
             $this->rabbitMqManagement->delete("/api/vhosts/$this->rabbitMqVhost");
 
@@ -176,11 +201,9 @@ trait InteractsWithRabbitMq
         }
     }
 
-    private function grantSpoolrailAccessToIsolatedVhost(): void
+    private function grantAccessToIsolatedVhost(string $username): void
     {
-        $username = rawurlencode(
-            (string) config('spoolrail.connections.rabbitmq.username'),
-        );
+        $username = rawurlencode($username);
 
         $this->rabbitMqManagement
             ->put("/api/permissions/$this->rabbitMqVhost/$username", [
@@ -204,6 +227,15 @@ trait InteractsWithRabbitMq
     private function disconnectFromRabbitMq(): void
     {
         app(SpoolrailManager::class)->forgetConnection('rabbitmq');
+    }
+
+    private function deleteRabbitMqUsers(): void
+    {
+        foreach ($this->rabbitMqUsers as $username) {
+            $this->rabbitMqManagement
+                ->delete('/api/users/'.rawurlencode($username))
+                ->throw();
+        }
     }
 
     private function deleteIsolatedVhost(): void
