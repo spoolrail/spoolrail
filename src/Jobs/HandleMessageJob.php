@@ -49,20 +49,11 @@ class HandleMessageJob
     {
         $handlerClass = $this->resolveHandlerClass();
 
-        if ($handlerClass === null || ! method_exists($handlerClass, 'retryUntil')) {
+        if ($handlerClass === null) {
             return null;
         }
 
-        $handler = new ReflectionClass($handlerClass)->newInstanceWithoutConstructor();
-
-        if (! method_exists($handler, 'retryUntil')) {
-            return null;
-        }
-
-        /** @var DateTimeInterface|int|null $retryUntil */
-        $retryUntil = $handler->retryUntil();
-
-        return $retryUntil;
+        return new HandlerQueuePolicy()->retryUntil($handlerClass);
     }
 
     /**

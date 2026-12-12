@@ -6,6 +6,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Queue\Attributes\Backoff;
 use Illuminate\Queue\Attributes\FailOnTimeout;
 use Illuminate\Queue\Attributes\MaxExceptions;
+use Illuminate\Queue\Attributes\RetryFor;
 use Illuminate\Queue\Attributes\Timeout;
 use Illuminate\Queue\Attributes\Tries;
 use Spoolrail\Spoolrail\Contracts\MessageHandler;
@@ -94,6 +95,33 @@ test('uses Laravel Queue attributes before same-class default properties', funct
     expect($job->failOnTimeout)->toBeTrue();
 })->skip(! class_exists(Tries::class), 'Laravel Queue policy attributes require Laravel 13.');
 
+test('uses the RetryFor attribute when no retry deadline method is defined', function (): void {
+    // --- Arrange ---
+    $this->travelTo(CarbonImmutable::parse('2026-07-15 12:00:00 UTC'));
+
+    $handler = new #[RetryFor(minutes: 15)] class implements MessageHandler
+    {
+        public function handle(Message $message): void {}
+    };
+    $message = Message::make('order.created', [])
+        ->withTransport(new TransportContext(
+            driver: 'array',
+            connectionName: 'array',
+            topic: 'orders',
+            subscription: 'retry-for-orders',
+            headers: [],
+        ));
+    $job = new HandleMessageJob($message);
+
+    // --- Act ---
+    (new HandlerQueuePolicy)->apply($handler::class, $job);
+
+    // --- Assert ---
+    expect($job->retryUntil)->toBe(
+        CarbonImmutable::parse('2026-07-15 12:15:00 UTC')->getTimestamp(),
+    );
+})->skip(! class_exists(RetryFor::class), 'Laravel Queue policy attributes require Laravel 13.');
+
 test('ignores a retry deadline property', function (): void {
     // --- Arrange ---
     $handler = new class implements MessageHandler
@@ -160,7 +188,7 @@ test('uses methods before properties', function (): void {
 
 test('uses methods before attributes', function (): void {
     // --- Arrange ---
-    $handler = new #[Tries(5), Backoff(20)] class implements MessageHandler
+    $handler = new #[Tries(5), Backoff(20), RetryFor(minutes: 15)] class implements MessageHandler
     {
         public function handle(Message $message): void {}
 
@@ -173,6 +201,11 @@ test('uses methods before attributes', function (): void {
         public function backoff(): array
         {
             return [11, 22];
+        }
+
+        public function retryUntil(): DateTimeInterface
+        {
+            return CarbonImmutable::parse('2030-02-03 04:05:06 UTC');
         }
     };
     $message = Message::make('order.created', [])
@@ -191,7 +224,13 @@ test('uses methods before attributes', function (): void {
     // --- Assert ---
     expect($job->tries)->toBe(7);
     expect($job->backoff)->toBe([11, 22]);
-})->skip(! class_exists(Tries::class), 'Laravel Queue policy attributes require Laravel 13.');
+    expect($job->retryUntil?->getTimestamp())->toBe(
+        CarbonImmutable::parse('2030-02-03 04:05:06 UTC')->getTimestamp(),
+    );
+})->skip(
+    ! class_exists(Tries::class) || ! class_exists(RetryFor::class),
+    'Laravel Queue policy attributes require Laravel 13.',
+);
 
 test('uses a child public property before an inherited attribute', function (): void {
     // --- Arrange ---
