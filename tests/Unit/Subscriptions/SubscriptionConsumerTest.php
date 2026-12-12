@@ -1540,6 +1540,106 @@ test('drains pending acknowledgments and batch-releases late arrivals during gra
     expect($driver->closed)->toBeTrue();
 });
 
+test('does not report recovery when a subsequent poll hangs for sixty seconds before failing', function (): void {
+    // --- Arrange ---
+    Log::spy();
+    $driver = new RuntimeDriver;
+    $driver->receiveFailures['warehouse-orders'] = [
+        new RuntimeException('Initial failure.'),
+    ];
+    $driver->batches['warehouse-orders'] = [
+        [],
+        [runtimeDelivery('warehouse-recovered')],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $consumer = app(ClockedSubscriptionConsumer::class);
+    $consumer->clock = 0.0;
+    $receiveStarts = [];
+    $step = 0;
+    $driver->onReceive = static function () use ($consumer, &$receiveStarts): void {
+        $receiveStarts[] = $consumer->clock;
+    };
+    $driver->onWait = static function () use ($driver, $consumer, &$step): void {
+        $step++;
+
+        match ($step) {
+            1, 3, 8, 9 => null,
+            2 => $consumer->clock = 1.0,
+            4 => [
+                $consumer->clock = 61.0,
+                $driver->receiveFailures['warehouse-orders'][] = new UnexpectedValueException('Second poll hung timeout.'),
+                $driver->holdNextOperation = true,
+            ],
+            5 => $driver->holdNextOperation = false,
+            6 => $consumer->clock = 62.0,
+            7 => $consumer->clock = 66.0,
+            default => throw new RuntimeException("Unexpected wait step [$step]."),
+        };
+    };
+    Event::listen(JobProcessed::class, $consumer->stop(...));
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($receiveStarts)->toBe([0.0, 1.0, 1.0, 66.0]);
+    expect($this->consumerFailures)->toHaveCount(2);
+    Log::shouldNotHaveReceived('notice');
+});
+
+test('logs recovery and resets backoff only sixty seconds after a receive completes', function (): void {
+    // --- Arrange ---
+    $recoveryTimes = [];
+    $consumer = app(ClockedSubscriptionConsumer::class);
+    $consumer->clock = 0.0;
+    Log::shouldReceive('notice')
+        ->once()
+        ->with('Spoolrail subscription recovered.', ['subscription' => 'warehouse-orders'])
+        ->andReturnUsing(static function () use ($consumer, &$recoveryTimes): void {
+            $recoveryTimes[] = $consumer->clock;
+        });
+
+    $driver = new RuntimeDriver;
+    $driver->receiveFailures['warehouse-orders'] = [
+        new RuntimeException('Initial failure.'),
+    ];
+    $driver->batches['warehouse-orders'] = [[], [], [runtimeDelivery('warehouse-done')]];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $receiveStarts = [];
+    $step = 0;
+    $driver->onReceive = static function () use ($consumer, &$receiveStarts): void {
+        $receiveStarts[] = $consumer->clock;
+    };
+    $driver->onWait = static function () use ($driver, $consumer, &$step): void {
+        $step++;
+
+        match ($step) {
+            1, 8, 9 => null,
+            2 => $consumer->clock = 1.0,
+            3 => $consumer->clock = 61.0,
+            4 => $consumer->clock = 121.0,
+            5 => $driver->receiveFailures['warehouse-orders'][] = new RuntimeException('Failure after recovery.'),
+            6 => $consumer->clock = 122.0,
+            7 => $consumer->clock = 126.0,
+            default => throw new RuntimeException("Unexpected wait step [$step]."),
+        };
+    };
+    Event::listen(JobProcessed::class, $consumer->stop(...));
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($recoveryTimes)->toBe([121.0]);
+    expect($receiveStarts)->toBe([0.0, 1.0, 61.0, 121.0, 122.0]);
+});
+
 /** @implements Driver<string> */
 class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
 {
@@ -1575,6 +1675,14 @@ class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
 
     public ?Throwable $reactorFailure = null;
 
+    /** @var (Closure(): void)|null */
+    public ?Closure $onReceive = null;
+
+    /** @var (Closure(): void)|null */
+    public ?Closure $onWait = null;
+
+    public bool $holdNextOperation = false;
+
     /** @var array<string, array{Closure, Closure}> */
     private array $receives = [];
 
@@ -1593,6 +1701,10 @@ class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
         Closure $received,
         Closure $fail,
     ): void {
+        if ($this->onReceive instanceof Closure) {
+            ($this->onReceive)();
+        }
+
         $this->events[] = "receive:$subscription";
         $this->receives[$subscription] = [$received, $fail];
         $this->operations[] = $subscription;
@@ -1645,6 +1757,19 @@ class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
     }
 
     public function waitForConsumerIo(): void
+    {
+        if ($this->onWait instanceof Closure) {
+            ($this->onWait)();
+        }
+
+        if ($this->holdNextOperation) {
+            return;
+        }
+
+        $this->runNextOperation();
+    }
+
+    protected function runNextOperation(): void
     {
         if ($this->reactorFailure instanceof Throwable) {
             throw $this->reactorFailure;
@@ -1769,9 +1894,6 @@ class BatchingRuntimeDriver extends RuntimeDriver implements CanBatchSettlement
     /** @var list<Throwable> */
     public array $batchReleaseFailures = [];
 
-    /** @var (Closure(): void)|null */
-    public ?Closure $onWait = null;
-
     public bool $deliverReceivesTogether = false;
 
     public function settlementBatchSize(): int
@@ -1833,21 +1955,17 @@ class BatchingRuntimeDriver extends RuntimeDriver implements CanBatchSettlement
     }
 
     #[Override]
-    public function waitForConsumerIo(): void
+    protected function runNextOperation(): void
     {
-        if ($this->onWait instanceof Closure) {
-            ($this->onWait)();
-        }
-
         if ($this->deliverReceivesTogether && isset($this->operations[0]) && is_string($this->operations[0])) {
             while (isset($this->operations[0]) && is_string($this->operations[0])) {
-                parent::waitForConsumerIo();
+                parent::runNextOperation();
             }
 
             return;
         }
 
-        parent::waitForConsumerIo();
+        parent::runNextOperation();
     }
 }
 

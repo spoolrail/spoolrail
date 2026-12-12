@@ -5,13 +5,17 @@ declare(strict_types=1);
 use Google\ApiCore\ApiException;
 use Google\Auth\Credentials\ServiceAccountCredentials;
 use Google\Auth\FetchAuthTokenCache;
+use Google\Auth\HttpHandler\Guzzle7HttpHandler;
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\V1\AcknowledgeRequest;
 use Google\Cloud\PubSub\V1\Client\PublisherClient;
 use Google\Cloud\PubSub\V1\Client\SubscriberClient;
 use Google\Cloud\PubSub\V1\PullRequest;
 use Google\Rpc\Code;
+use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\Response;
 use Psr\Http\Message\RequestInterface;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
@@ -486,10 +490,12 @@ test('accepts canonical base-10 integer strings for Pub/Sub numeric settings', f
         'project_id' => 'spoolrail-production',
         'receive_batch_size' => '25',
         'acknowledgment_deadline' => '45',
+        'connection_timeout' => '7',
     ]);
 
     expect($config->receiveBatchSize())->toBe(25);
     expect($config->acknowledgmentDeadline())->toBe(45);
+    expect($config->connectionTimeout())->toBe(7);
 });
 
 test('preserves the underlying cause when parsing or loading explicit credentials fails', function (string $contents, string $message): void {
@@ -532,8 +538,72 @@ test('rejects invalid connection settings', function (array $changes, string $me
     'non-canonical acknowledgment deadline' => [['acknowledgment_deadline' => ' 30 '], 'must be an integer from 10 through 600'],
     'acknowledgment deadline below minimum' => [['acknowledgment_deadline' => 9], 'must be an integer from 10 through 600'],
     'acknowledgment deadline above maximum' => [['acknowledgment_deadline' => 601], 'must be an integer from 10 through 600'],
+    'non-canonical connection timeout' => [['connection_timeout' => ' 3 '], 'must be a positive integer'],
+    'boolean connection timeout' => [['connection_timeout' => true], 'must be a positive integer'],
+    'zero connection timeout' => [['connection_timeout' => 0], 'must be a positive integer'],
     'missing credential file' => [['credentials' => '/missing/spoolrail-pubsub.json'], 'must identify a readable JSON file'],
 ]);
+
+test('configures the Pub/Sub connect timeout on subscriber HTTP requests', function (array $overrides, int $expectedTimeout): void {
+    // --- Arrange ---
+    putenv('PUBSUB_EMULATOR_HOST=pubsub:8085');
+    $capturedOptions = null;
+    $handler = static function (RequestInterface $request, array $options) use (&$capturedOptions): PromiseInterface {
+        $capturedOptions = $options;
+
+        return Create::promiseFor(new Response(200, [], '{}'));
+    };
+    $config = new ConnectionConfig('pubsub', [
+        'project_id' => 'warehouse',
+        ...$overrides,
+    ]);
+    $subscriber = new SubscriberClient($config->subscriberClientOptions($handler));
+
+    // --- Act ---
+    $subscriber->pull(new PullRequest([
+        'subscription' => 'projects/warehouse/subscriptions/orders',
+        'max_messages' => 1,
+    ]));
+
+    // --- Assert ---
+    expect($capturedOptions)->toBeArray();
+    expect($capturedOptions)->toHaveKey('connect_timeout', $expectedTimeout);
+})->with([
+    'default' => [[], 3],
+    'configured' => [['connection_timeout' => 7], 7],
+]);
+
+test('configures the Pub/Sub connect timeout on publish and topology HTTP clients', function (): void {
+    // --- Arrange ---
+    $config = new ConnectionConfig('pubsub', [
+        'project_id' => 'warehouse',
+        'connection_timeout' => 7,
+    ]);
+
+    // --- Act ---
+    $options = $config->clientOptions();
+    $singleAttemptOptions = $config->singleAttemptClientOptions();
+
+    // --- Assert ---
+    foreach ([$options, $singleAttemptOptions] as $resolvedOptions) {
+        $httpHandler = $resolvedOptions['transportConfig']['rest']['httpHandler'] ?? null;
+
+        expect($httpHandler)->toBeArray()->toBeCallable();
+        expect($httpHandler[0] ?? null)->toBeInstanceOf(Guzzle7HttpHandler::class);
+
+        $client = null;
+        for ($reflection = new ReflectionObject($httpHandler[0]); $reflection !== false; $reflection = $reflection->getParentClass()) {
+            if ($reflection->hasProperty('client')) {
+                $client = $reflection->getProperty('client')->getValue($httpHandler[0]);
+
+                break;
+            }
+        }
+
+        expect($client)->toBeInstanceOf(Client::class);
+        expect($client->getConfig('connect_timeout'))->toBe(7);
+    }
+});
 
 /**
  * @param  array<string, mixed>  $credential

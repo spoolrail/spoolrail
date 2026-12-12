@@ -95,6 +95,7 @@ return [
             'exactly_once' => true,
             'receive_batch_size' => 10,
             'acknowledgment_deadline' => 30,
+            'connection_timeout' => 3,
         ],
 
     ],

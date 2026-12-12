@@ -275,6 +275,8 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         }
 
         if (! $channel instanceof AMQPChannel) {
+            $this->completeIdleReceives();
+
             return;
         }
 
@@ -489,6 +491,16 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
         unset($this->pendingReceives[$subscription]);
 
         ($operation['received'])([$this->delivery($message)]);
+    }
+
+    private function completeIdleReceives(): void
+    {
+        $pending = $this->pendingReceives;
+        $this->pendingReceives = [];
+
+        foreach ($pending as $operation) {
+            ($operation['received'])([]);
+        }
     }
 
     private function shiftBufferedMessage(string $subscription): ?AMQPMessage

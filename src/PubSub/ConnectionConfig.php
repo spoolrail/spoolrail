@@ -39,6 +39,7 @@ readonly class ConnectionConfig
         $this->exactlyOnce();
         $this->receiveBatchSize();
         $this->acknowledgmentDeadline();
+        $this->connectionTimeout();
         $this->credentials = $this->resolveCredentials();
     }
 
@@ -97,6 +98,11 @@ readonly class ConnectionConfig
         return $value;
     }
 
+    public function connectionTimeout(): int
+    {
+        return $this->positiveInteger('connection_timeout', 3);
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -114,6 +120,7 @@ readonly class ConnectionConfig
             'projectId' => $this->projectId(),
             ...$options,
             'emulatorHost' => $options['hasEmulator'] ? $options['apiEndpoint'] : null,
+            'transportConfig' => $this->restTransportConfig(),
         ];
     }
 
@@ -134,17 +141,30 @@ readonly class ConnectionConfig
      */
     public function subscriberClientOptions(callable $httpHandler): array
     {
-        $client = new Client([
-            'handler' => HandlerStack::create($httpHandler),
-        ]);
-
         return [
             ...$this->transportOptions(),
             'disableRetries' => true,
-            'transportConfig' => [
-                'rest' => [
-                    'httpHandler' => [new Guzzle7HttpHandler($client), 'async'],
-                ],
+            'transportConfig' => $this->restTransportConfig($httpHandler),
+        ];
+    }
+
+    /**
+     * @param  (callable(RequestInterface, array<array-key, mixed>): PromiseInterface)|null  $httpHandler
+     * @return array{rest: array{httpHandler: array{0: Guzzle7HttpHandler, 1: 'async'}}}
+     */
+    private function restTransportConfig(?callable $httpHandler = null): array
+    {
+        $options = [
+            'connect_timeout' => $this->connectionTimeout(),
+        ];
+
+        if ($httpHandler !== null) {
+            $options['handler'] = HandlerStack::create($httpHandler);
+        }
+
+        return [
+            'rest' => [
+                'httpHandler' => [new Guzzle7HttpHandler(new Client($options)), 'async'],
             ],
         ];
     }
@@ -265,6 +285,17 @@ readonly class ConnectionConfig
 
         if (! is_bool($value)) {
             $this->reject($key, 'must be a boolean');
+        }
+
+        return $value;
+    }
+
+    private function positiveInteger(string $key, int $default): int
+    {
+        $value = ConfigValue::parseInt($this->config[$key] ?? $default);
+
+        if ($value === null || $value < 1) {
+            $this->reject($key, 'must be a positive integer');
         }
 
         return $value;

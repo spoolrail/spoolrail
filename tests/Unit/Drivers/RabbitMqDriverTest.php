@@ -1088,6 +1088,59 @@ test('closes both publisher and consumer connections when both were opened', fun
     $driver->close();
 });
 
+test('completes pending receives as empty on an idle wait without re-subscribing', function (): void {
+    // --- Arrange ---
+    $callback = null;
+    $channel = Mockery::mock(AMQPChannel::class);
+    $native = Mockery::mock(ConsumerConnection::class);
+    $connector = Mockery::mock(Connector::class);
+    $connector->expects('connectConsumer')->once()->andReturn($native);
+    $native->expects('channel')->once()->andReturn($channel);
+    $native->allows('getReadTimeout')->andReturn(120.0);
+    $native->expects('waitForAnyChannel')->twice()->andReturn(null, $channel);
+    $native->expects('close')->once();
+
+    $channel->expects('basic_qos')->once()->with(0, 10, false);
+    $channel->expects('basic_consume')
+        ->once()
+        ->andReturnUsing(function (string $queue, mixed ...$arguments) use (&$callback): string {
+            $callback = $arguments[5];
+
+            return $queue;
+        });
+    $channel->expects('wait')
+        ->once()
+        ->with(null, false, 120.0)
+        ->andReturnUsing(function () use (&$callback, $channel): void {
+            assert($callback instanceof Closure);
+            $message = new AMQPMessage(rabbitMqMessageBody('after-idle'));
+            $message->setChannel($channel);
+            $message->setDeliveryInfo(1, false, 'orders', '');
+            $callback($message);
+        });
+
+    $driver = rabbitMqDriver($connector);
+    $batches = [];
+
+    // --- Act ---
+    $driver->receive('order-imports', function (array $deliveries) use (&$batches): void {
+        $batches[] = $deliveries;
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    $driver->receive('order-imports', function (array $deliveries) use (&$batches): void {
+        $batches[] = $deliveries;
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+    $driver->close();
+
+    // --- Assert ---
+    expect($batches)->toHaveCount(2);
+    expect($batches[0])->toBe([]);
+    expect($batches[1])->toHaveCount(1);
+    expect($batches[1][0]->body)->toContain('after-idle');
+});
+
 function rabbitMqDriver(
     Connector $connector,
     int $publisherConfirmTimeout = 60,

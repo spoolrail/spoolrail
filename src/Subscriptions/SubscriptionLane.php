@@ -54,19 +54,21 @@ class SubscriptionLane
             && $this->recovery->mayRetry($now);
     }
 
-    public function receiveStarted(float $now): void
+    public function receiveStarted(): void
     {
         $this->receiving = true;
         $this->lastReceiveWasEmpty = false;
-        $this->recovery->recordStart($now);
     }
 
     /** @param  list<Delivery<mixed>>  $deliveries */
-    public function received(array $deliveries): void
+    public function received(array $deliveries, float $now): bool
     {
         $this->receiving = false;
         $this->lastReceiveWasEmpty = $deliveries === [];
+        $this->recovery->recordStart($now);
         array_push($this->buffer, ...$deliveries);
+
+        return $this->recovery->resetWhenStable($now);
     }
 
     public function receiveFailed(float $now): void
@@ -248,11 +250,6 @@ class SubscriptionLane
             || $this->acknowledging
             || $this->releases !== []
             || $this->releasing;
-    }
-
-    public function resetBackoffWhenStable(float $now): bool
-    {
-        return $this->recovery->resetWhenStable($now);
     }
 
     private function fail(float $now): void

@@ -59,7 +59,6 @@ class SubscriptionConsumer
         try {
             for (; ;) {
                 $now = $this->now();
-                $this->logRecoveries($lanes, $now);
                 $this->startReceives($driver, $lanes, $now);
                 $handoffAttempted = $this->handoffOne(
                     $driver,
@@ -165,7 +164,7 @@ class SubscriptionConsumer
                 continue;
             }
 
-            $lane->receiveStarted($now);
+            $lane->receiveStarted();
             $driver->receive(
                 $lane->subscription->name(),
                 function (array $deliveries) use ($lane): void {
@@ -187,8 +186,12 @@ class SubscriptionConsumer
     ): void {
         if ($this->stopping) {
             $lane->receivedAfterShutdown($deliveries);
-        } else {
-            $lane->received($deliveries);
+
+            return;
+        }
+
+        if ($lane->received($deliveries, $this->now())) {
+            $this->logRecovery($lane->subscription->name());
         }
     }
 
@@ -197,7 +200,7 @@ class SubscriptionConsumer
         Throwable $exception,
     ): void {
         if ($this->stopping) {
-            $lane->received([]);
+            $lane->receivedAfterShutdown([]);
 
             return;
         }
@@ -531,16 +534,6 @@ class SubscriptionConsumer
             Log::notice('Spoolrail subscription recovered.', ['subscription' => $subscription]);
         } catch (Throwable) {
             // Recovery reporting must not interrupt consumption.
-        }
-    }
-
-    /** @param  list<SubscriptionLane>  $lanes */
-    private function logRecoveries(array $lanes, float $now): void
-    {
-        foreach ($lanes as $lane) {
-            if ($lane->resetBackoffWhenStable($now)) {
-                $this->logRecovery($lane->subscription->name());
-            }
         }
     }
 
