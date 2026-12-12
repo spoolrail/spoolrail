@@ -48,6 +48,8 @@ Structure tests with meaningful setup, action, and verification work in explicit
 
 Prefer explicit assertions that keep each subject and expectation easy to identify. Chain only closely related expectations when doing so makes the test easier to read.
 
+In Artisan tests, do not chain `expectsOutputToContain()` calls on the same line or with overlapping substrings. Assert on captured output when checking multiple fragments or order.
+
 ## Execution
 
 Before running tests, ensure Docker services are up (`docker compose up -d --wait`). Do not narrow test scope just to avoid Docker-backed suites.
