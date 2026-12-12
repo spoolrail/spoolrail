@@ -27,7 +27,6 @@ use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
-use Spoolrail\Spoolrail\Subscriptions\KeepsReceiveOpen;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionConsumer;
 use Spoolrail\Spoolrail\Tests\Concerns\RecordsConsumerFailures;
 use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
@@ -1680,49 +1679,6 @@ test('logs recovery and resets backoff after sixty seconds of completed empty po
         ->once();
 });
 
-test('logs recovery and resets backoff for a quiet persistent-receive driver after sixty seconds', function (): void {
-    // --- Arrange ---
-    Log::spy();
-    $driver = new PersistentRuntimeDriver;
-    $driver->receiveFailures['warehouse-orders'] = [
-        new RuntimeException('Initial failure.'),
-    ];
-    registerRuntimeDriver($driver);
-    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
-        ->onConnection('runtime');
-
-    $consumer = app(ClockedSubscriptionConsumer::class);
-    $consumer->clock = 0.0;
-    $receiveStarts = [];
-    $step = 0;
-    $driver->onReceive = static function () use ($consumer, &$receiveStarts): void {
-        $receiveStarts[] = $consumer->clock;
-    };
-    $driver->onWait = static function () use ($driver, $consumer, &$step): void {
-        $step++;
-
-        match ($step) {
-            1 => $consumer->clock = 1.0,
-            2 => $consumer->clock = 60.9,
-            3 => $consumer->clock = 61.0,
-            4 => $driver->failPending('warehouse-orders', new RuntimeException('Failure after quiet recovery.')),
-            5 => $consumer->clock = 62.0,
-            6 => $driver->deliverPending('warehouse-orders', [runtimeDelivery('warehouse-done')]),
-            default => null,
-        };
-    };
-    Event::listen(JobProcessed::class, $consumer->stop(...));
-
-    // --- Act ---
-    $consumer->consume(['warehouse-orders']);
-
-    // --- Assert ---
-    expect($receiveStarts)->toBe([0.0, 1.0, 62.0]);
-    Log::shouldHaveReceived('notice')
-        ->with('Spoolrail subscription recovered.', ['subscription' => 'warehouse-orders'])
-        ->once();
-});
-
 /** @implements Driver<string> */
 class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
 {
@@ -2091,78 +2047,6 @@ class HungReceiveRuntimeDriver extends RuntimeDriver
         }
 
         parent::waitForConsumerIo();
-    }
-}
-
-class PersistentRuntimeDriver extends RuntimeDriver implements KeepsReceiveOpen
-{
-    /** @var (Closure(): void)|null */
-    public ?Closure $onReceive = null;
-
-    /** @var (Closure(): void)|null */
-    public ?Closure $onWait = null;
-
-    /** @var array<string, array{Closure, Closure}> */
-    private array $registeredReceives = [];
-
-    #[Override]
-    public function receive(
-        string $subscription,
-        Closure $received,
-        Closure $fail,
-    ): void {
-        if ($this->onReceive instanceof Closure) {
-            ($this->onReceive)();
-        }
-
-        $this->events[] = "receive:$subscription";
-        $failures = $this->receiveFailures[$subscription] ?? [];
-
-        if (($exception = array_shift($failures)) instanceof Throwable) {
-            $this->receiveFailures[$subscription] = $failures;
-            $fail($exception);
-
-            return;
-        }
-
-        $this->registeredReceives[$subscription] = [$received, $fail];
-    }
-
-    /** @param  list<Delivery<string>>  $deliveries */
-    public function deliverPending(string $subscription, array $deliveries): void
-    {
-        if (! isset($this->registeredReceives[$subscription])) {
-            return;
-        }
-
-        [$received] = $this->registeredReceives[$subscription];
-        unset($this->registeredReceives[$subscription]);
-        $received($deliveries);
-    }
-
-    public function failPending(string $subscription, Throwable $exception): void
-    {
-        if (! isset($this->registeredReceives[$subscription])) {
-            return;
-        }
-
-        [, $fail] = $this->registeredReceives[$subscription];
-        unset($this->registeredReceives[$subscription]);
-        $fail($exception);
-    }
-
-    #[Override]
-    public function waitForConsumerIo(): void
-    {
-        if ($this->onWait instanceof Closure) {
-            ($this->onWait)();
-        }
-
-        $operation = array_shift($this->operations);
-
-        if ($operation instanceof Closure) {
-            $operation();
-        }
     }
 }
 

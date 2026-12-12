@@ -34,8 +34,6 @@ class SubscriptionLane
 
     private bool $receiving = false;
 
-    private bool $receiveConfirmed = false;
-
     private bool $releasing = false;
 
     private bool $lastReceiveWasEmpty = false;
@@ -56,42 +54,26 @@ class SubscriptionLane
             && $this->recovery->mayRetry($now);
     }
 
-    public function isReceiving(): bool
-    {
-        return $this->receiving;
-    }
-
     public function receiveStarted(): void
     {
         $this->receiving = true;
-        $this->receiveConfirmed = false;
         $this->lastReceiveWasEmpty = false;
     }
 
-    public function receiveConfirmed(float $now): void
-    {
-        if (! $this->receiving) {
-            return;
-        }
-
-        $this->receiveConfirmed = true;
-        $this->recovery->recordStart($now);
-    }
-
     /** @param  list<Delivery<mixed>>  $deliveries */
-    public function received(array $deliveries, float $now): void
+    public function received(array $deliveries, float $now): bool
     {
         $this->receiving = false;
-        $this->receiveConfirmed = false;
         $this->lastReceiveWasEmpty = $deliveries === [];
         $this->recovery->recordStart($now);
         array_push($this->buffer, ...$deliveries);
+
+        return $this->recovery->resetWhenStable($now);
     }
 
     public function receiveFailed(float $now): void
     {
         $this->receiving = false;
-        $this->receiveConfirmed = false;
         $this->fail($now);
     }
 
@@ -218,7 +200,6 @@ class SubscriptionLane
     public function receivedAfterShutdown(array $deliveries): void
     {
         $this->receiving = false;
-        $this->receiveConfirmed = false;
         array_push($this->releases, ...$deliveries);
     }
 
@@ -269,15 +250,6 @@ class SubscriptionLane
             || $this->acknowledging
             || $this->releases !== []
             || $this->releasing;
-    }
-
-    public function resetBackoffWhenStable(float $now): bool
-    {
-        if ($this->receiving && ! $this->receiveConfirmed) {
-            return false;
-        }
-
-        return $this->recovery->resetWhenStable($now);
     }
 
     private function fail(float $now): void
