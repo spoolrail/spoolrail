@@ -19,7 +19,7 @@ function rabbitMqTopology(array $responses = []): array
 {
     $responses = array_replace([
         'GET overview' => [['rabbitmq_version' => '4.3.2'], 200],
-        'GET vhosts/%2F' => [['default_queue_type' => 'classic'], 200],
+        'GET vhosts' => [[['name' => '/', 'default_queue_type' => 'classic']], 200],
         'GET policies/%2F' => [[], 200],
         'GET operator-policies/%2F' => [[], 200],
     ], $responses);
@@ -88,7 +88,7 @@ function compatibleQuorumTopologyResponses(array $arguments = []): array
 test('rejects a stream default queue type before planning creation', function (): void {
     // --- Arrange ---
     [$topology, $http] = rabbitMqTopology([
-        'GET vhosts/%2F' => [['default_queue_type' => 'stream'], 200],
+        'GET vhosts' => [[['name' => '/', 'default_queue_type' => 'stream']], 200],
     ]);
 
     // --- Act ---
@@ -105,7 +105,7 @@ test('rejects a stream default queue type before planning creation', function ()
 test('accepts compatible existing topology when the virtual host defaults new queues to streams', function (): void {
     // --- Arrange ---
     [$topology, $http] = rabbitMqTopology([
-        'GET vhosts/%2F' => [['default_queue_type' => 'stream'], 200],
+        'GET vhosts' => [[['name' => '/', 'default_queue_type' => 'stream']], 200],
         'GET exchanges/%2F/orders' => [[
             'type' => 'fanout',
             'durable' => true,
@@ -482,7 +482,7 @@ test('rejects a finite delivery limit from any combined source', function (
 test('rejects a finite regular policy before creating a missing quorum queue', function (): void {
     // --- Arrange ---
     [$topology, $http] = rabbitMqTopology([
-        'GET vhosts/%2F' => [['default_queue_type' => 'quorum'], 200],
+        'GET vhosts' => [[['name' => '/', 'default_queue_type' => 'quorum']], 200],
         'GET policies/%2F' => [[
             [
                 'name' => 'finite',
