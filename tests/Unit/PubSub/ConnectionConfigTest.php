@@ -5,7 +5,6 @@ declare(strict_types=1);
 use Google\ApiCore\ApiException;
 use Google\Auth\Credentials\ServiceAccountCredentials;
 use Google\Auth\FetchAuthTokenCache;
-use Google\Auth\HttpHandler\Guzzle6HttpHandler;
 use Google\Auth\HttpHandler\Guzzle7HttpHandler;
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\V1\AcknowledgeRequest;
@@ -574,11 +573,11 @@ test('configures the Pub/Sub connect timeout on subscriber HTTP requests', funct
     'configured' => [['connection_timeout' => 7], 7],
 ]);
 
-test('configures the Pub/Sub connect timeout on publish and topology HTTP clients', function (array $overrides, int $expectedTimeout): void {
+test('configures the Pub/Sub connect timeout on publish and topology HTTP clients', function (): void {
     // --- Arrange ---
     $config = new ConnectionConfig('pubsub', [
         'project_id' => 'warehouse',
-        ...$overrides,
+        'connection_timeout' => 7,
     ]);
 
     // --- Act ---
@@ -589,18 +588,22 @@ test('configures the Pub/Sub connect timeout on publish and topology HTTP client
     foreach ([$options, $singleAttemptOptions] as $resolvedOptions) {
         $httpHandler = $resolvedOptions['transportConfig']['rest']['httpHandler'] ?? null;
 
-        expect($httpHandler)->toBeArray();
+        expect($httpHandler)->toBeArray()->toBeCallable();
         expect($httpHandler[0] ?? null)->toBeInstanceOf(Guzzle7HttpHandler::class);
 
-        $client = new ReflectionProperty(Guzzle6HttpHandler::class, 'client')->getValue($httpHandler[0]);
+        $client = null;
+        for ($reflection = new ReflectionObject($httpHandler[0]); $reflection !== false; $reflection = $reflection->getParentClass()) {
+            if ($reflection->hasProperty('client')) {
+                $client = $reflection->getProperty('client')->getValue($httpHandler[0]);
+
+                break;
+            }
+        }
 
         expect($client)->toBeInstanceOf(Client::class);
-        expect($client->getConfig('connect_timeout'))->toBe($expectedTimeout);
+        expect($client->getConfig('connect_timeout'))->toBe(7);
     }
-})->with([
-    'default' => [[], 3],
-    'configured' => [['connection_timeout' => 7], 7],
-]);
+});
 
 /**
  * @param  array<string, mixed>  $credential

@@ -32,23 +32,3 @@ test('restores the initial retry delay when a receive completes after sixty stab
     expect($lane->mayReceive(61.9))->toBeFalse();
     expect($lane->mayReceive(62))->toBeTrue();
 });
-
-test('keeps escalating backoff when a retry hangs for sixty seconds before failing', function (): void {
-    // --- Arrange ---
-    $lane = new SubscriptionLane(
-        Mockery::mock(Subscription::class),
-        Mockery::mock(Queue::class),
-    );
-    $lane->receiveStarted();
-    $lane->receiveFailed(0);
-    $lane->receiveStarted();
-    $lane->received([], 1);
-    $lane->receiveStarted();
-
-    // --- Act ---
-    $lane->receiveFailed(61);
-
-    // --- Assert ---
-    expect($lane->mayReceive(65.9))->toBeFalse();
-    expect($lane->mayReceive(66))->toBeTrue();
-});

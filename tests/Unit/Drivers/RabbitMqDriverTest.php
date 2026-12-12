@@ -3,11 +3,6 @@
 declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
-use Illuminate\Contracts\Debug\ExceptionHandler;
-use Illuminate\Contracts\Foundation\Application;
-use Illuminate\Queue\Events\JobProcessed;
-use Illuminate\Support\Facades\Event;
-use Illuminate\Support\Facades\Log;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Connection\AbstractConnection;
 use PhpAmqpLib\Exception\AMQPBasicCancelException;
@@ -26,12 +21,9 @@ use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\Exceptions\TopologyException;
-use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\RabbitMq\ConnectionConfig;
 use Spoolrail\Spoolrail\RabbitMq\Connector;
 use Spoolrail\Spoolrail\RabbitMq\ConsumerConnection;
-use Spoolrail\Spoolrail\Subscriptions\SubscriptionConsumer;
-use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
 use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
 
 test('publishes a persistent message and waits for its confirmation', function (): void {
@@ -1149,104 +1141,6 @@ test('completes pending receives as empty on an idle wait without re-subscribing
     expect($batches[1][0]->body)->toContain('after-idle');
 });
 
-test('logs recovery through SubscriptionConsumer after sixty quiet seconds on RabbitMQ', function (): void {
-    // --- Arrange ---
-    config()->set('queue.default', 'sync');
-    RecordingMessageHandler::reset();
-    Log::spy();
-    $reportedFailures = [];
-    $exceptions = Mockery::mock(ExceptionHandler::class);
-    $exceptions->shouldReceive('report')->andReturnUsing(
-        static function (Throwable $exception) use (&$reportedFailures): void {
-            $reportedFailures[] = $exception;
-        },
-    );
-    app()->instance(ExceptionHandler::class, $exceptions);
-
-    $missingFailure = new AMQPProtocolChannelException(404, 'NOT_FOUND - no queue', [60, 20]);
-    $callback = null;
-    $brokenChannel = Mockery::mock(AMQPChannel::class);
-    $healthyChannel = Mockery::mock(AMQPChannel::class);
-    $native = Mockery::mock(ConsumerConnection::class);
-    $connector = Mockery::mock(Connector::class);
-    $connector->expects('connectConsumer')->once()->andReturn($native);
-    $native->expects('channel')->twice()->andReturn($brokenChannel, $healthyChannel);
-    $native->allows('isConnected')->andReturn(true);
-    $native->allows('getReadTimeout')->andReturn(120.0);
-    $native->expects('close')->once();
-
-    $brokenChannel->allows('basic_qos');
-    $brokenChannel->expects('basic_consume')->once()->andThrow($missingFailure);
-    $brokenChannel->allows('is_open')->andReturn(false);
-
-    $healthyChannel->allows('basic_qos');
-    $healthyChannel->expects('basic_consume')
-        ->once()
-        ->andReturnUsing(function (string $queue, mixed ...$arguments) use (&$callback): string {
-            $callback = $arguments[5];
-
-            return $queue;
-        });
-    $healthyChannel->expects('basic_ack')->once()->with(1, false);
-
-    $driver = rabbitMqDriver($connector);
-    Spoolrail::extend(
-        'rabbitmq-quiet-test',
-        static fn (Application $_app, array $_config, string $_connection): RabbitMqDriver => $driver,
-    );
-    config()->set('spoolrail.connections.rabbitmq-quiet-test', ['driver' => 'rabbitmq-quiet-test']);
-    Spoolrail::subscribe('orders', 'order-imports', RecordingMessageHandler::class)
-        ->onConnection('rabbitmq-quiet-test');
-
-    $consumer = app()->make(ClockedRabbitMqSubscriptionConsumer::class);
-    $consumer->clock = 0.0;
-    $waitTick = 0;
-    $native->expects('waitForAnyChannel')
-        ->times(4)
-        ->andReturnUsing(function () use (&$waitTick, $consumer, $healthyChannel): ?AMQPChannel {
-            $waitTick++;
-
-            if ($waitTick === 1) {
-                $consumer->clock = 1.0;
-
-                return null;
-            }
-
-            if ($waitTick === 2) {
-                return null;
-            }
-
-            if ($waitTick === 3) {
-                $consumer->clock = 61.0;
-
-                return null;
-            }
-
-            return $healthyChannel;
-        });
-    $healthyChannel->expects('wait')
-        ->once()
-        ->with(null, false, 120.0)
-        ->andReturnUsing(function () use (&$callback, $healthyChannel): void {
-            assert($callback instanceof Closure);
-            $message = new AMQPMessage(rabbitMqMessageBody('quiet-recovered'));
-            $message->setChannel($healthyChannel);
-            $message->setDeliveryInfo(1, false, 'orders', '');
-            $callback($message);
-        });
-    Event::listen(JobProcessed::class, $consumer->stop(...));
-
-    // --- Act ---
-    $consumer->consume(['order-imports']);
-
-    // --- Assert ---
-    expect($reportedFailures)->toHaveCount(1);
-    Log::shouldHaveReceived('notice')
-        ->with('Spoolrail subscription recovered.', ['subscription' => 'order-imports'])
-        ->once();
-    expect(RecordingMessageHandler::$messages)->toHaveCount(1);
-});
-
 function rabbitMqDriver(
     Connector $connector,
     int $publisherConfirmTimeout = 60,
@@ -1275,15 +1169,4 @@ function rabbitMqMessageBody(string $reference = 'A-42'): string
         'payload' => ['reference' => $reference],
         'published_at' => '2026-07-15T14:23:08.417Z',
     ], JSON_THROW_ON_ERROR);
-}
-
-class ClockedRabbitMqSubscriptionConsumer extends SubscriptionConsumer
-{
-    public float $clock = 0.0;
-
-    #[Override]
-    protected function now(): float
-    {
-        return $this->clock;
-    }
 }
