@@ -61,13 +61,6 @@ class TopologyException extends RuntimeException implements SpoolrailException
         return new self("Spoolrail connection [$connectionName] does not provide package-managed topology.");
     }
 
-    public static function cannotPruneWithoutDeclaredSubscriptions(string $connectionName): self
-    {
-        return new self(
-            "Spoolrail connection [$connectionName] has no declared subscriptions, so pruning its current ownership prefix was refused. Load the expected subscription declarations, or use [--retired-prefix] to delete a former prefix completely.",
-        );
-    }
-
     public static function topicNotFound(string $transport, string $topic): self
     {
         return new self("$transport topic [$topic] does not exist.");
