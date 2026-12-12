@@ -121,6 +121,8 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         $subscriptionPath = $this->subscriptionPath($subscription);
 
         try {
+            // Production Pub/Sub ends empty REST pulls with 200 OK well before the SDK's 60s timeout
+            // (unlike the local emulator), so timeouts signal real failures and stay on $fail.
             $promise = $this->subscriber->pullAsync($this->pullRequest($subscriptionPath));
         } catch (Throwable $exception) {
             $fail($exception);
