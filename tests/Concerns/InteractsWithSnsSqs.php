@@ -104,6 +104,16 @@ trait InteractsWithSnsSqs
         ])->get('QueueUrl');
     }
 
+    protected function deleteSqsQueue(
+        string $subscription,
+        bool $fifo = true,
+        ?string $ownershipPrefix = null,
+    ): void {
+        $this->sqs->deleteQueue([
+            'QueueUrl' => $this->sqsQueueUrl($subscription, $fifo, $ownershipPrefix),
+        ]);
+    }
+
     protected function sqsQueueExists(
         string $subscription,
         bool $fifo = true,
