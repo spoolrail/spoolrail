@@ -3,10 +3,8 @@
 declare(strict_types=1);
 
 use Illuminate\Console\Command;
-use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\Artisan;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
-use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\Topology\PlanSubscriptionPruning;
 use Spoolrail\Spoolrail\Topology\SubscriptionPruningPlan;
 use Symfony\Component\Console\Output\BufferedOutput;
@@ -38,36 +36,7 @@ test('rejects a connection without package-managed topology', function (): void 
     expect($exitCode)->toBe(Command::FAILURE);
 });
 
-test('refuses to prune the current prefix when the connection has no declared subscriptions without reporting', function (): void {
-    // --- Arrange ---
-    $planner = Mockery::mock(PlanSubscriptionPruning::class);
-    $planner->expects('__invoke')
-        ->once()
-        ->with('managed', null)
-        ->andThrow(new TopologyException(
-            'Spoolrail connection [managed] has no declared subscriptions, so pruning its current ownership prefix was refused. Load the expected subscription declarations, or use [--retired-prefix] to delete a former prefix completely.',
-        ));
-    app()->instance(PlanSubscriptionPruning::class, $planner);
-
-    $exceptions = Mockery::mock(ExceptionHandler::class);
-    $exceptions->shouldNotReceive('report');
-    app()->instance(ExceptionHandler::class, $exceptions);
-
-    // --- Act ---
-    $exitCode = $this->artisan('spoolrail:prune-subscriptions', [
-        '--connection' => 'managed',
-        '--force' => true,
-    ])
-        ->expectsOutputToContain(
-            'Spoolrail connection [managed] has no declared subscriptions, so pruning its current ownership prefix was refused. Load the expected subscription declarations, or use [--retired-prefix] to delete a former prefix completely.',
-        )
-        ->run();
-
-    // --- Assert ---
-    expect($exitCode)->toBe(Command::FAILURE);
-});
-
-test('succeeds without confirmation when the pruning plan is empty', function (): void {
+test('succeeds without confirmation or missing-declarations warning when the pruning plan is empty', function (): void {
     // --- Arrange ---
     $topology = Mockery::mock(CanManageTopology::class);
     $topology->shouldNotReceive('deleteSubscription');
@@ -76,18 +45,212 @@ test('succeeds without confirmation when the pruning plan is empty', function ()
     $planner->expects('__invoke')
         ->once()
         ->with('managed', null)
-        ->andReturn(new SubscriptionPruningPlan($topology, 'current-app', []));
+        ->andReturn(new SubscriptionPruningPlan(
+            $topology,
+            'current-app',
+            [],
+            hasDeclaredSubscriptions: false,
+            hasProtectedSubscriptions: false,
+        ));
+    app()->instance(PlanSubscriptionPruning::class, $planner);
+    $output = new BufferedOutput;
+
+    // --- Act ---
+    $exitCode = Artisan::call('spoolrail:prune-subscriptions', [
+        '--connection' => 'managed',
+    ], $output);
+
+    // --- Assert ---
+    $rendered = $output->fetch();
+
+    expect($exitCode)->toBe(Command::SUCCESS);
+    expect($rendered)->toContain('No undeclared subscription resources were found.');
+    expect($rendered)->not->toContain('No declared subscriptions protect connection');
+    expect($rendered)->not->toContain('has no declared subscriptions');
+});
+
+test('warns before deleting every owned subscription when no declared subscriptions protect the connection', function (): void {
+    // --- Arrange ---
+    $topology = Mockery::mock(CanManageTopology::class);
+    $topology->expects('deleteSubscription')->once()->with('current-app--old-orders');
+
+    $planner = Mockery::mock(PlanSubscriptionPruning::class);
+    $planner->expects('__invoke')
+        ->once()
+        ->with('managed', null)
+        ->andReturn(new SubscriptionPruningPlan(
+            $topology,
+            'current-app',
+            ['current-app--old-orders'],
+            hasDeclaredSubscriptions: false,
+            hasProtectedSubscriptions: false,
+        ));
     app()->instance(PlanSubscriptionPruning::class, $planner);
 
     // --- Act ---
     $exitCode = $this->artisan('spoolrail:prune-subscriptions', [
         '--connection' => 'managed',
     ])
-        ->expectsOutputToContain('No undeclared subscription resources were found.')
+        ->expectsOutputToContain(
+            'No declared subscriptions protect connection [managed]. Pruning will delete every application-owned subscription resource found on it.',
+        )
+        ->expectsOutputToContain(
+            'Pruning will permanently delete 1 subscription resource and discard any messages waiting for delivery.',
+        )
+        ->expectsOutputToContain('[current-app--old-orders]')
+        ->expectsConfirmation('Delete the displayed subscription resources?', 'yes')
+        ->expectsOutputToContain('Deleted subscription resource [current-app--old-orders].')
         ->run();
 
     // --- Assert ---
     expect($exitCode)->toBe(Command::SUCCESS);
+});
+
+test('prints the unprotected warning above the deletion plan when forced with no protected subscriptions', function (): void {
+    // --- Arrange ---
+    $topology = Mockery::mock(CanManageTopology::class);
+    $topology->expects('deleteSubscription')->once()->with('current-app--old-orders');
+
+    $planner = Mockery::mock(PlanSubscriptionPruning::class);
+    $planner->expects('__invoke')
+        ->once()
+        ->with('managed', null)
+        ->andReturn(new SubscriptionPruningPlan(
+            $topology,
+            'current-app',
+            ['current-app--old-orders'],
+            hasDeclaredSubscriptions: false,
+            hasProtectedSubscriptions: false,
+        ));
+    app()->instance(PlanSubscriptionPruning::class, $planner);
+    $output = new BufferedOutput;
+
+    // --- Act ---
+    $exitCode = Artisan::call('spoolrail:prune-subscriptions', [
+        '--connection' => 'managed',
+        '--force' => true,
+    ], $output);
+
+    // --- Assert ---
+    $rendered = $output->fetch();
+    $unprotectedWarning = 'No declared subscriptions protect connection [managed]. Pruning will delete every application-owned subscription resource found on it.';
+    $deletionSummary = 'Pruning will permanently delete 1 subscription resource and discard any messages waiting for delivery.';
+
+    expect($exitCode)->toBe(Command::SUCCESS);
+    expect($rendered)->toContain($unprotectedWarning);
+    expect($rendered)->toContain($deletionSummary);
+    expect(strpos($rendered, $unprotectedWarning))->toBeLessThan(strpos($rendered, $deletionSummary));
+    expect($rendered)->toContain('[current-app--old-orders]');
+    expect($rendered)->toContain('Deleted subscription resource [current-app--old-orders].');
+});
+
+test('warns before interactive confirmation when the connection has no declared subscriptions while sibling same-driver subscriptions remain protected', function (): void {
+    // --- Arrange ---
+    $topology = Mockery::mock(CanManageTopology::class);
+    $topology->expects('deleteSubscription')->once()->with('current-app--old-fifo.fifo');
+
+    $planner = Mockery::mock(PlanSubscriptionPruning::class);
+    $planner->expects('__invoke')
+        ->once()
+        ->with('snssqs', null)
+        ->andReturn(new SubscriptionPruningPlan(
+            $topology,
+            'current-app',
+            ['current-app--old-fifo.fifo'],
+            hasDeclaredSubscriptions: false,
+            hasProtectedSubscriptions: true,
+        ));
+    app()->instance(PlanSubscriptionPruning::class, $planner);
+
+    // --- Act ---
+    $exitCode = $this->artisan('spoolrail:prune-subscriptions', [
+        '--connection' => 'snssqs',
+    ])
+        ->expectsOutputToContain(
+            'Connection [snssqs] has no declared subscriptions. Declared subscriptions on sibling connections using the same driver remain protected.',
+        )
+        ->expectsOutputToContain(
+            'Pruning will permanently delete 1 subscription resource and discard any messages waiting for delivery.',
+        )
+        ->expectsConfirmation('Delete the displayed subscription resources?', 'yes')
+        ->expectsOutputToContain('Deleted subscription resource [current-app--old-fifo.fifo].')
+        ->run();
+
+    // --- Assert ---
+    expect($exitCode)->toBe(Command::SUCCESS);
+});
+
+test('warns when the connection has no declared subscriptions while sibling same-driver subscriptions remain protected', function (): void {
+    // --- Arrange ---
+    $topology = Mockery::mock(CanManageTopology::class);
+    $topology->expects('deleteSubscription')->once()->with('current-app--old-fifo.fifo');
+
+    $planner = Mockery::mock(PlanSubscriptionPruning::class);
+    $planner->expects('__invoke')
+        ->once()
+        ->with('snssqs', null)
+        ->andReturn(new SubscriptionPruningPlan(
+            $topology,
+            'current-app',
+            ['current-app--old-fifo.fifo'],
+            hasDeclaredSubscriptions: false,
+            hasProtectedSubscriptions: true,
+        ));
+    app()->instance(PlanSubscriptionPruning::class, $planner);
+    $output = new BufferedOutput;
+
+    // --- Act ---
+    $exitCode = Artisan::call('spoolrail:prune-subscriptions', [
+        '--connection' => 'snssqs',
+        '--force' => true,
+    ], $output);
+
+    // --- Assert ---
+    $rendered = $output->fetch();
+    $connectionWarning = 'Connection [snssqs] has no declared subscriptions. Declared subscriptions on sibling connections using the same driver remain protected.';
+    $deletionSummary = 'Pruning will permanently delete 1 subscription resource and discard any messages waiting for delivery.';
+
+    expect($exitCode)->toBe(Command::SUCCESS);
+    expect($rendered)->toContain($connectionWarning);
+    expect($rendered)->not->toContain('delete every application-owned subscription resource');
+    expect($rendered)->toContain($deletionSummary);
+    expect(strpos($rendered, $connectionWarning))->toBeLessThan(strpos($rendered, $deletionSummary));
+    expect($rendered)->toContain('Deleted subscription resource [current-app--old-fifo.fifo].');
+});
+
+test('does not print a missing-declarations warning when pruning a retired prefix', function (): void {
+    // --- Arrange ---
+    $topology = Mockery::mock(CanManageTopology::class);
+    $topology->expects('deleteSubscription')->once()->with('legacy--old-orders');
+
+    $planner = Mockery::mock(PlanSubscriptionPruning::class);
+    $planner->expects('__invoke')
+        ->once()
+        ->with('managed', 'legacy')
+        ->andReturn(new SubscriptionPruningPlan(
+            $topology,
+            'legacy',
+            ['legacy--old-orders'],
+            hasDeclaredSubscriptions: false,
+            hasProtectedSubscriptions: false,
+        ));
+    app()->instance(PlanSubscriptionPruning::class, $planner);
+    $output = new BufferedOutput;
+
+    // --- Act ---
+    $exitCode = Artisan::call('spoolrail:prune-subscriptions', [
+        '--connection' => 'managed',
+        '--retired-prefix' => 'legacy',
+        '--force' => true,
+    ], $output);
+
+    // --- Assert ---
+    $rendered = $output->fetch();
+
+    expect($exitCode)->toBe(Command::SUCCESS);
+    expect($rendered)->not->toContain('No declared subscriptions protect connection');
+    expect($rendered)->not->toContain('has no declared subscriptions');
+    expect($rendered)->toContain('Deleted subscription resource [legacy--old-orders].');
 });
 
 test('shows the pruning plan and leaves it untouched when confirmation is declined', function (): void {

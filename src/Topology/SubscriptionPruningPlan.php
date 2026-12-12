@@ -15,6 +15,8 @@ readonly class SubscriptionPruningPlan
         private CanManageTopology $topology,
         public string $ownershipPrefix,
         public array $resourceNames,
+        public bool $hasDeclaredSubscriptions = true,
+        public bool $hasProtectedSubscriptions = true,
     ) {}
 
     public function apply(): void

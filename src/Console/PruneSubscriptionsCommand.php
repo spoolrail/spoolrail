@@ -12,6 +12,7 @@ use Spoolrail\Spoolrail\Exceptions\SpoolrailException;
 use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Spoolrail\Spoolrail\SpoolrailManager;
 use Spoolrail\Spoolrail\Topology\PlanSubscriptionPruning;
+use Spoolrail\Spoolrail\Topology\SubscriptionPruningPlan;
 
 class PruneSubscriptionsCommand extends Command
 {
@@ -64,7 +65,7 @@ class PruneSubscriptionsCommand extends Command
             return self::SUCCESS;
         }
 
-        if (! $this->confirmPruning($pruningPlan->resourceNames)) {
+        if (! $this->confirmPruning($connectionName, $retiredPrefix, $pruningPlan)) {
             return self::FAILURE;
         }
 
@@ -124,12 +125,14 @@ class PruneSubscriptionsCommand extends Command
         );
     }
 
-    /**
-     * @param  list<string>  $resourceNames
-     */
-    private function confirmPruning(array $resourceNames): bool
-    {
-        $count = count($resourceNames);
+    private function confirmPruning(
+        string $connectionName,
+        ?string $retiredPrefix,
+        SubscriptionPruningPlan $pruningPlan,
+    ): bool {
+        $this->warnAboutMissingDeclarations($connectionName, $retiredPrefix, $pruningPlan);
+
+        $count = count($pruningPlan->resourceNames);
         $resourceLabel = $count === 1 ? 'resource' : 'resources';
 
         $this->components->warn(
@@ -137,7 +140,7 @@ class PruneSubscriptionsCommand extends Command
         );
         $this->components->bulletList(array_map(
             static fn (string $resourceName): string => "[$resourceName]",
-            $resourceNames,
+            $pruningPlan->resourceNames,
         ));
 
         if ($this->option('force') === true) {
@@ -151,6 +154,30 @@ class PruneSubscriptionsCommand extends Command
         $this->components->warn('Subscription pruning cancelled. Use [--force] to skip confirmation.');
 
         return false;
+    }
+
+    private function warnAboutMissingDeclarations(
+        string $connectionName,
+        ?string $retiredPrefix,
+        SubscriptionPruningPlan $pruningPlan,
+    ): void {
+        if ($retiredPrefix !== null) {
+            return;
+        }
+
+        if (! $pruningPlan->hasProtectedSubscriptions) {
+            $this->components->warn(
+                "No declared subscriptions protect connection [$connectionName]. Pruning will delete every application-owned subscription resource found on it.",
+            );
+
+            return;
+        }
+
+        if (! $pruningPlan->hasDeclaredSubscriptions) {
+            $this->components->warn(
+                "Connection [$connectionName] has no declared subscriptions. Declared subscriptions on sibling connections using the same driver remain protected.",
+            );
+        }
     }
 
     /**

@@ -24,9 +24,18 @@ class PlanSubscriptionPruning
             ?? throw TopologyException::unsupportedConnection($connectionName);
 
         $targetPrefix = $this->targetPrefix($retiredPrefix);
-        $protectedSubscriptions = $retiredPrefix === null
-            ? $this->protectedSubscriptions($connectionName)
-            : [];
+
+        if ($retiredPrefix !== null) {
+            return new SubscriptionPruningPlan(
+                $topology,
+                $targetPrefix,
+                $topology->undeclaredSubscriptionResourceNames([], $targetPrefix),
+                hasDeclaredSubscriptions: false,
+                hasProtectedSubscriptions: false,
+            );
+        }
+
+        [$hasDeclaredSubscriptions, $protectedSubscriptions] = $this->protectedSubscriptions($connectionName);
 
         return new SubscriptionPruningPlan(
             $topology,
@@ -35,6 +44,8 @@ class PlanSubscriptionPruning
                 $protectedSubscriptions,
                 $targetPrefix,
             ),
+            hasDeclaredSubscriptions: $hasDeclaredSubscriptions,
+            hasProtectedSubscriptions: $protectedSubscriptions !== [],
         );
     }
 
@@ -56,29 +67,30 @@ class PlanSubscriptionPruning
     }
 
     /**
-     * @return list<Subscription>
+     * @return array{bool, list<Subscription>}
      */
     private function protectedSubscriptions(string $connectionName): array
     {
-        $defaultConnectionName = $this->manager->defaultConnectionName();
         $allSubscriptions = $this->subscriptions->all();
+
+        if ($allSubscriptions === []) {
+            return [false, []];
+        }
+
+        $defaultConnectionName = $this->manager->defaultConnectionName();
         $connectionSubscriptions = array_values(array_filter(
             $allSubscriptions,
             static fn (Subscription $subscription): bool => $subscription->connectionName($defaultConnectionName) === $connectionName,
         ));
 
-        if ($connectionSubscriptions === []) {
-            throw TopologyException::cannotPruneWithoutDeclaredSubscriptions($connectionName);
-        }
-
         if (count($connectionSubscriptions) === count($allSubscriptions)) {
-            return $connectionSubscriptions;
+            return [true, $connectionSubscriptions];
         }
 
         $driverName = $this->manager->driverName($connectionName);
         $driverNamesByConnection = [$connectionName => $driverName];
 
-        return array_values(array_filter(
+        $protected = array_values(array_filter(
             $allSubscriptions,
             function (Subscription $subscription) use ($defaultConnectionName, $driverName, &$driverNamesByConnection): bool {
                 $subscriptionConnection = $subscription->connectionName($defaultConnectionName);
@@ -87,5 +99,7 @@ class PlanSubscriptionPruning
                 return $driverNamesByConnection[$subscriptionConnection] === $driverName;
             },
         ));
+
+        return [$connectionSubscriptions !== [], $protected];
     }
 }
