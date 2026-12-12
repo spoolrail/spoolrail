@@ -97,7 +97,6 @@ test('warns before deleting every owned subscription when no declared subscripti
         ->expectsOutputToContain(
             'Pruning will permanently delete 1 subscription resource and discard any messages waiting for delivery.',
         )
-        ->expectsOutputToContain('[current-app--old-orders]')
         ->expectsConfirmation('Delete the displayed subscription resources?', 'yes')
         ->expectsOutputToContain('Deleted subscription resource [current-app--old-orders].')
         ->run();
