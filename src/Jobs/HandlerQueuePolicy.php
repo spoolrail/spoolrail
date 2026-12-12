@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Jobs;
 
+use DateTimeInterface;
 use Exception;
 use Illuminate\Queue\Attributes\Backoff;
 use Illuminate\Queue\Attributes\FailOnTimeout;
 use Illuminate\Queue\Attributes\MaxExceptions;
+use Illuminate\Queue\Attributes\RetryFor;
 use Illuminate\Queue\Attributes\Timeout;
 use Illuminate\Queue\Attributes\Tries;
+use Illuminate\Support\Carbon;
 use ReflectionClass;
 use Spoolrail\Spoolrail\Contracts\MessageHandler;
 use Throwable;
@@ -25,6 +28,8 @@ class HandlerQueuePolicy
     private const string TIMEOUT_ATTRIBUTE = Timeout::class;
 
     private const string FAIL_ON_TIMEOUT_ATTRIBUTE = FailOnTimeout::class;
+
+    private const string RETRY_FOR_ATTRIBUTE = RetryFor::class;
 
     /**
      * @param  class-string<MessageHandler>  $handlerClass
@@ -44,25 +49,54 @@ class HandlerQueuePolicy
         $job->maxExceptions = $this->policyValue($handler, self::MAX_EXCEPTIONS_ATTRIBUTE, 'maxExceptions');
         $job->timeout = $this->policyValue($handler, self::TIMEOUT_ATTRIBUTE, 'timeout');
         $job->failOnTimeout = $this->policyValue($handler, self::FAIL_ON_TIMEOUT_ATTRIBUTE, 'failOnTimeout') ?? false;
-        $job->retryUntil = method_exists($handler, 'retryUntil') ? $handler->retryUntil() : null;
+        $job->retryUntil = $this->resolveRetryUntil($handler);
     }
 
-    private function policyValue(object $handler, string $attributeClass, string $property): mixed
+    /**
+     * @param  class-string<MessageHandler>  $handlerClass
+     */
+    public function retryUntil(string $handlerClass): DateTimeInterface|int|null
+    {
+        return $this->resolveRetryUntil(
+            new ReflectionClass($handlerClass)->newInstanceWithoutConstructor(),
+        );
+    }
+
+    private function resolveRetryUntil(object $handler): DateTimeInterface|int|null
+    {
+        if (method_exists($handler, 'retryUntil')) {
+            /** @var DateTimeInterface|int|null $retryUntil */
+            $retryUntil = $handler->retryUntil();
+
+            return $retryUntil;
+        }
+
+        $retryFor = $this->policyValue($handler, self::RETRY_FOR_ATTRIBUTE);
+
+        return is_int($retryFor)
+            ? Carbon::now()->addSeconds($retryFor)->getTimestamp()
+            : null;
+    }
+
+    private function policyValue(object $handler, string $attributeClass, ?string $property = null): mixed
     {
         if (! class_exists($attributeClass)) {
-            return $handler->{$property} ?? null;
+            return $property !== null ? ($handler->{$property} ?? null) : null;
         }
 
         $reflection = new ReflectionClass($handler);
         $resolvedAttribute = $this->nearestAttribute($reflection, $attributeClass);
 
         if ($resolvedAttribute === null) {
-            return $handler->{$property} ?? null;
+            return $property !== null ? ($handler->{$property} ?? null) : null;
         }
 
         [$attribute, $declaringClass] = $resolvedAttribute;
 
-        if ($this->propertyOverridesInheritedAttribute($handler, $reflection, $property, $declaringClass)) {
+        if (
+            $property !== null
+            && $this->propertyOverridesInheritedAttribute($handler, $reflection, $property, $declaringClass)
+        ) {
             return $handler->{$property};
         }
 
