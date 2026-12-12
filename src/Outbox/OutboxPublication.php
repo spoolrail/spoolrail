@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Outbox;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Override;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 
@@ -43,6 +44,12 @@ class OutboxPublication extends Model
         }
 
         return $connection;
+    }
+
+    #[Override]
+    protected function newBaseQueryBuilder(): QueryBuilder
+    {
+        return parent::newBaseQueryBuilder()->useWritePdo();
     }
 
     /**
