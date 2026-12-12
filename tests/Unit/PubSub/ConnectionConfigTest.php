@@ -491,10 +491,12 @@ test('accepts canonical base-10 integer strings for Pub/Sub numeric settings', f
         'project_id' => 'spoolrail-production',
         'receive_batch_size' => '25',
         'acknowledgment_deadline' => '45',
+        'connection_timeout' => '7',
     ]);
 
     expect($config->receiveBatchSize())->toBe(25);
     expect($config->acknowledgmentDeadline())->toBe(45);
+    expect($config->connectionTimeout())->toBe(7);
 });
 
 test('preserves the underlying cause when parsing or loading explicit credentials fails', function (string $contents, string $message): void {
@@ -537,10 +539,13 @@ test('rejects invalid connection settings', function (array $changes, string $me
     'non-canonical acknowledgment deadline' => [['acknowledgment_deadline' => ' 30 '], 'must be an integer from 10 through 600'],
     'acknowledgment deadline below minimum' => [['acknowledgment_deadline' => 9], 'must be an integer from 10 through 600'],
     'acknowledgment deadline above maximum' => [['acknowledgment_deadline' => 601], 'must be an integer from 10 through 600'],
+    'non-canonical connection timeout' => [['connection_timeout' => ' 3 '], 'must be a positive integer'],
+    'boolean connection timeout' => [['connection_timeout' => true], 'must be a positive integer'],
+    'zero connection timeout' => [['connection_timeout' => 0], 'must be a positive integer'],
     'missing credential file' => [['credentials' => '/missing/spoolrail-pubsub.json'], 'must identify a readable JSON file'],
 ]);
 
-test('configures a three-second connect timeout on Pub/Sub subscriber HTTP requests', function (): void {
+test('configures the Pub/Sub connect timeout on subscriber HTTP requests', function (array $overrides, int $expectedTimeout): void {
     // --- Arrange ---
     putenv('PUBSUB_EMULATOR_HOST=pubsub:8085');
     $capturedOptions = null;
@@ -549,7 +554,10 @@ test('configures a three-second connect timeout on Pub/Sub subscriber HTTP reque
 
         return Create::promiseFor(new Response(200, [], '{}'));
     };
-    $config = new ConnectionConfig('pubsub', ['project_id' => 'warehouse']);
+    $config = new ConnectionConfig('pubsub', [
+        'project_id' => 'warehouse',
+        ...$overrides,
+    ]);
     $subscriber = new SubscriberClient($config->subscriberClientOptions($handler));
 
     // --- Act ---
@@ -560,12 +568,18 @@ test('configures a three-second connect timeout on Pub/Sub subscriber HTTP reque
 
     // --- Assert ---
     expect($capturedOptions)->toBeArray();
-    expect($capturedOptions)->toHaveKey('connect_timeout', 3);
-});
+    expect($capturedOptions)->toHaveKey('connect_timeout', $expectedTimeout);
+})->with([
+    'default' => [[], 3],
+    'configured' => [['connection_timeout' => 7], 7],
+]);
 
-test('configures a three-second connect timeout on Pub/Sub publish and topology HTTP clients', function (): void {
+test('configures the Pub/Sub connect timeout on publish and topology HTTP clients', function (array $overrides, int $expectedTimeout): void {
     // --- Arrange ---
-    $config = new ConnectionConfig('pubsub', ['project_id' => 'warehouse']);
+    $config = new ConnectionConfig('pubsub', [
+        'project_id' => 'warehouse',
+        ...$overrides,
+    ]);
 
     // --- Act ---
     $options = $config->clientOptions();
@@ -581,9 +595,12 @@ test('configures a three-second connect timeout on Pub/Sub publish and topology 
         $client = new ReflectionProperty(Guzzle6HttpHandler::class, 'client')->getValue($httpHandler[0]);
 
         expect($client)->toBeInstanceOf(Client::class);
-        expect($client->getConfig('connect_timeout'))->toBe(3);
+        expect($client->getConfig('connect_timeout'))->toBe($expectedTimeout);
     }
-});
+})->with([
+    'default' => [[], 3],
+    'configured' => [['connection_timeout' => 7], 7],
+]);
 
 /**
  * @param  array<string, mixed>  $credential

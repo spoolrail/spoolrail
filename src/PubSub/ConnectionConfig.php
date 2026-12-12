@@ -21,8 +21,6 @@ use Throwable;
 
 readonly class ConnectionConfig
 {
-    private const int CONNECT_TIMEOUT_SECONDS = 3;
-
     private const string PUBSUB_SCOPE = 'https://www.googleapis.com/auth/pubsub';
 
     private ?FetchAuthTokenCache $credentials;
@@ -41,6 +39,7 @@ readonly class ConnectionConfig
         $this->exactlyOnce();
         $this->receiveBatchSize();
         $this->acknowledgmentDeadline();
+        $this->connectionTimeout();
         $this->credentials = $this->resolveCredentials();
     }
 
@@ -99,6 +98,11 @@ readonly class ConnectionConfig
         return $value;
     }
 
+    public function connectionTimeout(): int
+    {
+        return $this->positiveInteger('connection_timeout', 3);
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -151,7 +155,7 @@ readonly class ConnectionConfig
     private function restTransportConfig(?callable $httpHandler = null): array
     {
         $options = [
-            'connect_timeout' => self::CONNECT_TIMEOUT_SECONDS,
+            'connect_timeout' => $this->connectionTimeout(),
         ];
 
         if ($httpHandler !== null) {
@@ -281,6 +285,17 @@ readonly class ConnectionConfig
 
         if (! is_bool($value)) {
             $this->reject($key, 'must be a boolean');
+        }
+
+        return $value;
+    }
+
+    private function positiveInteger(string $key, int $default): int
+    {
+        $value = ConfigValue::parseInt($this->config[$key] ?? $default);
+
+        if ($value === null || $value < 1) {
+            $this->reject($key, 'must be a positive integer');
         }
 
         return $value;
