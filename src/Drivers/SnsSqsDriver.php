@@ -429,13 +429,13 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         Closure $resolved,
         Closure $fail,
     ): void {
-        try {
-            $queueName = ResourceName::queue(
-                $this->ownershipPrefix->current(),
-                $subscription,
-                $this->config->fifo(),
-            );
+        $queueName = ResourceName::queue(
+            $this->ownershipPrefix->current(),
+            $subscription,
+            $this->config->fifo(),
+        );
 
+        try {
             $promise = $this->sqs->getQueueUrlAsync([
                 'QueueName' => $queueName,
                 'QueueOwnerAWSAccountId' => $this->config->accountId(),

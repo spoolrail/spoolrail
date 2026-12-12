@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Spoolrail\Spoolrail\Contracts\CanBatchSettlement;
 use Spoolrail\Spoolrail\Contracts\CanClose;
+use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
@@ -1057,6 +1058,66 @@ test('ignores unrelated connections and RabbitMQ heartbeat during consumer prefl
     // --- Act / Assert ---
     expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
         ->not->toThrow(Throwable::class);
+});
+
+test('rejects topology-managed drivers during consumer resolution when the ownership prefix is missing or invalid', function (?string $prefix, string $expectedError): void {
+    // --- Arrange ---
+    config()->set('spoolrail.prefix', $prefix);
+    $driver = Mockery::mock(Driver::class, CanManageTopology::class);
+    $driver->shouldNotReceive('receive');
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    // --- Act / Assert ---
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+        ->toThrow(ConfigurationException::class, $expectedError);
+    expect(fn () => app(SubscriptionConsumer::class)->consume(['warehouse-orders']))
+        ->toThrow(ConfigurationException::class, $expectedError);
+})->with([
+    'missing' => [
+        null,
+        'Spoolrail ownership prefix is required for receive-side operations.',
+    ],
+    'invalid' => [
+        'billing--v2',
+        'Spoolrail ownership prefix must contain at most 23 ASCII characters',
+    ],
+]);
+
+test('allows array and unmanaged drivers to consume without an ownership prefix', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.prefix');
+    $driver = new RuntimeDriver;
+    $driver->batches = [
+        'runtime-orders' => [[runtimeDelivery('runtime-1')]],
+    ];
+    registerRuntimeDriver($driver);
+
+    Spoolrail::subscribe('orders', 'array-orders', RecordingMessageHandler::class);
+    Spoolrail::subscribe('orders', 'runtime-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::publish('orders', Message::make('order.created', ['reference' => 'array-1']));
+
+    $arrayConsumer = app(SubscriptionConsumer::class);
+    $runtimeConsumer = app(SubscriptionConsumer::class);
+    Event::listen(JobProcessed::class, static function () use ($runtimeConsumer): void {
+        if (count(RecordingMessageHandler::$messages) === 2) {
+            $runtimeConsumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $arrayConsumer->ensureCanConsume('array-orders');
+    $runtimeConsumer->ensureCanConsume('runtime-orders');
+    $arrayConsumer->consume(['array-orders'], stopWhenIdle: true);
+    $runtimeConsumer->consume(['runtime-orders']);
+
+    // --- Assert ---
+    expect(array_map(
+        static fn (Message $message): string => $message->payload['reference'],
+        RecordingMessageHandler::$messages,
+    ))->toBe(['array-1', 'runtime-1']);
 });
 
 test('batches acknowledgments for an async queue when a lane buffer empties', function (): void {

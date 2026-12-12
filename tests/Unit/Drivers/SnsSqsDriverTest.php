@@ -197,6 +197,34 @@ test('passes through ConfigurationException for over-limit topics without wrappi
         ->toThrow(ConfigurationException::class, '256-byte transport limit');
 });
 
+test('throws ConfigurationException from receive when the ownership prefix is missing or invalid', function (?string $prefix, string $expectedError): void {
+    // --- Arrange ---
+    $sqsHandler = new MockHandler;
+    $driver = snsSqsDriver(new MockHandler, $sqsHandler);
+    config()->set('spoolrail.prefix', $prefix);
+    $failed = false;
+
+    // --- Act / Assert ---
+    expect(fn () => $driver->receive(
+        'warehouse-orders',
+        static function (): void {},
+        function () use (&$failed): void {
+            $failed = true;
+        },
+    ))->toThrow(ConfigurationException::class, $expectedError);
+
+    expect($failed)->toBeFalse();
+})->with([
+    'missing' => [
+        null,
+        'Spoolrail ownership prefix is required for receive-side operations.',
+    ],
+    'invalid' => [
+        'billing--v2',
+        'Spoolrail ownership prefix must contain at most 23 ASCII characters',
+    ],
+]);
+
 test('receives a native SQS batch through a long poll and settles each delivery independently', function (): void {
     // --- Arrange ---
     $queueUrl = 'http://localhost:4566/123456789012/warehouse-orders.fifo';
