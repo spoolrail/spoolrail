@@ -17,8 +17,8 @@ You can find the full documentation at **[spoolrail.com](https://www.spoolrail.c
 
 ## Why Spoolrail
 
-- **One portable API:** Switch between brokers without rewriting publishers or handlers.
-- **Runs on Laravel queues:** Delivered messages go straight to Laravel queues, so you keep your existing workers, Horizon, retries, backoff, timeouts, middleware, and failure handling instead of managing a separate job system.
+- **One portable API:** Switch between brokers without rewriting code.
+- **Runs on Laravel queues:** Delivered messages are dispatched as regular jobs, so you keep Horizon or whatever else you use for queues instead of managing a separate job system.
 - **Safe delivery defaults:** Messages are delivered once and in order by default across every supported driver, with explicit opt-outs when you want to trade those guarantees for higher throughput.
 - **Built-in transactional outbox:** Commit database changes and message publications atomically using the same `Spoolrail::publish()` API, with per-topic ordered publishing.
 - **Managed broker topology:** Declare subscriptions in `routes/subscriptions.php` and let Spoolrail create and sync broker resources during deploys instead of configuring them manually.
