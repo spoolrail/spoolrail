@@ -22,7 +22,7 @@ You can find the full documentation at **[spoolrail.com](https://www.spoolrail.c
 - **Safe delivery defaults:** Messages are delivered once and in order by default across every supported driver, with explicit opt-outs when you want to trade those guarantees for higher throughput.
 - **Built-in transactional outbox:** Commit database changes and message publications atomically using the same `Spoolrail::publish()` API, with per-topic ordered publishing.
 - **Managed broker topology:** Declare subscriptions in `routes/subscriptions.php` and let Spoolrail create and sync broker resources during deploys instead of configuring them manually.
-- **Built to scale:** Sustain [thousands of messages a second](https://www.spoolrail.com/#built-to-scale) per process, and scale horizontally so PHP never becomes your bottleneck.
+- **Built to scale:** Sustain thousands of messages a second per process, and scale horizontally so PHP never becomes your bottleneck.
 
 ## Usage
 
