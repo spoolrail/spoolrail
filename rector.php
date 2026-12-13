@@ -31,6 +31,5 @@ return RectorConfig::configure()
         SetList::CODE_QUALITY,
         SetList::TYPE_DECLARATION,
         SetList::TYPE_DECLARATION_DOCBLOCKS,
-        SetList::EARLY_RETURN,
     ])
     ->withPhpSets(php84: true);

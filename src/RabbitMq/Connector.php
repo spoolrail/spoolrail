@@ -104,9 +104,7 @@ class Connector
             return $context;
         }
 
-        if ($context === null) {
-            $context = stream_context_create();
-        }
+        $context ??= stream_context_create();
 
         $options = array_filter([
             'cafile' => $amqpConfiguration->getSslCaCert(),

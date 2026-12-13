@@ -327,8 +327,8 @@ test('dispatches MessagePublicationFailed with driver ConfigurationException or 
     expect($observed)->toHaveCount(1);
     expect($observed[0]->exception)->toBe($failure);
 })->with([
-    'configuration' => [fn () => ConfigurationException::undefinedConnection('events')],
-    'invalid message' => [fn () => InvalidMessageException::invalidTopic('bad')],
+    'configuration' => [fn (): ConfigurationException => ConfigurationException::undefinedConnection('events')],
+    'invalid message' => [fn (): InvalidMessageException => InvalidMessageException::invalidTopic('bad')],
 ]);
 
 test('observes staging and later publication while transforming headers only before storage', function (): void {

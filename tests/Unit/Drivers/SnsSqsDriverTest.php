@@ -346,7 +346,7 @@ test('resolves SQS queue URLs asynchronously without blocking sibling receives',
 
         $holdDeadline = microtime(true) + 2.0;
 
-        while (! is_resource($heldSlowSocket) && $slowFailure === null && microtime(true) < $holdDeadline) {
+        while (! is_resource($heldSlowSocket) && ! $slowFailure instanceof Throwable && microtime(true) < $holdDeadline) {
             $driver->waitForConsumerIo();
 
             foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
@@ -374,7 +374,7 @@ test('resolves SQS queue URLs asynchronously without blocking sibling receives',
 
         $fastDeadline = microtime(true) + 2.0;
 
-        while ($fastDeliveries === [] && $fastFailure === null && $slowFailure === null && microtime(true) < $fastDeadline) {
+        while ($fastDeliveries === [] && ! $fastFailure instanceof Throwable && ! $slowFailure instanceof Throwable && microtime(true) < $fastDeadline) {
             $driver->waitForConsumerIo();
 
             foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
@@ -403,7 +403,7 @@ test('resolves SQS queue URLs asynchronously without blocking sibling receives',
 
         $slowDeadline = microtime(true) + 2.0;
 
-        while ($slowDeliveries === [] && $slowFailure === null && microtime(true) < $slowDeadline) {
+        while ($slowDeliveries === [] && ! $slowFailure instanceof Throwable && microtime(true) < $slowDeadline) {
             $driver->waitForConsumerIo();
 
             foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
@@ -425,7 +425,7 @@ test('resolves SQS queue URLs asynchronously without blocking sibling receives',
 
         $secondDeadline = microtime(true) + 2.0;
 
-        while ($fastSecondDeliveries === [] && $fastFailure === null && microtime(true) < $secondDeadline) {
+        while ($fastSecondDeliveries === [] && ! $fastFailure instanceof Throwable && microtime(true) < $secondDeadline) {
             $driver->waitForConsumerIo();
 
             foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
@@ -502,7 +502,7 @@ test('cancels an in-flight SQS queue URL lookup on close without invoking callba
 
         $deadline = microtime(true) + 2.0;
 
-        while (! is_resource($heldSocket) && $receivedCalls === 0 && $failure === null && microtime(true) < $deadline) {
+        while (! is_resource($heldSocket) && $receivedCalls === 0 && ! $failure instanceof Throwable && microtime(true) < $deadline) {
             $driver->waitForConsumerIo();
 
             foreach (snsSqsAcceptCompleteRequests($server, $connections) as $request) {
@@ -886,7 +886,7 @@ test('chunks batch acknowledgments into ten-entry SQS requests', function (): vo
     expect($commands)->toHaveCount(2);
     expect($commands[0]->getName())->toBe('DeleteMessageBatch');
     expect($commands[0]->get('Entries'))->toHaveCount(10);
-    expect(array_column($commands[0]->get('Entries'), 'Id'))->toBe(array_map('strval', range(0, 9)));
+    expect(array_column($commands[0]->get('Entries'), 'Id'))->toBe(array_map(strval(...), range(0, 9)));
     expect($commands[1]->getName())->toBe('DeleteMessageBatch');
     expect($commands[1]->get('Entries'))->toBe([
         ['Id' => '0', 'ReceiptHandle' => 'handle-11'],

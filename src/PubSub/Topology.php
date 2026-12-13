@@ -183,9 +183,7 @@ class Topology implements CanManageTopology
         foreach ($subscriptions as $subscription) {
             $topicName = ResourceName::topic($subscription->topic());
 
-            if (! isset($topics[$topicName])) {
-                $topics[$topicName] = $this->planTopic($plan, $topicName);
-            }
+            $topics[$topicName] ??= $this->planTopic($plan, $topicName);
 
             $this->planSubscription(
                 $plan,

@@ -40,21 +40,11 @@ class Connection
 
     private const int AWS_STRING_DATA_TYPE_BYTES = 6;
 
-    /** @var Driver<covariant mixed>|(Closure(): Driver<covariant mixed>) */
-    private Driver|Closure $driver;
-
     /**
      * @param  Driver<covariant mixed>|(Closure(): Driver<covariant mixed>)  $driver
      * @param  (Closure(array<string, string>): mixed)|null  $transformHeadersCallback
      */
-    public function __construct(
-        Driver|Closure $driver,
-        private MessageEnvelope $envelope,
-        private string $connectionName = 'default',
-        private ?Closure $transformHeadersCallback = null,
-    ) {
-        $this->driver = $driver;
-    }
+    public function __construct(private Driver|Closure $driver, private MessageEnvelope $envelope, private string $connectionName = 'default', private ?Closure $transformHeadersCallback = null) {}
 
     /**
      * @param  array<string, string>  $headers

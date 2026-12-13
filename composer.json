@@ -87,7 +87,10 @@
             "npm run format:check"
         ],
         "analyse": "phpstan --memory-limit=1G",
-        "refactor": "rector",
+        "refactor": [
+            "rector",
+            "pint --parallel"
+        ],
         "mutate": [
             "Composer\\Config::disableProcessTimeout",
             "pest --mutate --everything --covered-only"

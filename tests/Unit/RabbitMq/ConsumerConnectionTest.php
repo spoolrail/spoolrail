@@ -49,7 +49,7 @@ test('detects missed server heartbeats when idle select returns zero', function 
     );
 
     // --- Act / Assert ---
-    expect(fn () => $connection->waitForAnyChannel(0.1))
+    expect(fn (): ?AMQPChannel => $connection->waitForAnyChannel(0.1))
         ->toThrow(AMQPHeartbeatMissedException::class);
     expect($connection->isConnected())->toBeFalse();
 });
@@ -91,7 +91,7 @@ test('skips server heartbeats and closed-channel frames and dispatches channel-z
     );
 
     // --- Act / Assert ---
-    expect(fn () => $connection->waitForAnyChannel(1.0))
+    expect(fn (): ?AMQPChannel => $connection->waitForAnyChannel(1.0))
         ->toThrow(AMQPConnectionClosedException::class, 'Server closed connection.');
     expect($connection->channelZeroWaitTimeouts)->toBe([60.0]);
 });

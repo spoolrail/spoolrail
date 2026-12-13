@@ -1901,6 +1901,9 @@ class BatchingRuntimeDriver extends RuntimeDriver implements CanBatchSettlement
         return $this->batchSize;
     }
 
+    /**
+     * @param  Delivery[]  $deliveries
+     */
     public function acknowledgeBatch(array $deliveries, Closure $settled): void
     {
         $receipts = array_map(
@@ -1931,6 +1934,9 @@ class BatchingRuntimeDriver extends RuntimeDriver implements CanBatchSettlement
         };
     }
 
+    /**
+     * @param  Delivery[]  $deliveries
+     */
     public function releaseBatch(array $deliveries, Closure $released, Closure $fail): void
     {
         $receipts = array_map(

@@ -88,11 +88,11 @@ test('replans every connection and applies only remaining changes after an ambig
         ->onConnection('second');
 
     // --- Act ---
-    $result = (new SyncTopology(
+    $result = new SyncTopology(
         $manager,
         $subscriptions,
         app(OwnershipPrefix::class),
-    ))();
+    )();
 
     // --- Assert ---
     expect($result->syncedConnectionNames)->toBe(['first', 'second']);
@@ -149,11 +149,11 @@ test('does not retry or apply plans when preflight finds a permanent failure', f
     $caught = null;
 
     try {
-        (new SyncTopology(
+        new SyncTopology(
             $manager,
             $subscriptions,
             app(OwnershipPrefix::class),
-        ))();
+        )();
     } catch (TopologyException $exception) {
         $caught = $exception;
     }
@@ -216,11 +216,11 @@ test('restarts preflight without applying partial plans after a retryable discov
         ->onConnection('second');
 
     // --- Act ---
-    $result = (new SyncTopology(
+    $result = new SyncTopology(
         $manager,
         $subscriptions,
         app(OwnershipPrefix::class),
-    ))();
+    )();
 
     // --- Assert ---
     expect($result->syncedConnectionNames)->toBe(['first', 'second']);
@@ -263,11 +263,11 @@ test('retries topology synchronization once after a one-second wait and rethrows
     $caught = null;
 
     try {
-        (new SyncTopology(
+        new SyncTopology(
             $manager,
             $subscriptions,
             app(OwnershipPrefix::class),
-        ))();
+        )();
     } catch (Throwable $exception) {
         $caught = $exception;
     }
@@ -292,11 +292,11 @@ test('leaves topology-free connections usable without an ownership prefix', func
     $subscriptions = new SubscriptionRegistry;
     $subscriptions->subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class);
 
-    $result = (new SyncTopology(
+    $result = new SyncTopology(
         $manager,
         $subscriptions,
         app(OwnershipPrefix::class),
-    ))();
+    )();
 
     expect($result->syncedConnectionNames)->toBe([])
         ->and($result->unmanagedConnectionNames)->toBe(['array']);
@@ -321,11 +321,11 @@ test('requires an ownership prefix before managed topology preflight', function 
     $failure = null;
 
     try {
-        (new SyncTopology(
+        new SyncTopology(
             $manager,
             $subscriptions,
             app(OwnershipPrefix::class),
-        ))();
+        )();
     } catch (TopologyException $exception) {
         $failure = $exception;
     }

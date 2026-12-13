@@ -210,8 +210,8 @@ test('does not retry or wrap driver ConfigurationException or InvalidMessageExce
     expect($caught)->toBe($failure);
     Sleep::assertNeverSlept();
 })->with([
-    'configuration' => [fn () => ConfigurationException::undefinedConnection('events')],
-    'invalid message' => [fn () => InvalidMessageException::invalidTopic('bad')],
+    'configuration' => [fn (): ConfigurationException => ConfigurationException::undefinedConnection('events')],
+    'invalid message' => [fn (): InvalidMessageException => InvalidMessageException::invalidTopic('bad')],
 ]);
 
 test('retains a sticky unknown outcome when a later attempt throws ConfigurationException or InvalidMessageException', function (Throwable $laterFailure): void {
@@ -245,8 +245,8 @@ test('retains a sticky unknown outcome when a later attempt throws Configuration
     expect($caught)->toBe($ambiguous);
     expect($caught?->outcome)->toBe(PublicationOutcome::Unknown);
 })->with([
-    'configuration' => [fn () => ConfigurationException::undefinedConnection('events')],
-    'invalid message' => [fn () => InvalidMessageException::invalidTopic('bad')],
+    'configuration' => [fn (): ConfigurationException => ConfigurationException::undefinedConnection('events')],
+    'invalid message' => [fn (): InvalidMessageException => InvalidMessageException::invalidTopic('bad')],
 ]);
 
 test('retains an unknown outcome when a later attempt conclusively fails', function (): void {

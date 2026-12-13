@@ -54,11 +54,11 @@ test('plans formerly valid prefix cleanup without deleting before application', 
     $manager->expects('connection')->once()->with('managed')->andReturn($connection);
 
     // --- Act ---
-    $pruningPlan = (new PlanSubscriptionPruning(
+    $pruningPlan = new PlanSubscriptionPruning(
         $manager,
         new SubscriptionRegistry,
         app(OwnershipPrefix::class),
-    ))('managed', $formerPrefix);
+    )('managed', $formerPrefix);
 
     // --- Assert ---
     expect($pruningPlan->ownershipPrefix)->toBe($formerPrefix);

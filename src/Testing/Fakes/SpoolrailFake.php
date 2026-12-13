@@ -140,7 +140,7 @@ class SpoolrailFake implements Fake
     {
         $publications = $this->scopedPublications();
         $published = implode("\n- ", array_map(
-            fn (array $publication): string => $this->formatPublication($publication),
+            $this->formatPublication(...),
             $publications,
         ));
 
