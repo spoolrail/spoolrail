@@ -648,7 +648,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
 
         return $heartbeat > 0
             && $lastActivity > 0
-            && microtime(true) - $lastActivity >= $heartbeat * 2;
+            && microtime(true) - $lastActivity >= $heartbeat;
     }
 
     private function discardPublisherConnection(): void

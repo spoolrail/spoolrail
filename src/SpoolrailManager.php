@@ -123,6 +123,23 @@ class SpoolrailManager
     }
 
     /**
+     * @internal
+     */
+    public function forgetConnections(): void
+    {
+        $connections = $this->connections;
+        $this->connections = [];
+
+        foreach ($connections as $connection) {
+            try {
+                $connection->close();
+            } catch (Throwable) {
+                // Keep closing remaining connections during worker shutdown.
+            }
+        }
+    }
+
+    /**
      * @param  array<int, mixed>  $parameters
      */
     public function __call(string $method, array $parameters): mixed

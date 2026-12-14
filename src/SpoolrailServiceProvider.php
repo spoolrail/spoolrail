@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail;
 
+use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Support\ServiceProvider;
 use Override;
 use Spoolrail\Spoolrail\Console\ConsumeCommand;
@@ -59,6 +60,15 @@ class SpoolrailServiceProvider extends ServiceProvider
                 TerminateCommand::class,
             ]);
         }
+
+        $this->app->make(Dispatcher::class)->listen(
+            'Laravel\Octane\Events\WorkerStopping',
+            function (): void {
+                if ($this->app->resolved(SpoolrailManager::class)) {
+                    $this->app->make(SpoolrailManager::class)->forgetConnections();
+                }
+            },
+        );
 
         $routes = base_path('routes/subscriptions.php');
 
