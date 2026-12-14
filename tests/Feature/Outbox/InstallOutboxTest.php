@@ -16,6 +16,7 @@ test('indexes outbox publications by dispatch lane and sequence', function (): v
         ->first(fn (array $index): bool => $index['columns'] === ['connection', 'topic', 'id']);
 
     expect($laneIndex)->not->toBeNull();
+    expect(Schema::hasTable('outbox_locks'))->toBeTrue();
 });
 
 test('drops the outbox publications table on the configured database connection when rolled back', function (): void {
@@ -37,4 +38,5 @@ test('drops the outbox publications table on the configured database connection 
 
     // --- Assert ---
     expect(Schema::connection('outbox')->hasTable('outbox_publications'))->toBeFalse();
+    expect(Schema::connection('outbox')->hasTable('outbox_locks'))->toBeFalse();
 });

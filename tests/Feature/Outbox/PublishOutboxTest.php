@@ -7,6 +7,7 @@ use Illuminate\Cache\RateLimiter;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Sleep;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
@@ -17,6 +18,7 @@ use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\MessageEnvelope;
 use Spoolrail\Spoolrail\Outbox\OutboxAssignment;
+use Spoolrail\Spoolrail\Outbox\OutboxLeaseStore;
 use Spoolrail\Spoolrail\Outbox\OutboxPublication;
 use Spoolrail\Spoolrail\Outbox\PublishOutbox;
 use Spoolrail\Spoolrail\Tests\Concerns\InteractsWithOutbox;
@@ -29,6 +31,7 @@ beforeEach(function (): void {
 
 afterEach(function (): void {
     CarbonImmutable::setTestNow();
+    Sleep::fake(false);
 });
 
 test('publishes committed rows and removes them after broker acceptance', function (): void {
@@ -214,6 +217,254 @@ test('records a failed current publication before stopping', function (): void {
     expect($pending)->toHaveCount(2);
     expect($pending[0]->last_error)->toBe('Broker unavailable.');
     expect($pending[1]->last_error)->toBeNull();
+});
+
+test('stops retrying and skips backoff sleep when a stop signal arrives during an attempt', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.publisher_retries', [
+        'times' => 2,
+        'delay_milliseconds' => 1000,
+    ]);
+    config()->set('spoolrail.connections.events', ['driver' => 'stoppable']);
+    Sleep::fake();
+
+    $attempts = 0;
+    $publishOutbox = app(PublishOutbox::class);
+    $driver = Mockery::mock(Driver::class);
+    $driver->allows('consume');
+    $driver->expects('publish')
+        ->once()
+        ->andReturnUsing(function () use (&$attempts, $publishOutbox): never {
+            $attempts++;
+            $publishOutbox->stop();
+
+            throw PublicationException::notSent(new RuntimeException('Broker unavailable.'));
+        });
+
+    Spoolrail::extend('stoppable', static fn (): Driver => $driver);
+
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+    );
+
+    // --- Act ---
+    $succeeded = $publishOutbox(currentOutboxAssignment());
+
+    // --- Assert ---
+    expect($succeeded)->toBeFalse();
+    expect($attempts)->toBe(1);
+    Sleep::assertNeverSlept();
+    expect(DB::table('outbox_publications')->sole()->last_error)->toBe('Broker unavailable.');
+});
+
+test('stops retrying when a stop signal arrives during the retry backoff sleep', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.publisher_retries', [
+        'times' => 2,
+        'delay_milliseconds' => 1000,
+    ]);
+    config()->set('spoolrail.connections.events', ['driver' => 'stoppable']);
+    Sleep::fake();
+
+    $publishOutbox = app(PublishOutbox::class);
+    Sleep::whenFakingSleep(function () use ($publishOutbox): void {
+        $publishOutbox->stop();
+    });
+
+    $attempts = 0;
+    $driver = Mockery::mock(Driver::class);
+    $driver->allows('consume');
+    $driver->expects('publish')
+        ->once()
+        ->andReturnUsing(function () use (&$attempts): never {
+            $attempts++;
+
+            throw PublicationException::notSent(new RuntimeException('Broker unavailable.'));
+        });
+
+    Spoolrail::extend('stoppable', static fn (): Driver => $driver);
+
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+    );
+
+    // --- Act ---
+    $succeeded = $publishOutbox(currentOutboxAssignment());
+
+    // --- Assert ---
+    expect($succeeded)->toBeFalse();
+    expect($attempts)->toBe(1);
+    Sleep::assertSleptTimes(1);
+    expect(DB::table('outbox_publications')->sole()->last_error)->toBe('Broker unavailable.');
+});
+
+test('renews the outbox lease between publication retry attempts', function (): void {
+    // --- Arrange ---
+    CarbonImmutable::setTestNow('2026-08-06 12:00:00 UTC');
+    config()->set('spoolrail.publisher_retries', [
+        'times' => 1,
+        'delay_milliseconds' => 0,
+    ]);
+    config()->set('spoolrail.connections.events', ['driver' => 'slow_retry']);
+
+    $attempts = 0;
+    $expiryOnFirstAttempt = null;
+    $expiryOnSecondAttempt = null;
+    $driver = Mockery::mock(Driver::class);
+    $driver->allows('consume');
+    $driver->expects('publish')
+        ->twice()
+        ->andReturnUsing(function () use (&$attempts, &$expiryOnFirstAttempt, &$expiryOnSecondAttempt): void {
+            $attempts++;
+
+            if ($attempts === 1) {
+                $expiryOnFirstAttempt = (int) DB::table(OutboxLeaseStore::TABLE)
+                    ->where('name', OutboxLeaseStore::LOCK_NAME)
+                    ->value('expires_at');
+                CarbonImmutable::setTestNow('2026-08-06 12:00:45 UTC');
+
+                throw PublicationException::notSent(new RuntimeException('Broker timed out.'));
+            }
+
+            $expiryOnSecondAttempt = (int) DB::table(OutboxLeaseStore::TABLE)
+                ->where('name', OutboxLeaseStore::LOCK_NAME)
+                ->value('expires_at');
+        });
+    Spoolrail::extend('slow_retry', static fn (): Driver => $driver);
+
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+    );
+
+    // --- Act ---
+    $exitCode = $this->artisan('spoolrail:publish')->run();
+
+    // --- Assert ---
+    expect($exitCode)->toBe(0);
+    expect($expiryOnSecondAttempt)->toBeGreaterThan($expiryOnFirstAttempt);
+    expect(DB::table('outbox_publications')->count())->toBe(0);
+});
+
+test('skips publishing while another dispatcher holds the outbox lease and resumes once it expires', function (): void {
+    // --- Arrange ---
+    CarbonImmutable::setTestNow('2026-08-06 12:00:00 UTC');
+    config()->set('spoolrail.connections.events', ['driver' => 'recording']);
+
+    $published = 0;
+    $driver = Mockery::mock(Driver::class);
+    $driver->allows('consume');
+    $driver->expects('publish')
+        ->once()
+        ->andReturnUsing(function () use (&$published): void {
+            $published++;
+        });
+    Spoolrail::extend('recording', static fn (): Driver => $driver);
+
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+    );
+
+    DB::table(OutboxLeaseStore::TABLE)->insert([
+        'name' => OutboxLeaseStore::LOCK_NAME,
+        'owner' => 'other-dispatcher',
+        'expires_at' => CarbonImmutable::parse('2026-08-06 12:01:00 UTC')->getTimestamp(),
+    ]);
+
+    // --- Act ---
+    $skippedExitCode = $this->artisan('spoolrail:publish')->run();
+    $pendingWhileLocked = DB::table('outbox_publications')->count();
+
+    CarbonImmutable::setTestNow('2026-08-06 12:01:00 UTC');
+    $resumedExitCode = $this->artisan('spoolrail:publish')->run();
+
+    // --- Assert ---
+    $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+
+    expect($skippedExitCode)->toBe(0);
+    expect($pendingWhileLocked)->toBe(1);
+    expect($resumedExitCode)->toBe(0);
+    expect($published)->toBe(1);
+    expect(DB::table('outbox_publications')->count())->toBe(0);
+    expect((int) $leaseRow->expires_at)->toBe(0);
+});
+
+test('does not touch the outbox lease table when no publications are pending', function (): void {
+    // --- Act ---
+    $exitCode = $this->artisan('spoolrail:publish')->run();
+
+    // --- Assert ---
+    expect($exitCode)->toBe(0);
+    expect(DB::table(OutboxLeaseStore::TABLE)->count())->toBe(0);
+});
+
+test('renews the outbox lease during a long serial drain and stops when the lease is lost', function (): void {
+    // --- Arrange ---
+    CarbonImmutable::setTestNow('2026-08-06 12:00:00 UTC');
+    config()->set('spoolrail.connections.events', ['driver' => 'draining']);
+
+    $published = [];
+    $renewedExpiry = null;
+    $replacementExpiry = CarbonImmutable::parse('2026-08-06 12:10:00 UTC')->getTimestamp();
+
+    $driver = Mockery::mock(Driver::class);
+    $driver->allows('consume');
+    $driver->shouldReceive('publish')
+        ->twice()
+        ->andReturnUsing(function (string $topic, string $body) use (&$published, &$renewedExpiry, $replacementExpiry): void {
+            $message = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+            $sequence = $message['payload']['sequence'];
+            $published[] = $sequence;
+
+            if ($sequence === 'first') {
+                CarbonImmutable::setTestNow('2026-08-06 12:00:25 UTC');
+            }
+
+            if ($sequence === 'second') {
+                $renewedExpiry = (int) DB::table(OutboxLeaseStore::TABLE)
+                    ->where('name', OutboxLeaseStore::LOCK_NAME)
+                    ->value('expires_at');
+
+                DB::table(OutboxLeaseStore::TABLE)
+                    ->where('name', OutboxLeaseStore::LOCK_NAME)
+                    ->update([
+                        'owner' => 'replacement-dispatcher',
+                        'expires_at' => $replacementExpiry,
+                    ]);
+
+                CarbonImmutable::setTestNow('2026-08-06 12:00:50 UTC');
+            }
+        });
+    Spoolrail::extend('draining', static fn (): Driver => $driver);
+
+    foreach (['first', 'second', 'third'] as $sequence) {
+        Spoolrail::connection('events')->publish(
+            'orders',
+            Message::make('order.created', ['sequence' => $sequence]),
+        );
+    }
+
+    Log::shouldReceive('warning')
+        ->once()
+        ->with('Spoolrail lost the outbox dispatch lease and is stopping the current run.');
+
+    // --- Act ---
+    $exitCode = $this->artisan('spoolrail:publish')->run();
+
+    // --- Assert ---
+    $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $remaining = DB::table('outbox_publications')->sole();
+
+    expect($exitCode)->toBe(0);
+    expect($published)->toBe(['first', 'second']);
+    expect($renewedExpiry)->toBeGreaterThan(CarbonImmutable::parse('2026-08-06 12:00:25 UTC')->getTimestamp());
+    expect(json_decode((string) $remaining->message, true, flags: JSON_THROW_ON_ERROR)['payload']['sequence'])
+        ->toBe('third');
+    expect($leaseRow->owner)->toBe('replacement-dispatcher');
+    expect((int) $leaseRow->expires_at)->toBe($replacementExpiry);
 });
 
 test('blocks a failed lane while publishing unrelated lanes and returns failure', function (): void {

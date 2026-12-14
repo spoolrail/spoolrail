@@ -7,6 +7,7 @@ namespace Spoolrail\Spoolrail\Outbox;
 use Closure;
 use Illuminate\Contracts\Config\Repository;
 use Illuminate\Contracts\Debug\ExceptionHandler;
+use Illuminate\Support\Facades\Log;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\OutboxException;
 use Spoolrail\Spoolrail\Support\ConfigValue;
@@ -19,20 +20,16 @@ class OutboxDispatcher
 
     private const int WORKER_POLL_PAUSE_MICROSECONDS = 10_000;
 
-    private bool $usesWorkers = false;
+    private const int SHUTDOWN_TIMEOUT_SECONDS = 10;
 
     private ?int $stopSignal = null;
-
-    /**
-     * @var list<Process>
-     */
-    private array $workers = [];
 
     public function __construct(
         private Repository $config,
         private PublishOutbox $publisher,
         private StartOutboxProcess $startProcess,
         private ExceptionHandler $exceptions,
+        private OutboxLeaseStore $leases,
     ) {}
 
     /**
@@ -42,7 +39,42 @@ class OutboxDispatcher
     {
         $concurrencyLimit = $this->concurrencyLimit();
         $this->validateExceptionCooldown();
-        $this->usesWorkers = $concurrencyLimit > 1;
+
+        if ($this->stopSignal !== null || OutboxPublication::highestId() === null) {
+            return true;
+        }
+
+        $lease = $this->leases->acquire();
+
+        if (! $lease instanceof OutboxLease) {
+            return true;
+        }
+
+        try {
+            return $this->dispatchUnderLease($lease, $concurrencyLimit, $writeOutput);
+        } finally {
+            $lease->release();
+        }
+    }
+
+    public function stop(int $signal): void
+    {
+        $this->stopSignal ??= $signal;
+        $this->publisher->stop();
+    }
+
+    /**
+     * @param  Closure(string): void  $writeOutput
+     */
+    private function dispatchUnderLease(
+        OutboxLease $lease,
+        int $concurrencyLimit,
+        Closure $writeOutput,
+    ): bool {
+        if ($this->stopSignal !== null) {
+            return true;
+        }
+
         $highestPublicationId = OutboxPublication::highestId();
 
         if ($highestPublicationId === null) {
@@ -55,32 +87,20 @@ class OutboxDispatcher
             return true;
         }
 
-        if (! $this->usesWorkers) {
-            return ($this->publisher)(OutboxAssignment::fromLanes($highestPublicationId, $lanes));
+        if ($concurrencyLimit === 1) {
+            return ($this->publisher)(
+                OutboxAssignment::fromLanes($highestPublicationId, $lanes),
+                fn (): bool => $this->shouldContinue($lease),
+            );
         }
 
         $this->startProcess->ensureSupported();
 
         return $this->supervise(
+            $lease,
             $this->assignLanes($highestPublicationId, $lanes, $concurrencyLimit),
             $writeOutput,
         );
-    }
-
-    public function stop(int $signal): void
-    {
-        $signal = $this->stopSignal ?? $signal;
-        $this->stopSignal = $signal;
-
-        if (! $this->usesWorkers) {
-            $this->publisher->stop();
-
-            return;
-        }
-
-        foreach ($this->workers as $worker) {
-            $this->signal($worker, $signal);
-        }
     }
 
     /**
@@ -129,10 +149,13 @@ class OutboxDispatcher
      * @param  non-empty-list<OutboxAssignment>  $assignments
      * @param  Closure(string): void  $writeOutput
      */
-    private function supervise(array $assignments, Closure $writeOutput): bool
-    {
-        $startSucceeded = $this->startWorkers($assignments, $writeOutput);
-        $workersSucceeded = $this->waitForWorkers();
+    private function supervise(
+        OutboxLease $lease,
+        array $assignments,
+        Closure $writeOutput,
+    ): bool {
+        [$workers, $startSucceeded] = $this->startWorkers($lease, $assignments, $writeOutput);
+        $workersSucceeded = $this->waitForWorkers($lease, $workers);
 
         return $startSucceeded && $workersSucceeded;
     }
@@ -140,41 +163,41 @@ class OutboxDispatcher
     /**
      * @param  non-empty-list<OutboxAssignment>  $assignments
      * @param  Closure(string): void  $writeOutput
+     * @return array{list<Process>, bool}
      */
-    private function startWorkers(array $assignments, Closure $writeOutput): bool
-    {
+    private function startWorkers(
+        OutboxLease $lease,
+        array $assignments,
+        Closure $writeOutput,
+    ): array {
+        $workers = [];
         $succeeded = true;
 
         foreach ($assignments as $assignment) {
-            if ($this->stopSignal !== null) {
+            if (! $this->shouldContinue($lease)) {
                 break;
             }
 
             try {
-                $this->startWorker($assignment, $writeOutput);
+                $workers[] = ($this->startProcess)($assignment, $writeOutput);
             } catch (Throwable $exception) {
                 $this->report(OutboxException::workerCouldNotStart($exception));
                 $succeeded = false;
             }
         }
 
-        return $succeeded;
+        return [$workers, $succeeded];
     }
 
     /**
-     * @param  Closure(string): void  $writeOutput
+     * @param  list<Process>  $workers
      */
-    private function startWorker(OutboxAssignment $assignment, Closure $writeOutput): void
-    {
-        $worker = ($this->startProcess)($assignment, $writeOutput);
-        $this->workers[] = $worker;
-        $this->signalIfStopping($worker);
-    }
-
-    private function waitForWorkers(): bool
+    private function waitForWorkers(OutboxLease $lease, array $workers): bool
     {
         $succeeded = true;
-        $running = $this->workers;
+        $running = $workers;
+        $signaledWorkers = false;
+        $shutdownDeadline = null;
 
         while ($running !== []) {
             $nextRunning = [];
@@ -187,7 +210,7 @@ class OutboxDispatcher
                         continue;
                     }
 
-                    $exitCode = $worker->wait();
+                    $exitCode = $worker->getExitCode();
 
                     if ($exitCode !== 0) {
                         $succeeded = false;
@@ -208,13 +231,41 @@ class OutboxDispatcher
             }
 
             $running = $nextRunning;
-            usleep(self::WORKER_POLL_PAUSE_MICROSECONDS);
+
+            if (! $signaledWorkers && ! $this->shouldContinue($lease)) {
+                $this->signalWorkers($running, $this->stopSignal ?? SIGTERM);
+                $signaledWorkers = true;
+                $shutdownDeadline = $this->now() + self::SHUTDOWN_TIMEOUT_SECONDS;
+            } elseif ($shutdownDeadline !== null && $this->now() >= $shutdownDeadline) {
+                $this->killRemaining($running);
+                $succeeded = false;
+
+                break;
+            }
+
+            $this->pause();
         }
 
         return $succeeded;
     }
 
-    private function unreportedWorkerFailure(Process $worker, int $exitCode): ?OutboxException
+    private function shouldContinue(OutboxLease $lease): bool
+    {
+        if ($this->stopSignal !== null) {
+            return false;
+        }
+
+        if (! $lease->renewIfDue()) {
+            $this->stop(SIGTERM);
+            $this->logLostLease();
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private function unreportedWorkerFailure(Process $worker, ?int $exitCode): ?OutboxException
     {
         if ($worker->hasBeenSignaled()) {
             if ($this->stopSignal !== null && $worker->getTermSignal() === $this->stopSignal) {
@@ -266,23 +317,61 @@ class OutboxDispatcher
         }
     }
 
-    private function signalIfStopping(Process $worker): void
+    /**
+     * @param  list<Process>  $workers
+     */
+    private function signalWorkers(array $workers, int $signal): void
     {
-        $signal = $this->stopSignal;
-
-        if ($signal !== null) {
-            $this->signal($worker, $signal);
+        foreach ($workers as $worker) {
+            try {
+                $worker->signal($signal);
+            } catch (Throwable) {
+                // A worker may finish between the running check and the signal.
+            }
         }
     }
 
-    private function signal(Process $worker, int $signal): void
+    /**
+     * @param  list<Process>  $workers
+     */
+    private function killRemaining(array $workers): void
+    {
+        foreach ($workers as $worker) {
+            try {
+                $worker->stop(0, SIGKILL);
+            } catch (Throwable) {
+                // Continue terminating remaining workers before releasing the lease.
+            }
+
+            $this->logForcedShutdown();
+        }
+    }
+
+    private function logForcedShutdown(): void
     {
         try {
-            if ($worker->isRunning()) {
-                $worker->signal($signal);
-            }
+            Log::warning('Spoolrail forcefully stopped an unresponsive outbox worker process.');
         } catch (Throwable) {
-            // A worker may finish between the running check and the signal.
+            // Shutdown must complete even when secondary logging fails.
         }
+    }
+
+    private function logLostLease(): void
+    {
+        try {
+            Log::warning('Spoolrail lost the outbox dispatch lease and is stopping the current run.');
+        } catch (Throwable) {
+            // Shutdown must continue even when secondary logging fails.
+        }
+    }
+
+    protected function now(): float
+    {
+        return hrtime(true) / 1_000_000_000;
+    }
+
+    protected function pause(): void
+    {
+        usleep(self::WORKER_POLL_PAUSE_MICROSECONDS);
     }
 }

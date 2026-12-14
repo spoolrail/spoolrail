@@ -2,8 +2,11 @@
 
 declare(strict_types=1);
 
+use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Config\Repository;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
@@ -12,6 +15,7 @@ use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\Outbox\OutboxAssignment;
 use Spoolrail\Spoolrail\Outbox\OutboxDispatcher;
+use Spoolrail\Spoolrail\Outbox\OutboxLeaseStore;
 use Spoolrail\Spoolrail\Outbox\PublishOutbox;
 use Spoolrail\Spoolrail\Outbox\StartOutboxProcess;
 use Spoolrail\Spoolrail\Tests\Concerns\InteractsWithOutbox;
@@ -21,6 +25,10 @@ uses(InteractsWithOutbox::class);
 
 beforeEach(function (): void {
     config()->set('spoolrail.publisher_retries.times', 0);
+});
+
+afterEach(function (): void {
+    CarbonImmutable::setTestNow();
 });
 
 test('keeps serial dispatch in the parent process when concurrency is one', function (): void {
@@ -113,12 +121,12 @@ test('waits for healthy workers without replacing a failed worker', function ():
 
     $failed = Mockery::mock(Process::class);
     $failed->expects('isRunning')->once()->andReturnFalse();
-    $failed->expects('wait')->once()->andReturn(OutboxDispatcher::REPORTED_FAILURE_EXIT_CODE);
+    $failed->expects('getExitCode')->once()->andReturn(OutboxDispatcher::REPORTED_FAILURE_EXIT_CODE);
     $failed->expects('hasBeenSignaled')->once()->andReturnFalse();
 
     $healthy = Mockery::mock(Process::class);
     $healthy->expects('isRunning')->once()->andReturnFalse();
-    $healthy->expects('wait')->once()->andReturn(0);
+    $healthy->expects('getExitCode')->once()->andReturn(0);
 
     $startProcess = Mockery::mock(StartOutboxProcess::class);
     $startProcess->expects('ensureSupported');
@@ -144,12 +152,12 @@ test('reports unexpected non-zero worker exits but suppresses cooperative shutdo
 
     $crashed = Mockery::mock(Process::class);
     $crashed->expects('isRunning')->once()->andReturnFalse();
-    $crashed->expects('wait')->once()->andReturn(255);
+    $crashed->expects('getExitCode')->once()->andReturn(255);
     $crashed->expects('hasBeenSignaled')->once()->andReturnFalse();
 
     $killed = Mockery::mock(Process::class);
     $killed->expects('isRunning')->once()->andReturnFalse();
-    $killed->expects('wait')->once()->andReturn(137);
+    $killed->expects('getExitCode')->once()->andReturn(137);
     $killed->expects('hasBeenSignaled')->once()->andReturnTrue();
     $killed->expects('getTermSignal')->once()->andReturn(SIGKILL);
 
@@ -170,6 +178,7 @@ test('reports unexpected non-zero worker exits but suppresses cooperative shutdo
         app(PublishOutbox::class),
         $startProcess,
         $handler,
+        app(OutboxLeaseStore::class),
     );
 
     // --- Act ---
@@ -183,6 +192,53 @@ test('reports unexpected non-zero worker exits but suppresses cooperative shutdo
     ]);
 });
 
+test('reports OutboxException when a real worker subprocess is terminated by an external signal', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.concurrency', 2);
+    stageOutboxLane('events', 'orders', 1);
+
+    $process = new Process([
+        PHP_BINARY,
+        '-r',
+        'exec("kill -KILL ".getmypid()); usleep(1000000);',
+    ], timeout: 10);
+
+    $startProcess = Mockery::mock(StartOutboxProcess::class);
+    $startProcess->expects('ensureSupported');
+    $startProcess->expects('__invoke')
+        ->once()
+        ->andReturnUsing(function () use ($process): Process {
+            $process->start();
+
+            return $process;
+        });
+
+    $reported = [];
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->expects('report')
+        ->once()
+        ->andReturnUsing(function (Throwable $exception) use (&$reported): void {
+            $reported[] = $exception;
+        });
+
+    $dispatcher = new OutboxDispatcher(
+        app('config'),
+        app(PublishOutbox::class),
+        $startProcess,
+        $handler,
+        app(OutboxLeaseStore::class),
+    );
+
+    // --- Act ---
+    $succeeded = $dispatcher(static function (): void {});
+
+    // --- Assert ---
+    expect($succeeded)->toBeFalse();
+    expect($reported)->toHaveCount(1);
+    expect($reported[0])->toBeInstanceOf(OutboxException::class);
+    expect($reported[0]->getMessage())->toBe('Spoolrail outbox worker process was terminated by signal [9].');
+});
+
 test('does not report worker termination caused by the cooperative stop signal', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.outbox.concurrency', 2);
@@ -191,7 +247,7 @@ test('does not report worker termination caused by the cooperative stop signal',
     $dispatcher = null;
     $worker = Mockery::mock(Process::class);
     $worker->expects('isRunning')
-        ->times(3)
+        ->twice()
         ->andReturnUsing(function () use (&$dispatcher): bool {
             static $calls = 0;
             $calls++;
@@ -202,10 +258,10 @@ test('does not report worker termination caused by the cooperative stop signal',
                 return true;
             }
 
-            return $calls === 2;
+            return false;
         });
     $worker->expects('signal')->once()->with(SIGTERM);
-    $worker->expects('wait')->once()->andReturn(143);
+    $worker->expects('getExitCode')->once()->andReturn(143);
     $worker->expects('hasBeenSignaled')->once()->andReturnTrue();
     $worker->expects('getTermSignal')->once()->andReturn(SIGTERM);
 
@@ -221,6 +277,7 @@ test('does not report worker termination caused by the cooperative stop signal',
         app(PublishOutbox::class),
         $startProcess,
         $handler,
+        app(OutboxLeaseStore::class),
     );
 
     // --- Act ---
@@ -239,7 +296,7 @@ test('forwards cooperative termination to every worker and waits for them', func
     $dispatcher = null;
     $first = Mockery::mock(Process::class);
     $first->expects('isRunning')
-        ->times(3)
+        ->twice()
         ->andReturnUsing(function () use (&$dispatcher): bool {
             static $calls = 0;
             $calls++;
@@ -250,15 +307,15 @@ test('forwards cooperative termination to every worker and waits for them', func
                 return true;
             }
 
-            return $calls === 2;
+            return false;
         });
     $first->expects('signal')->once()->with(SIGTERM);
-    $first->expects('wait')->once()->andReturn(0);
+    $first->expects('getExitCode')->once()->andReturn(0);
 
     $second = Mockery::mock(Process::class);
     $second->expects('isRunning')->twice()->andReturn(true, false);
     $second->expects('signal')->once()->with(SIGTERM);
-    $second->expects('wait')->once()->andReturn(0);
+    $second->expects('getExitCode')->once()->andReturn(0);
 
     $startProcess = Mockery::mock(StartOutboxProcess::class);
     $startProcess->expects('ensureSupported');
@@ -269,6 +326,7 @@ test('forwards cooperative termination to every worker and waits for them', func
         app(PublishOutbox::class),
         $startProcess,
         app(ExceptionHandler::class),
+        app(OutboxLeaseStore::class),
     );
 
     // --- Act ---
@@ -276,6 +334,134 @@ test('forwards cooperative termination to every worker and waits for them', func
 
     // --- Assert ---
     expect($succeeded)->toBeTrue();
+});
+
+test('forcefully stops unresponsive workers after the shutdown deadline without reporting a crash', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.concurrency', 2);
+    stageOutboxLane('events', 'orders', 1);
+
+    $clock = 100.0;
+    $dispatcher = null;
+
+    $worker = Mockery::mock(Process::class);
+    $worker->expects('isRunning')
+        ->twice()
+        ->andReturnUsing(function () use (&$dispatcher): bool {
+            static $calls = 0;
+            $calls++;
+
+            if ($calls === 1) {
+                $dispatcher->stop(SIGTERM);
+            }
+
+            return true;
+        });
+    $worker->expects('signal')->once()->with(SIGTERM);
+    $worker->expects('stop')->once()->with(0, SIGKILL)->andReturn(137);
+
+    $startProcess = Mockery::mock(StartOutboxProcess::class);
+    $startProcess->expects('ensureSupported');
+    $startProcess->expects('__invoke')->once()->andReturn($worker);
+
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->shouldNotReceive('report');
+
+    Log::shouldReceive('warning')
+        ->once()
+        ->with('Spoolrail forcefully stopped an unresponsive outbox worker process.');
+
+    $dispatcher = new class(app('config'), app(PublishOutbox::class), $startProcess, $handler, app(OutboxLeaseStore::class), $clock) extends OutboxDispatcher
+    {
+        public function __construct(
+            Repository $config,
+            PublishOutbox $publisher,
+            StartOutboxProcess $startProcess,
+            ExceptionHandler $exceptions,
+            OutboxLeaseStore $lease,
+            private float &$clock,
+        ) {
+            parent::__construct($config, $publisher, $startProcess, $exceptions, $lease);
+        }
+
+        protected function now(): float
+        {
+            return $this->clock;
+        }
+
+        protected function pause(): void
+        {
+            $this->clock += 10.0;
+        }
+    };
+
+    // --- Act ---
+    $succeeded = $dispatcher(static function (): void {});
+
+    // --- Assert ---
+    $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+
+    expect($succeeded)->toBeFalse();
+    expect((int) $leaseRow->expires_at)->toBe(0);
+});
+
+test('stops concurrent workers when the dispatch lease is lost mid-run', function (): void {
+    // --- Arrange ---
+    CarbonImmutable::setTestNow('2026-08-06 12:00:00 UTC');
+    config()->set('spoolrail.outbox.concurrency', 2);
+    stageOutboxLane('events', 'orders', 1);
+
+    $replacementExpiry = CarbonImmutable::parse('2026-08-06 12:10:00 UTC')->getTimestamp();
+
+    $worker = Mockery::mock(Process::class);
+    $worker->expects('isRunning')
+        ->twice()
+        ->andReturnUsing(function () use ($replacementExpiry): bool {
+            static $calls = 0;
+            $calls++;
+
+            if ($calls === 1) {
+                DB::table(OutboxLeaseStore::TABLE)
+                    ->where('name', OutboxLeaseStore::LOCK_NAME)
+                    ->update([
+                        'owner' => 'replacement-dispatcher',
+                        'expires_at' => $replacementExpiry,
+                    ]);
+                CarbonImmutable::setTestNow('2026-08-06 12:00:25 UTC');
+
+                return true;
+            }
+
+            return false;
+        });
+    $worker->expects('signal')->once()->with(SIGTERM);
+    $worker->expects('getExitCode')->once()->andReturn(0);
+
+    $startProcess = Mockery::mock(StartOutboxProcess::class);
+    $startProcess->expects('ensureSupported');
+    $startProcess->expects('__invoke')->once()->andReturn($worker);
+
+    Log::shouldReceive('warning')
+        ->once()
+        ->with('Spoolrail lost the outbox dispatch lease and is stopping the current run.');
+
+    $dispatcher = new OutboxDispatcher(
+        app('config'),
+        app(PublishOutbox::class),
+        $startProcess,
+        app(ExceptionHandler::class),
+        app(OutboxLeaseStore::class),
+    );
+
+    // --- Act ---
+    $succeeded = $dispatcher(static function (): void {});
+
+    // --- Assert ---
+    $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+
+    expect($succeeded)->toBeTrue();
+    expect($leaseRow->owner)->toBe('replacement-dispatcher');
+    expect((int) $leaseRow->expires_at)->toBe($replacementExpiry);
 });
 
 test('drains sibling worker pipes concurrently while waiting for earlier workers', function (): void {
@@ -327,6 +513,7 @@ test('drains sibling worker pipes concurrently while waiting for earlier workers
         app(PublishOutbox::class),
         $startProcess,
         app(ExceptionHandler::class),
+        app(OutboxLeaseStore::class),
     );
 
     try {
@@ -396,7 +583,7 @@ function successfulOutboxProcess(): Process
 {
     $process = Mockery::mock(Process::class);
     $process->expects('isRunning')->once()->andReturnFalse();
-    $process->expects('wait')->once()->andReturn(0);
+    $process->expects('getExitCode')->once()->andReturn(0);
 
     return $process;
 }
