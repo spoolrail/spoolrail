@@ -85,12 +85,14 @@ class Connection
      * @internal
      *
      * @param  array<string, string>  $headers
+     * @param  (Closure(): bool)|null  $shouldContinue
      */
     public function publishStored(
         string $topic,
         string $body,
         array $headers,
         ?string $orderingKey,
+        ?Closure $shouldContinue = null,
     ): void {
         $message = $this->envelope->decode($body);
         $driver = $this->driver();
@@ -114,6 +116,7 @@ class Connection
             $body,
             $headers,
             $orderingKey,
+            $shouldContinue,
         );
     }
 
@@ -208,6 +211,7 @@ class Connection
     /**
      * @param  Driver<covariant mixed>  $driver
      * @param  array<string, string>  $headers
+     * @param  (Closure(): bool)|null  $shouldContinue
      */
     private function publishToBroker(
         Driver $driver,
@@ -218,6 +222,7 @@ class Connection
         string $body,
         array $headers,
         ?string $orderingKey,
+        ?Closure $shouldContinue = null,
     ): void {
         try {
             $this->publishWithRetries(
@@ -228,6 +233,7 @@ class Connection
                 $body,
                 $headers,
                 $orderingKey,
+                $shouldContinue,
             );
         } catch (Throwable $failure) {
             if (! $failure instanceof ConfigurationException && ! $failure instanceof InvalidMessageException) {
@@ -258,6 +264,7 @@ class Connection
     /**
      * @param  Driver<covariant mixed>  $driver
      * @param  array<string, string>  $headers
+     * @param  (Closure(): bool)|null  $shouldContinue
      */
     private function publishWithRetries(
         Driver $driver,
@@ -267,6 +274,7 @@ class Connection
         string $body,
         array $headers,
         ?string $orderingKey,
+        ?Closure $shouldContinue = null,
     ): void {
         $unknownFailure = null;
 
@@ -287,7 +295,15 @@ class Connection
                     throw $unknownFailure ?? $failure;
                 }
 
+                if ($shouldContinue instanceof Closure && ! $shouldContinue()) {
+                    throw $unknownFailure ?? $failure;
+                }
+
                 Sleep::for($delayMilliseconds)->milliseconds();
+
+                if ($shouldContinue instanceof Closure && ! $shouldContinue()) {
+                    throw $unknownFailure ?? $failure;
+                }
             }
         }
     }

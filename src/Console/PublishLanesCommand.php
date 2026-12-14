@@ -27,12 +27,12 @@ class PublishLanesCommand extends Command
         ExceptionHandler $exceptions,
     ): int {
         try {
-            $assignment = $this->readAssignment();
-
             $this->trap(
                 fn (): array => [SIGINT, SIGTERM, SIGQUIT],
                 fn () => $publisher->stop(),
             );
+
+            $assignment = $this->readAssignment();
 
             return $publisher($assignment)
                 ? self::SUCCESS

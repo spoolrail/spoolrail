@@ -76,6 +76,7 @@ test('writes uncaught worker exceptions to stderr, reports them, and returns the
         ->makePartial()
         ->shouldAllowMockingProtectedMethods();
     $command->setOutput(new OutputStyle(new ArrayInput([]), $consoleOutput));
+    $command->allows('trap');
     $command->expects('readAssignment')->once()->andThrow($failure);
 
     // --- Act ---
@@ -103,6 +104,7 @@ test('returns failure when reporting an uncaught worker exception throws', funct
         ->makePartial()
         ->shouldAllowMockingProtectedMethods();
     $command->setOutput(new OutputStyle(new ArrayInput([]), $consoleOutput));
+    $command->allows('trap');
     $command->expects('readAssignment')->once()->andThrow($failure);
 
     // --- Act ---

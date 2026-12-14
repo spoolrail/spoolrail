@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Outbox;
 
+use Closure;
 use Illuminate\Contracts\Config\Repository;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -31,9 +32,12 @@ class PublishOutbox
         private Repository $config,
     ) {}
 
-    public function __invoke(OutboxAssignment $assignment): bool
+    /**
+     * @param  (Closure(): bool)|null  $shouldContinue
+     */
+    public function __invoke(OutboxAssignment $assignment, ?Closure $shouldContinue = null): bool
     {
-        return $this->publishAssignedLanes($assignment, $this->exceptionCooldown());
+        return $this->publishAssignedLanes($assignment, $this->exceptionCooldown(), $shouldContinue);
     }
 
     public function stop(): void
@@ -41,8 +45,18 @@ class PublishOutbox
         $this->shouldStop = true;
     }
 
-    private function publishAssignedLanes(OutboxAssignment $assignment, int $cooldown): bool
-    {
+    /**
+     * @param  (Closure(): bool)|null  $shouldContinue
+     */
+    private function publishAssignedLanes(
+        OutboxAssignment $assignment,
+        int $cooldown,
+        ?Closure $shouldContinue,
+    ): bool {
+        if (! $this->canContinue($shouldContinue)) {
+            return true;
+        }
+
         $heads = OutboxPublication::query()
             ->select(['id', 'last_error'])
             ->whereIn('id', $assignment->laneHeadIds)
@@ -52,7 +66,7 @@ class PublishOutbox
         $failed = false;
 
         while (($head = $this->pullNextHead($fresh, $retries)) instanceof OutboxPublication) {
-            if ($this->shouldStop) {
+            if (! $this->canContinue($shouldContinue)) {
                 break;
             }
 
@@ -62,7 +76,7 @@ class PublishOutbox
                 continue;
             }
 
-            if (! $this->publish($publication, $cooldown)) {
+            if (! $this->publish($publication, $cooldown, $shouldContinue)) {
                 $failed = true;
 
                 continue;
@@ -127,8 +141,14 @@ class PublishOutbox
         $retries[] = $head;
     }
 
-    private function publish(OutboxPublication $publication, int $cooldown): bool
-    {
+    /**
+     * @param  (Closure(): bool)|null  $shouldContinue
+     */
+    private function publish(
+        OutboxPublication $publication,
+        int $cooldown,
+        ?Closure $shouldContinue,
+    ): bool {
         try {
             if (! is_array($publication->message)) {
                 throw InvalidMessageException::mustBeObject();
@@ -141,6 +161,7 @@ class PublishOutbox
                 json_encode($publication->message, JSON_THROW_ON_ERROR),
                 $headers,
                 $publication->ordering_key,
+                fn (): bool => $this->canContinue($shouldContinue),
             );
         } catch (Throwable $exception) {
             $this->recordFailure($publication, $exception);
@@ -162,6 +183,14 @@ class PublishOutbox
         }
 
         return true;
+    }
+
+    /**
+     * @param  (Closure(): bool)|null  $shouldContinue
+     */
+    private function canContinue(?Closure $shouldContinue): bool
+    {
+        return ! $this->shouldStop && (! $shouldContinue instanceof Closure || $shouldContinue());
     }
 
     /**
