@@ -77,7 +77,7 @@ function runConsumerPropertySeed(int $seed, bool $batchSettlement, array &$repor
 {
     $lockStore = new ArrayStore;
     $storeName = "property_consumer_locks_$seed";
-    Cache::extend($storeName, static fn (): Repository => Cache::repository($lockStore));
+    Cache::extend($storeName, fn (): Repository => Cache::repository($lockStore));
     config()->set("cache.stores.$storeName", ['driver' => $storeName]);
     config()->set('spoolrail.handoff_idempotency.cache_store', $storeName);
 
