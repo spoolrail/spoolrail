@@ -94,6 +94,29 @@ test('reports Pub/Sub resource exhaustion as not sent so publication can retry',
     expect($caught?->getPrevious())->toBe($failure);
 });
 
+test('reports a Pub/Sub authentication domain failure as not sent', function (): void {
+    // --- Arrange ---
+    $failure = new DomainException('OpenSSL unable to validate key');
+    $topic = Mockery::mock(Topic::class);
+    $topic->expects('publish')->once()->andThrow($failure);
+    $publisher = Mockery::mock(PubSubClient::class);
+    $publisher->expects('topic')->with('orders')->andReturn($topic);
+    $driver = pubSubDriver($publisher);
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $driver->publish('orders', pubSubMessageBody(), []);
+    } catch (PublicationException $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught?->outcome)->toBe(PublicationOutcome::NotSent);
+    expect($caught?->getPrevious())->toBe($failure);
+});
+
 test('reports an unknown outcome when Pub/Sub returns no message ID', function (): void {
     // --- Arrange ---
     $topic = Mockery::mock(Topic::class);

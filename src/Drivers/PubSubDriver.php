@@ -6,6 +6,7 @@ namespace Spoolrail\Spoolrail\Drivers;
 
 use Carbon\CarbonImmutable;
 use Closure;
+use DomainException;
 use Google\ApiCore\ApiException;
 use Google\Cloud\Core\Exception\ServiceException;
 use Google\Cloud\PubSub\PubSubClient;
@@ -98,7 +99,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             $result = $this->publisher->topic(ResourceName::topic($topic))->publish($publication);
         } catch (ConfigurationException|InvalidMessageException $exception) {
             throw $exception;
-        } catch (InvalidArgumentException $exception) {
+        } catch (DomainException|InvalidArgumentException $exception) {
             throw PublicationException::notSent($exception);
         } catch (ServiceException $exception) {
             throw $this->publicationFailure($exception);

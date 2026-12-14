@@ -24,6 +24,7 @@
     },
     "require": {
         "ext-curl": "*",
+        "ext-openssl": "*",
         "ext-pcntl": "*",
         "ext-pdo": "*",
         "php": "^8.4",
