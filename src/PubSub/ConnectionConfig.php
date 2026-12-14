@@ -23,6 +23,10 @@ readonly class ConnectionConfig
 {
     private const string PUBSUB_SCOPE = 'https://www.googleapis.com/auth/pubsub';
 
+    private const string BASE64_CREDENTIAL_PREFIX = 'base64:';
+
+    private const int MINIMUM_RSA_KEY_BITS = 2_048;
+
     private ?FetchAuthTokenCache $credentials;
 
     /**
@@ -221,27 +225,13 @@ readonly class ConnectionConfig
 
     private function resolveCredentials(): ?FetchAuthTokenCache
     {
-        $path = $this->optionalString('credentials');
+        $source = $this->optionalString('credentials');
 
-        if ($path === null) {
+        if ($source === null) {
             return null;
         }
 
-        if (! is_file($path) || ! is_readable($path)) {
-            $this->reject('credentials', 'must identify a readable JSON file');
-        }
-
-        $contents = file_get_contents($path);
-
-        if (! is_string($contents)) {
-            $this->reject('credentials', 'must identify a readable JSON file');
-        }
-
-        try {
-            $credential = json_decode($contents, true, flags: JSON_THROW_ON_ERROR);
-        } catch (JsonException $exception) {
-            $this->reject('credentials', 'must contain valid JSON', $exception);
-        }
+        $credential = $this->decodeCredentialJson($this->credentialContents($source));
 
         if (! is_array($credential) || ($credential['type'] ?? null) !== 'service_account') {
             $this->reject('credentials', 'must contain a service-account credential');
@@ -250,10 +240,119 @@ readonly class ConnectionConfig
         try {
             $credentials = new ServiceAccountCredentials(self::PUBSUB_SCOPE, $credential);
             $credentials->useJwtAccessWithScope();
-
-            return new FetchAuthTokenCache($credentials, [], new MemoryCacheItemPool);
         } catch (Throwable $exception) {
             $this->reject('credentials', 'must contain a valid service-account credential', $exception);
+        }
+
+        $this->assertValidServiceAccountCredential($credential);
+
+        return new FetchAuthTokenCache($credentials, [], new MemoryCacheItemPool);
+    }
+
+    private function credentialContents(string $source): string
+    {
+        $trimmed = ltrim($source);
+
+        if (str_starts_with($trimmed, self::BASE64_CREDENTIAL_PREFIX)) {
+            return $this->decodeBase64Credentials(substr($trimmed, strlen(self::BASE64_CREDENTIAL_PREFIX)));
+        }
+
+        if (str_starts_with($trimmed, '{')) {
+            return $trimmed;
+        }
+
+        return $this->readCredentialFile($source);
+    }
+
+    private function decodeBase64Credentials(string $encoded): string
+    {
+        if (trim($encoded) === '') {
+            $this->reject('credentials', 'must contain valid base64');
+        }
+
+        $decoded = base64_decode($encoded, true);
+
+        if ($decoded === false || $decoded === '') {
+            $this->reject('credentials', 'must contain valid base64');
+        }
+
+        return $decoded;
+    }
+
+    private function readCredentialFile(string $path): string
+    {
+        if (! is_file($path) || ! is_readable($path)) {
+            $this->reject(
+                'credentials',
+                'must identify a readable JSON file, contain a JSON object, or use a base64: prefix',
+            );
+        }
+
+        $contents = file_get_contents($path);
+
+        if (! is_string($contents)) {
+            $this->reject(
+                'credentials',
+                'must identify a readable JSON file, contain a JSON object, or use a base64: prefix',
+            );
+        }
+
+        return $contents;
+    }
+
+    private function decodeCredentialJson(string $contents): mixed
+    {
+        try {
+            return json_decode($contents, true, flags: JSON_THROW_ON_ERROR);
+        } catch (JsonException $exception) {
+            $this->reject('credentials', 'must contain valid JSON', $exception);
+        }
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $credential
+     */
+    private function assertValidServiceAccountCredential(array $credential): void
+    {
+        $clientEmail = $credential['client_email'] ?? null;
+
+        if (! is_string($clientEmail) || trim($clientEmail) === '') {
+            $this->reject('credentials', 'must contain a valid service-account credential');
+        }
+
+        $privateKey = $credential['private_key'] ?? null;
+
+        if (
+            ! is_string($privateKey)
+            || trim($privateKey) === ''
+            || str_contains($privateKey, "\0")
+            || str_starts_with(strtolower(ltrim($privateKey)), 'file://')
+        ) {
+            $this->reject('credentials', 'must contain a valid service-account private key');
+        }
+
+        $key = openssl_pkey_get_private($privateKey, '');
+
+        if ($key === false) {
+            $this->drainOpenSslErrors();
+            $this->reject('credentials', 'must contain a valid service-account private key');
+        }
+
+        $details = openssl_pkey_get_details($key);
+
+        if (
+            ! is_array($details)
+            || ($details['type'] ?? null) !== OPENSSL_KEYTYPE_RSA
+            || ! is_int($details['bits'] ?? null)
+            || $details['bits'] < self::MINIMUM_RSA_KEY_BITS
+        ) {
+            $this->reject('credentials', 'must contain a valid service-account private key');
+        }
+    }
+
+    private function drainOpenSslErrors(): void
+    {
+        while (openssl_error_string() !== false) {
         }
     }
 

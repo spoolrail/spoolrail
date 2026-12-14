@@ -90,12 +90,7 @@ test('accepts ten minutes as the Pub/Sub acknowledgment deadline', function (): 
 
 test('supplies configured service-account credentials to clients', function (): void {
     // --- Arrange ---
-    $path = temporaryPubSubCredential([
-        'type' => 'service_account',
-        'project_id' => 'credential-project',
-        'client_email' => 'spoolrail@credential-project.iam.gserviceaccount.com',
-        'private_key' => "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n",
-    ]);
+    $path = temporaryPubSubCredential(validPubSubServiceAccountCredential('credential-project'));
 
     try {
         // --- Act ---
@@ -116,6 +111,38 @@ test('supplies configured service-account credentials to clients', function (): 
         unlink($path);
     }
 });
+
+test('loads inline JSON and base64 service-account credentials for production clients', function (string $credentials): void {
+    // --- Arrange ---
+    $publisherHandler = new MockHandler([new Response(200, [], '{"messageIds":["inline-message"]}')]);
+    $authHttpHandler = static fn (): never => throw new RuntimeException('Unexpected OAuth2 token exchange.');
+
+    $config = new ConnectionConfig('production', [
+        'project_id' => 'warehouse',
+        'endpoint' => 'europe-west1-pubsub.googleapis.com:443',
+        'credentials' => $credentials,
+    ]);
+    $publisher = new PubSubClient([
+        ...$config->singleAttemptClientOptions(),
+        'credentialsConfig' => ['authHttpHandler' => $authHttpHandler],
+        'transportConfig' => ['rest' => ['httpHandler' => $publisherHandler]],
+    ]);
+
+    // --- Act ---
+    $publisher->topic('orders')->publish(['data' => 'order-created']);
+
+    // --- Assert ---
+    expect($config->clientOptions()['credentials'])->toBeInstanceOf(FetchAuthTokenCache::class);
+    expect($config->clientOptions())->not->toHaveKey('credentialsConfig');
+    expect($publisherHandler->getLastRequest()?->getHeaderLine('Authorization'))->toStartWith('Bearer ');
+})->with([
+    'inline JSON' => fn (): string => '  '.json_encode(validPubSubServiceAccountCredential(), JSON_THROW_ON_ERROR),
+    'base64 JSON' => fn (): string => " \nbase64:".chunk_split(
+        base64_encode(json_encode(validPubSubServiceAccountCredential(), JSON_THROW_ON_ERROR)),
+        64,
+        "\n",
+    ),
+]);
 
 test('routes publishing and consumption through the CI emulator without authentication', function (): void {
     // --- Arrange ---
@@ -337,16 +364,20 @@ test('rejects emulator routing alongside an explicit production endpoint', funct
     ]))->toThrow(ConfigurationException::class, '[endpoint] cannot be configured together with PUBSUB_EMULATOR_HOST');
 });
 
-test('rejects emulator routing before loading explicit credentials', function (): void {
+test('rejects emulator routing before loading explicit credentials', function (string $credentials): void {
     // --- Arrange ---
     putenv('PUBSUB_EMULATOR_HOST=pubsub:8085');
 
     // --- Act & Assert ---
     expect(fn (): ConnectionConfig => new ConnectionConfig('production', [
         'project_id' => 'warehouse-production',
-        'credentials' => '/not-mounted/production-credentials.json',
+        'credentials' => $credentials,
     ]))->toThrow(ConfigurationException::class, '[credentials] cannot be configured together with PUBSUB_EMULATOR_HOST');
-});
+})->with([
+    'file path' => ['/not-mounted/production-credentials.json'],
+    'inline JSON' => ['{'],
+    'base64' => ['base64:!!!'],
+]);
 
 test('rejects emulator conflicts introduced after configuration construction', function (): void {
     // --- Arrange ---
@@ -520,6 +551,102 @@ test('preserves the underlying cause when parsing or loading explicit credential
     'incomplete service account' => [json_encode(['type' => 'service_account'], JSON_THROW_ON_ERROR), 'must contain a valid service-account credential'],
 ]);
 
+test('rejects invalid inline or base64 credentials instead of falling back to ADC', function (string $credentials, string $message): void {
+    expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', [
+        'project_id' => 'spoolrail-production',
+        'credentials' => $credentials,
+    ]))->toThrow(ConfigurationException::class, $message);
+})->with([
+    'empty base64 payload' => ['base64:', 'must contain valid base64'],
+    'whitespace base64 payload' => ['base64:   ', 'must contain valid base64'],
+    'padding-only base64 payload' => ['base64:====', 'must contain valid base64'],
+    'invalid base64' => ['base64:!!!', 'must contain valid base64'],
+    'base64 invalid JSON' => ['base64:'.base64_encode('{'), 'must contain valid JSON'],
+    'invalid inline JSON' => ['{', 'must contain valid JSON'],
+    'inline non-service-account credential' => [json_encode(['type' => 'external_account'], JSON_THROW_ON_ERROR), 'must contain a service-account credential'],
+    'base64 non-service-account credential' => ['base64:'.base64_encode(json_encode(['type' => 'external_account'], JSON_THROW_ON_ERROR)), 'must contain a service-account credential'],
+]);
+
+test('rejects service-account credentials with an invalid client email', function (mixed $clientEmail): void {
+    // --- Arrange ---
+    $credential = [
+        ...validPubSubServiceAccountCredential(),
+        'client_email' => $clientEmail,
+    ];
+
+    // --- Act & Assert ---
+    expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', [
+        'project_id' => 'spoolrail-production',
+        'credentials' => json_encode($credential, JSON_THROW_ON_ERROR),
+    ]))->toThrow(ConfigurationException::class, 'must contain a valid service-account credential');
+})->with([
+    'null' => [null],
+    'empty string' => [''],
+    'whitespace' => ['   '],
+    'non-string' => [['bot@warehouse.iam.gserviceaccount.com']],
+]);
+
+test('rejects service-account credentials with an invalid private key and clears OpenSSL errors', function (mixed $privateKey): void {
+    // --- Arrange ---
+    while (openssl_error_string() !== false) {
+    }
+
+    $credential = [
+        ...validPubSubServiceAccountCredential(),
+        'private_key' => $privateKey,
+    ];
+
+    // --- Act & Assert ---
+    expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', [
+        'project_id' => 'spoolrail-production',
+        'credentials' => json_encode($credential, JSON_THROW_ON_ERROR),
+    ]))->toThrow(ConfigurationException::class, 'must contain a valid service-account private key');
+
+    expect(openssl_error_string())->toBeFalse();
+})->with([
+    'double-escaped newlines' => fn (): string => str_replace("\n", '\\n', validPubSubPrivateKey()),
+    'flattened to spaces' => fn (): string => trim(str_replace("\n", ' ', validPubSubPrivateKey())),
+    'short RSA key' => function (): string {
+        openssl_pkey_export(openssl_pkey_new(['private_key_bits' => 1_024]), $key);
+
+        return $key;
+    },
+    'elliptic-curve key' => function (): string {
+        openssl_pkey_export(openssl_pkey_new([
+            'private_key_type' => OPENSSL_KEYTYPE_EC,
+            'curve_name' => 'prime256v1',
+        ]), $key);
+
+        return $key;
+    },
+    'passphrase-protected key' => function (): string {
+        openssl_pkey_export(openssl_pkey_new(['private_key_bits' => 2_048]), $key, 'secret');
+
+        return $key;
+    },
+    'non-string' => [123],
+]);
+
+test('rejects a file URI in the service-account private key field', function (): void {
+    // --- Arrange ---
+    $keyPath = tempnam(sys_get_temp_dir(), 'spoolrail-pubsub-key-');
+    file_put_contents($keyPath, validPubSubPrivateKey());
+    $credential = [
+        ...validPubSubServiceAccountCredential(),
+        'private_key' => "file://$keyPath",
+    ];
+
+    try {
+        // --- Act & Assert ---
+        expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', [
+            'project_id' => 'spoolrail-production',
+            'credentials' => json_encode($credential, JSON_THROW_ON_ERROR),
+        ]))->toThrow(ConfigurationException::class, 'must contain a valid service-account private key');
+    } finally {
+        unlink($keyPath);
+    }
+});
+
 test('rejects invalid connection settings', function (array $changes, string $message): void {
     expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', [
         'project_id' => 'spoolrail-production',
@@ -541,7 +668,7 @@ test('rejects invalid connection settings', function (array $changes, string $me
     'non-canonical connection timeout' => [['connection_timeout' => ' 3 '], 'must be a positive integer'],
     'boolean connection timeout' => [['connection_timeout' => true], 'must be a positive integer'],
     'zero connection timeout' => [['connection_timeout' => 0], 'must be a positive integer'],
-    'missing credential file' => [['credentials' => '/missing/spoolrail-pubsub.json'], 'must identify a readable JSON file'],
+    'missing credential file' => [['credentials' => '/missing/spoolrail-pubsub.json'], 'must identify a readable JSON file, contain a JSON object, or use a base64: prefix'],
 ]);
 
 test('configures the Pub/Sub connect timeout on subscriber HTTP requests', function (array $overrides, int $expectedTimeout): void {
@@ -614,4 +741,28 @@ function temporaryPubSubCredential(array $credential): string
     file_put_contents($path, json_encode($credential, JSON_THROW_ON_ERROR));
 
     return $path;
+}
+
+function validPubSubPrivateKey(): string
+{
+    static $privateKey = null;
+
+    if ($privateKey === null) {
+        openssl_pkey_export(openssl_pkey_new(['private_key_bits' => 2_048]), $privateKey);
+    }
+
+    return $privateKey;
+}
+
+/**
+ * @return array<string, mixed>
+ */
+function validPubSubServiceAccountCredential(string $projectId = 'warehouse'): array
+{
+    return [
+        'type' => 'service_account',
+        'project_id' => $projectId,
+        'client_email' => "spoolrail@$projectId.iam.gserviceaccount.com",
+        'private_key' => validPubSubPrivateKey(),
+    ];
 }
