@@ -50,6 +50,7 @@ If you use Fork and hooks misbehave, see [this issue](https://github.com/fork-de
 | Command                  | Purpose                                            |
 | ------------------------ | -------------------------------------------------- |
 | `composer test`          | Run the default suite.                             |
+| `composer test:property` | Run the stateful property test suite.              |
 | `composer test:external` | Run billable tests against real cloud services.    |
 | `composer format`        | Run Laravel Pint and Prettier formatting.          |
 | `composer format:check`  | Check Laravel Pint and Prettier formatting.        |

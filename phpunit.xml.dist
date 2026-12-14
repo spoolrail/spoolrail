@@ -25,6 +25,10 @@
         <testsuite name="Unit">
             <directory>tests/Unit</directory>
         </testsuite>
+        <!-- Kept outside Default so pest mutation testing runs only deterministic tests. -->
+        <testsuite name="Property">
+            <directory>tests/Property</directory>
+        </testsuite>
         <testsuite name="Arch">
             <file>tests/ArchTest.php</file>
         </testsuite>

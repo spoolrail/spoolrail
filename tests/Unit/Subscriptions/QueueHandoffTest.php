@@ -78,13 +78,15 @@ test('supports a failover cache store backed by a lockable store', function (): 
 
     // --- Act ---
     $handoff->push($subscription, $message, $queue);
-    $handoff->push($subscription, $message, $queue);
+    $duplicateOutcome = $handoff->push($subscription, $message, $queue);
     $queuedBeforeExpiry = DB::connection('testing')->table('jobs')->count();
 
     $this->travel(61)->seconds();
-    $handoff->push($subscription, $message, $queue);
+    $afterExpiryOutcome = $handoff->push($subscription, $message, $queue);
 
     // --- Assert ---
+    expect($duplicateOutcome)->toBe(HandoffOutcome::AlreadyCompleted);
+    expect($afterExpiryOutcome)->toBe(HandoffOutcome::Queued);
     expect($queuedBeforeExpiry)->toBe(1);
     expect(DB::connection('testing')->table('jobs')->count())->toBe(2);
 });
@@ -105,13 +107,15 @@ test('supports a memoized cache store wrapping a lockable store', function (): v
 
     // --- Act ---
     $handoff->push($subscription, $message, $queue);
-    $handoff->push($subscription, $message, $queue);
+    $duplicateOutcome = $handoff->push($subscription, $message, $queue);
     $queuedBeforeExpiry = DB::connection('testing')->table('jobs')->count();
 
     $this->travel(61)->seconds();
-    $handoff->push($subscription, $message, $queue);
+    $afterExpiryOutcome = $handoff->push($subscription, $message, $queue);
 
     // --- Assert ---
+    expect($duplicateOutcome)->toBe(HandoffOutcome::AlreadyCompleted);
+    expect($afterExpiryOutcome)->toBe(HandoffOutcome::Queued);
     expect($queuedBeforeExpiry)->toBe(1);
     expect(DB::connection('testing')->table('jobs')->count())->toBe(2);
 });
@@ -943,13 +947,15 @@ test('reads database completion locks from the write connection and honors expir
 
     // --- Act ---
     $handoff->push($subscription, $message, $queue);
-    $handoff->push($subscription, $message, $queue);
+    $duplicateOutcome = $handoff->push($subscription, $message, $queue);
     $queuedBeforeExpiry = DB::connection('testing')->table('jobs')->count();
 
     $this->travel(61)->seconds();
-    $handoff->push($subscription, $message, $queue);
+    $afterExpiryOutcome = $handoff->push($subscription, $message, $queue);
 
     // --- Assert ---
+    expect($duplicateOutcome)->toBe(HandoffOutcome::AlreadyCompleted);
+    expect($afterExpiryOutcome)->toBe(HandoffOutcome::Queued);
     expect($queuedBeforeExpiry)->toBe(1);
     expect(DB::connection('testing')->table('jobs')->count())->toBe(2);
 });
@@ -1186,9 +1192,10 @@ test('promotes database handoff locks in place with two SQL round trips', functi
     $happyPathQueries = $connection->getQueryLog();
     $connection->disableQueryLog();
 
-    $handoff->push($subscription, $message, $queue);
+    $duplicateOutcome = $handoff->push($subscription, $message, $queue);
 
     // --- Assert ---
+    expect($duplicateOutcome)->toBe(HandoffOutcome::AlreadyCompleted);
     expect($happyPathQueries)->toHaveCount(2);
     expect(strtolower($happyPathQueries[0]['query']))->toStartWith('insert');
     expect(strtolower($happyPathQueries[1]['query']))->toStartWith('update');
@@ -1221,6 +1228,35 @@ test('recovers a pruned database handoff lock row during completion', function (
     // --- Assert ---
     expect($connection->table('cache_locks')->where('key', 'test:'.queueHandoffKey($message, $subscription->name()))->value('owner'))
         ->toBe('spoolrail:completed');
+});
+
+test('defers a database handoff as in progress while another worker holds the attempt lock', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.handoff_idempotency.expiry', 600);
+
+    configureSqliteLockStore('contended_database_locks');
+    $subscription = (new SubscriptionRegistry)
+        ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
+    $message = receivedOrderMessage($subscription->name());
+    $handoff = app(QueueHandoff::class);
+    $contendedQueue = Mockery::mock(Queue::class);
+    $contendedQueue->shouldNotReceive('push');
+    $contendedOutcome = null;
+    $queue = Mockery::mock(Queue::class);
+    $queue->expects('push')
+        ->once()
+        ->andReturnUsing(static function () use ($handoff, $subscription, $message, $contendedQueue, &$contendedOutcome): string {
+            $contendedOutcome = $handoff->push($subscription, $message, $contendedQueue);
+
+            return 'queued';
+        });
+
+    // --- Act ---
+    $firstOutcome = $handoff->push($subscription, $message, $queue);
+
+    // --- Assert ---
+    expect($firstOutcome)->toBe(HandoffOutcome::Queued);
+    expect($contendedOutcome)->toBe(HandoffOutcome::InProgress);
 });
 
 test('promotes RedisLock in place with two commands and suppresses duplicates', function (): void {
@@ -1278,9 +1314,10 @@ test('promotes RedisLock in place with two commands and suppresses duplicates', 
     // --- Act ---
     $handoff->push($subscription, $message, $queue);
     $happyPathCommands = $commands;
-    $handoff->push($subscription, $message, $queue);
+    $duplicateOutcome = $handoff->push($subscription, $message, $queue);
 
     // --- Assert ---
+    expect($duplicateOutcome)->toBe(HandoffOutcome::AlreadyCompleted);
     expect($happyPathCommands)->toHaveCount(2);
     expect($happyPathCommands[0])->toBe(['set', $expectedKey, 60]);
     expect($happyPathCommands[1])->toBe(['setex', $expectedKey, 600, 'spoolrail:completed']);
