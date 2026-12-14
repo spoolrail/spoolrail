@@ -65,6 +65,9 @@ jobs:
       - name: Run tests
         run: composer test -- --testsuite=Default
 
+      - name: Run property tests
+        run: composer test:property
+
   formatting:
     runs-on: ubuntu-latest
 
