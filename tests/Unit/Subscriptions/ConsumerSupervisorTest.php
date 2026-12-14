@@ -347,6 +347,46 @@ test('throttles repeated termination signal read failures during supervision', f
     expect($clean)->toBeTrue();
 });
 
+test('ignores a missing termination signal after booting with an earlier generation', function (): void {
+    // --- Arrange ---
+    $consumer = Mockery::mock(SubscriptionConsumer::class);
+    $consumer->expects('ensureCanConsume')->with('warehouse-orders');
+
+    $start = Mockery::mock(StartConsumerProcess::class);
+    $start->expects('ensureSupported');
+    $start->expects('__invoke')
+        ->once()
+        ->andReturnUsing(static fn (array $group): ConsumerProcess => runningConsumerProcess($group));
+
+    $config = Mockery::mock(ConsumerConfig::class);
+    $config->allows('processes')->andReturn(1);
+    $config->allows('idleWaitMilliseconds')->andReturn(100);
+    $config->allows('exceptionCooldown')->andReturn(300);
+
+    $termination = Mockery::mock(TerminationSignal::class);
+    $termination->expects('current')
+        ->times(3)
+        ->andReturn('before', null, 'after');
+
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldNotReceive('report');
+
+    $supervisor = controlledConsumerSupervisor(
+        $consumer,
+        $start,
+        $termination,
+        $config,
+        $exceptions,
+    );
+
+    // --- Act ---
+    $clean = $supervisor->supervise(['warehouse-orders'], static function (): void {});
+
+    // --- Assert ---
+    expect($clean)->toBeTrue();
+    expect($supervisor->time())->toBe(3.0);
+});
+
 /** @param  non-empty-list<string>  $subscriptionNames */
 function runningConsumerProcess(array $subscriptionNames): ConsumerProcess
 {

@@ -90,9 +90,12 @@ class ConsumerException extends RuntimeException implements SpoolrailException
         );
     }
 
-    public static function terminationSignalWasNotStored(): self
+    public static function terminationSignalWasNotStored(?Throwable $previous = null): self
     {
-        return new self('Spoolrail could not store the consumer termination signal.');
+        return new self(
+            'Spoolrail could not store the consumer termination signal.',
+            previous: $previous,
+        );
     }
 
     public static function terminationSignalCouldNotBeRead(Throwable $previous): self
