@@ -16,7 +16,7 @@ class TerminateCommand extends Command
 
     protected $signature = 'spoolrail:terminate';
 
-    protected $description = 'Terminate Spoolrail consumers so they can be restarted';
+    protected $description = 'Terminate Spoolrail consumers on this host so they can be restarted';
 
     public function handle(
         TerminationSignal $signal,
@@ -30,7 +30,7 @@ class TerminateCommand extends Command
             return self::FAILURE;
         }
 
-        $this->components->info('Broadcasting Spoolrail consumer termination signal.');
+        $this->components->info('Signaling Spoolrail consumers on this host to terminate.');
 
         return self::SUCCESS;
     }

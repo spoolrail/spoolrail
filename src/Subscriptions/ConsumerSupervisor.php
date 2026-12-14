@@ -180,13 +180,15 @@ class ConsumerSupervisor
                 'termination',
                 'signal',
                 ThrottledReporter::rootCauseClass($exception),
-                ConsumerException::terminationSignalCouldNotBeRead($exception),
+                $exception instanceof ConsumerException
+                    ? $exception
+                    : ConsumerException::terminationSignalCouldNotBeRead($exception),
             );
 
             return;
         }
 
-        if ($current !== $generation) {
+        if ($current !== null && $current !== $generation) {
             $this->stop(SIGTERM);
         }
     }

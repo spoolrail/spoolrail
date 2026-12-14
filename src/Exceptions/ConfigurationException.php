@@ -231,13 +231,6 @@ class ConfigurationException extends InvalidArgumentException implements Spoolra
         return new self('A consumer process cannot mix Spoolrail connections.');
     }
 
-    public static function unsupportedTerminationCacheStore(string $storeName): self
-    {
-        return new self(
-            "Spoolrail consumer termination requires a cross-process default cache store; [$storeName] is not supported.",
-        );
-    }
-
     public static function unsupportedProcessRuntime(string $reason): self
     {
         return new self("Spoolrail consumer supervision is unavailable: $reason");

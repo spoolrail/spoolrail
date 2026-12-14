@@ -6,7 +6,7 @@ use Illuminate\Contracts\Debug\ExceptionHandler;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Subscriptions\TerminationSignal;
 
-test('broadcasts a package termination generation', function (): void {
+test('signals consumers on the current host to terminate', function (): void {
     // --- Arrange ---
     $signal = Mockery::mock(TerminationSignal::class);
     $signal->expects('broadcast')->once();
@@ -16,7 +16,7 @@ test('broadcasts a package termination generation', function (): void {
     $command = $this->artisan('spoolrail:terminate');
 
     // --- Assert ---
-    $command->expectsOutputToContain('Broadcasting Spoolrail consumer termination signal.')
+    $command->expectsOutputToContain('Signaling Spoolrail consumers on this host to terminate.')
         ->assertSuccessful();
 });
 
