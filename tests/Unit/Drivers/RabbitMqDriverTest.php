@@ -248,7 +248,7 @@ test('turns a negative publisher confirmation into a publication rejection', fun
     expect($caught?->getPrevious())->toBeNull();
 });
 
-test('refreshes an idle publisher connection before publishing again', function (): void {
+test('refreshes an idle publisher connection once idle time reaches the heartbeat', function (): void {
     $firstChannel = Mockery::mock(AMQPChannel::class);
     $secondChannel = Mockery::mock(AMQPChannel::class);
     $firstNative = Mockery::mock(AbstractConnection::class);
@@ -258,7 +258,7 @@ test('refreshes an idle publisher connection before publishing again', function 
     $connector->expects('connect')->twice()->andReturn($firstNative, $secondNative);
     $firstNative->expects('channel')->once()->andReturn($firstChannel);
     $firstNative->expects('getHeartbeat')->once()->andReturn(5);
-    $firstNative->expects('getLastActivity')->once()->andReturn(microtime(true) - 11);
+    $firstNative->expects('getLastActivity')->once()->andReturn(microtime(true) - 6);
     $firstNative->expects('close')->once();
     $secondNative->expects('channel')->once()->andReturn($secondChannel);
     $secondNative->expects('close')->once();
@@ -279,6 +279,28 @@ test('refreshes an idle publisher connection before publishing again', function 
     $driver = rabbitMqDriver($connector);
     $driver->publish('orders', rabbitMqMessageBody('first'), []);
 
+    $driver->publish('orders', rabbitMqMessageBody('second'), []);
+    $driver->close();
+});
+
+test('reuses a publisher connection while idle time stays below the heartbeat', function (): void {
+    $channel = Mockery::mock(AMQPChannel::class);
+    $native = Mockery::mock(AbstractConnection::class);
+    $connector = Mockery::mock(Connector::class);
+
+    $connector->expects('connect')->once()->andReturn($native);
+    $native->expects('channel')->once()->andReturn($channel);
+    $native->expects('getHeartbeat')->once()->andReturn(5);
+    $native->expects('getLastActivity')->once()->andReturn(microtime(true) - 2);
+    $native->expects('close')->once();
+
+    $channel->expects('confirm_select')->once();
+    $channel->expects('set_nack_handler')->once();
+    $channel->expects('basic_publish')->twice();
+    $channel->expects('wait_for_pending_acks')->twice()->with(60);
+
+    $driver = rabbitMqDriver($connector);
+    $driver->publish('orders', rabbitMqMessageBody('first'), []);
     $driver->publish('orders', rabbitMqMessageBody('second'), []);
     $driver->close();
 });
