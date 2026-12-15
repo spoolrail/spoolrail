@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Contracts\Foundation\Application;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
@@ -139,4 +140,35 @@ test('does not resolve the manager when an Octane worker stops before Spoolrail 
     event('Laravel\Octane\Events\WorkerStopping');
 
     expect(app()->resolved(SpoolrailManager::class))->toBeFalse();
+});
+
+test('warms the manager when an Octane worker starts so cloned request sandboxes share connections until shutdown', function (): void {
+    // --- Arrange ---
+    expect(app()->resolved(SpoolrailManager::class))->toBeFalse();
+
+    $event = new class(app())
+    {
+        public function __construct(public Application $app) {}
+    };
+
+    // --- Act ---
+    event('Laravel\Octane\Events\WorkerStarting', [$event]);
+
+    $firstSandbox = clone app();
+    $firstConnection = $firstSandbox->make(SpoolrailManager::class)->connection();
+    $firstSandbox->flush();
+    unset($firstSandbox);
+
+    $secondSandbox = clone app();
+    $secondConnection = $secondSandbox->make(SpoolrailManager::class)->connection();
+    $secondSandbox->flush();
+    unset($secondSandbox);
+
+    event('Laravel\Octane\Events\WorkerStopping', [$event]);
+
+    $connectionAfterStop = app()->make(SpoolrailManager::class)->connection();
+
+    // --- Assert ---
+    expect($secondConnection)->toBe($firstConnection);
+    expect($connectionAfterStop)->not->toBe($firstConnection);
 });

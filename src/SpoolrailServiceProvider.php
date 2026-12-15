@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail;
 
 use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Support\ServiceProvider;
 use Override;
 use Spoolrail\Spoolrail\Console\ConsumeCommand;
@@ -61,19 +62,47 @@ class SpoolrailServiceProvider extends ServiceProvider
             ]);
         }
 
-        $this->app->make(Dispatcher::class)->listen(
-            'Laravel\Octane\Events\WorkerStopping',
-            function (): void {
-                if ($this->app->resolved(SpoolrailManager::class)) {
-                    $this->app->make(SpoolrailManager::class)->forgetConnections();
-                }
-            },
-        );
+        $this->registerOctaneLifecycleListeners();
 
         $routes = base_path('routes/subscriptions.php');
 
         if (is_file($routes)) {
             require $routes;
         }
+    }
+
+    private function registerOctaneLifecycleListeners(): void
+    {
+        $events = $this->app->make(Dispatcher::class);
+        $app = $this->app;
+
+        $events->listen(
+            'Laravel\Octane\Events\WorkerStarting',
+            static function (mixed $event = null) use ($app): void {
+                self::octaneApplication($event, $app)->make(SpoolrailManager::class);
+            },
+        );
+
+        $events->listen(
+            'Laravel\Octane\Events\WorkerStopping',
+            static function (mixed $event = null) use ($app): void {
+                $target = self::octaneApplication($event, $app);
+
+                if (! $target->resolved(SpoolrailManager::class)) {
+                    return;
+                }
+
+                $target->make(SpoolrailManager::class)->forgetConnections();
+            },
+        );
+    }
+
+    private static function octaneApplication(mixed $event, Application $fallback): Application
+    {
+        if (is_object($event) && property_exists($event, 'app') && $event->app instanceof Application) {
+            return $event->app;
+        }
+
+        return $fallback;
     }
 }
