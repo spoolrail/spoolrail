@@ -49,6 +49,17 @@ class OutboxLease
         return $this->renew($now);
     }
 
+    public function remainingSeconds(): float
+    {
+        if ($this->released) {
+            return 0.0;
+        }
+
+        $now = CarbonImmutable::now();
+
+        return max(0.0, ($this->expiresAt - $now->getTimestamp()) - ($now->micro / 1_000_000));
+    }
+
     public function release(): void
     {
         if ($this->released) {
@@ -85,19 +96,22 @@ class OutboxLease
                     'expires_at' => $newExpiresAt,
                 ]);
         } catch (Throwable) {
+            $failedAt = CarbonImmutable::now()->getTimestamp();
             $safetyDeadline = $this->expiresAt - self::RENEW_SAFETY_MARGIN_SECONDS;
-            $this->nextRenewAt = min($now + self::RENEW_RETRY_DELAY_SECONDS, $safetyDeadline);
+            $this->nextRenewAt = min($failedAt + self::RENEW_RETRY_DELAY_SECONDS, $safetyDeadline);
 
-            return $now < $safetyDeadline;
+            return $failedAt < $safetyDeadline;
         }
 
         if ($updated === 0) {
+            $this->expiresAt = 0;
+
             return false;
         }
 
         $this->expiresAt = $newExpiresAt;
         $this->nextRenewAt = $now + self::RENEW_INTERVAL_SECONDS;
 
-        return true;
+        return CarbonImmutable::now()->getTimestamp() < ($newExpiresAt - self::RENEW_SAFETY_MARGIN_SECONDS);
     }
 }

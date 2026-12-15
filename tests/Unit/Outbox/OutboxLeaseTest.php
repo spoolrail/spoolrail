@@ -126,6 +126,92 @@ test('throttles retries on transient renewal errors and stops at the safety marg
     expect($stoppedNearExpiry)->toBeFalse();
 });
 
+test('stops continuing when a transient renewal error finishes past the safety margin', function (): void {
+    // --- Arrange ---
+    CarbonImmutable::setTestNow('2026-08-06 12:00:00 UTC');
+    $store = app(OutboxLeaseStore::class);
+    $ttl = $store->ttlSeconds();
+    $lease = $store->acquire();
+    expect($lease)->toBeInstanceOf(OutboxLease::class);
+
+    $failed = false;
+    DB::beforeExecuting(function (string $query) use (&$failed, $ttl): void {
+        if ($failed || ! str_contains($query, OutboxLeaseStore::TABLE)) {
+            return;
+        }
+
+        $failed = true;
+        CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-08-06 12:00:00 UTC')->addSeconds($ttl - 15));
+
+        throw new RuntimeException('Database renewal timed out.');
+    });
+
+    // --- Act ---
+    CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-08-06 12:00:00 UTC')->addSeconds($ttl - 20));
+    $continued = $lease->renewIfDue();
+
+    // --- Assert ---
+    expect($failed)->toBeTrue();
+    expect($continued)->toBeFalse();
+});
+
+test('stops continuing when a slow renewal succeeds inside the safety margin', function (): void {
+    // --- Arrange ---
+    CarbonImmutable::setTestNow('2026-08-06 12:00:00 UTC');
+    $store = app(OutboxLeaseStore::class);
+    $ttl = $store->ttlSeconds();
+    $lease = $store->acquire();
+    expect($lease)->toBeInstanceOf(OutboxLease::class);
+
+    $renewedAt = CarbonImmutable::parse('2026-08-06 12:00:25 UTC');
+    $advanced = false;
+    DB::beforeExecuting(function (string $query) use (&$advanced, $renewedAt, $ttl): void {
+        if ($advanced || ! str_contains($query, OutboxLeaseStore::TABLE)) {
+            return;
+        }
+
+        $advanced = true;
+        CarbonImmutable::setTestNow($renewedAt->addSeconds($ttl - 15));
+    });
+
+    // --- Act ---
+    CarbonImmutable::setTestNow($renewedAt);
+    $continued = $lease->renewIfDue();
+
+    // --- Assert ---
+    expect($advanced)->toBeTrue();
+    expect($continued)->toBeFalse();
+});
+
+test('reports remaining lease time with sub-second precision and zero once expired or released', function (): void {
+    // --- Arrange ---
+    CarbonImmutable::setTestNow('2026-08-06 12:00:00.000000 UTC');
+    $store = app(OutboxLeaseStore::class);
+    $ttl = $store->ttlSeconds();
+    $lease = $store->acquire();
+    expect($lease)->toBeInstanceOf(OutboxLease::class);
+
+    // --- Act ---
+    CarbonImmutable::setTestNow(
+        CarbonImmutable::parse('2026-08-06 12:00:00.000000 UTC')->addSeconds($ttl - 4)->addMicroseconds(250_000),
+    );
+    $remainingMidWindow = $lease->remainingSeconds();
+
+    CarbonImmutable::setTestNow(
+        CarbonImmutable::parse('2026-08-06 12:00:00.000000 UTC')->addSeconds($ttl + 5),
+    );
+    $remainingAfterExpiry = $lease->remainingSeconds();
+
+    CarbonImmutable::setTestNow('2026-08-06 12:00:30.000000 UTC');
+    $lease->release();
+    $remainingAfterRelease = $lease->remainingSeconds();
+
+    // --- Assert ---
+    expect($remainingMidWindow)->toBe(3.75);
+    expect($remainingAfterExpiry)->toBe(0.0);
+    expect($remainingAfterRelease)->toBe(0.0);
+});
+
 test('derives lease ttl from the longest configured broker publish timeout', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.connections', [

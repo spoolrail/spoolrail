@@ -235,7 +235,7 @@ class OutboxDispatcher
             if (! $signaledWorkers && ! $this->shouldContinue($lease)) {
                 $this->signalWorkers($running, $this->stopSignal ?? SIGTERM);
                 $signaledWorkers = true;
-                $shutdownDeadline = $this->now() + self::SHUTDOWN_TIMEOUT_SECONDS;
+                $shutdownDeadline = $this->now() + min(self::SHUTDOWN_TIMEOUT_SECONDS, $lease->remainingSeconds());
             } elseif ($shutdownDeadline !== null && $this->now() >= $shutdownDeadline) {
                 $this->killRemaining($running);
                 $succeeded = false;

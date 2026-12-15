@@ -346,7 +346,7 @@ test('forcefully stops unresponsive workers after the shutdown deadline without 
 
     $worker = Mockery::mock(Process::class);
     $worker->expects('isRunning')
-        ->twice()
+        ->times(3)
         ->andReturnUsing(function () use (&$dispatcher): bool {
             static $calls = 0;
             $calls++;
@@ -371,29 +371,7 @@ test('forcefully stops unresponsive workers after the shutdown deadline without 
         ->once()
         ->with('Spoolrail forcefully stopped an unresponsive outbox worker process.');
 
-    $dispatcher = new class(app('config'), app(PublishOutbox::class), $startProcess, $handler, app(OutboxLeaseStore::class), $clock) extends OutboxDispatcher
-    {
-        public function __construct(
-            Repository $config,
-            PublishOutbox $publisher,
-            StartOutboxProcess $startProcess,
-            ExceptionHandler $exceptions,
-            OutboxLeaseStore $lease,
-            private float &$clock,
-        ) {
-            parent::__construct($config, $publisher, $startProcess, $exceptions, $lease);
-        }
-
-        protected function now(): float
-        {
-            return $this->clock;
-        }
-
-        protected function pause(): void
-        {
-            $this->clock += 10.0;
-        }
-    };
+    $dispatcher = outboxDispatcherWithClock($startProcess, $handler, $clock, 5.0);
 
     // --- Act ---
     $succeeded = $dispatcher(static function (): void {});
@@ -402,7 +380,119 @@ test('forcefully stops unresponsive workers after the shutdown deadline without 
     $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
 
     expect($succeeded)->toBeFalse();
+    expect($clock)->toBe(110.0);
     expect((int) $leaseRow->expires_at)->toBe(0);
+});
+
+test('caps worker shutdown grace period to the remaining lease duration', function (): void {
+    // --- Arrange ---
+    CarbonImmutable::setTestNow('2026-08-06 12:00:00 UTC');
+    config()->set('spoolrail.outbox.concurrency', 2);
+    stageOutboxLane('events', 'orders', 1);
+
+    $ttl = app(OutboxLeaseStore::class)->ttlSeconds();
+    $clock = 100.0;
+
+    $worker = Mockery::mock(Process::class);
+    $worker->expects('isRunning')
+        ->times(3)
+        ->andReturnUsing(function () use ($ttl): bool {
+            static $calls = 0;
+            $calls++;
+
+            if ($calls === 1) {
+                Schema::drop(OutboxLeaseStore::TABLE);
+                CarbonImmutable::setTestNow(
+                    CarbonImmutable::parse('2026-08-06 12:00:00 UTC')->addSeconds($ttl - 4),
+                );
+            }
+
+            return true;
+        });
+    $worker->expects('signal')->once()->with(SIGTERM);
+    $worker->expects('stop')->once()->with(0, SIGKILL)->andReturn(137);
+
+    $startProcess = Mockery::mock(StartOutboxProcess::class);
+    $startProcess->expects('ensureSupported');
+    $startProcess->expects('__invoke')->once()->andReturn($worker);
+
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->shouldNotReceive('report');
+
+    Log::shouldReceive('warning')
+        ->once()
+        ->with('Spoolrail lost the outbox dispatch lease and is stopping the current run.');
+    Log::shouldReceive('warning')
+        ->once()
+        ->with('Spoolrail forcefully stopped an unresponsive outbox worker process.');
+
+    $dispatcher = outboxDispatcherWithClock($startProcess, $handler, $clock, 2.0);
+
+    // --- Act ---
+    $succeeded = $dispatcher(static function (): void {});
+
+    // --- Assert ---
+    expect($succeeded)->toBeFalse();
+    expect($clock)->toBe(104.0);
+});
+
+test('forcefully stops unresponsive workers on the next poll when the lease was already taken over', function (): void {
+    // --- Arrange ---
+    CarbonImmutable::setTestNow('2026-08-06 12:00:00 UTC');
+    config()->set('spoolrail.outbox.concurrency', 2);
+    stageOutboxLane('events', 'orders', 1);
+
+    $replacementExpiry = CarbonImmutable::parse('2026-08-06 12:10:00 UTC')->getTimestamp();
+    $clock = 100.0;
+
+    $worker = Mockery::mock(Process::class);
+    $worker->expects('isRunning')
+        ->twice()
+        ->andReturnUsing(function () use ($replacementExpiry): bool {
+            static $calls = 0;
+            $calls++;
+
+            if ($calls === 1) {
+                DB::table(OutboxLeaseStore::TABLE)
+                    ->where('name', OutboxLeaseStore::LOCK_NAME)
+                    ->update([
+                        'owner' => 'replacement-dispatcher',
+                        'expires_at' => $replacementExpiry,
+                    ]);
+                CarbonImmutable::setTestNow('2026-08-06 12:00:25 UTC');
+            }
+
+            return true;
+        });
+    $worker->expects('signal')->once()->with(SIGTERM);
+    $worker->expects('stop')->once()->with(0, SIGKILL)->andReturn(137);
+
+    $startProcess = Mockery::mock(StartOutboxProcess::class);
+    $startProcess->expects('ensureSupported');
+    $startProcess->expects('__invoke')->once()->andReturn($worker);
+
+    $handler = Mockery::mock(ExceptionHandler::class);
+    $handler->shouldNotReceive('report');
+
+    Log::shouldReceive('warning')
+        ->once()
+        ->with('Spoolrail lost the outbox dispatch lease and is stopping the current run.');
+    Log::shouldReceive('warning')
+        ->once()
+        ->with('Spoolrail forcefully stopped an unresponsive outbox worker process.');
+
+    $dispatcher = outboxDispatcherWithClock($startProcess, $handler, $clock, 0.01);
+
+    // --- Act ---
+    $succeeded = $dispatcher(static function (): void {});
+
+    // --- Assert ---
+    $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+
+    expect($succeeded)->toBeFalse();
+    expect($clock)->toBe(100.01);
+    expect($leaseRow->owner)->toBe('replacement-dispatcher');
+    expect((int) $leaseRow->expires_at)->toBe($replacementExpiry);
 });
 
 test('stops concurrent workers when the dispatch lease is lost mid-run', function (): void {
@@ -586,4 +676,36 @@ function successfulOutboxProcess(): Process
     $process->expects('getExitCode')->once()->andReturn(0);
 
     return $process;
+}
+
+function outboxDispatcherWithClock(
+    StartOutboxProcess $startProcess,
+    ExceptionHandler $exceptions,
+    float &$clock,
+    float $pauseStepSeconds,
+): OutboxDispatcher {
+    return new class(app('config'), app(PublishOutbox::class), $startProcess, $exceptions, app(OutboxLeaseStore::class), $clock, $pauseStepSeconds) extends OutboxDispatcher
+    {
+        public function __construct(
+            Repository $config,
+            PublishOutbox $publisher,
+            StartOutboxProcess $startProcess,
+            ExceptionHandler $exceptions,
+            OutboxLeaseStore $lease,
+            private float &$clock,
+            private float $pauseStepSeconds,
+        ) {
+            parent::__construct($config, $publisher, $startProcess, $exceptions, $lease);
+        }
+
+        protected function now(): float
+        {
+            return $this->clock;
+        }
+
+        protected function pause(): void
+        {
+            $this->clock += $this->pauseStepSeconds;
+        }
+    };
 }
