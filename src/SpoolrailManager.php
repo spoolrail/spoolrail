@@ -39,6 +39,7 @@ use Spoolrail\Spoolrail\SnsSqs\QueuePolicy as SnsSqsQueuePolicy;
 use Spoolrail\Spoolrail\SnsSqs\Topology as SnsSqsTopology;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerConfig;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
+use Spoolrail\Spoolrail\Support\HeaderTransformer;
 use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
 use Throwable;
 
@@ -54,10 +55,7 @@ class SpoolrailManager
      */
     private array $customCreators = [];
 
-    /**
-     * @var (Closure(array<string, string>): array<string, string>)|null
-     */
-    private ?Closure $transformHeadersCallback = null;
+    private HeaderTransformer $headerTransformer;
 
     /** @var (Closure(array<array-key, mixed>, TransportContext): bool)|null */
     private ?Closure $discardInvalidMessagesCallback = null;
@@ -66,7 +64,9 @@ class SpoolrailManager
         private Application $app,
         private Repository $config,
         private MessageEnvelope $envelope,
-    ) {}
+    ) {
+        $this->headerTransformer = new HeaderTransformer;
+    }
 
     public function connection(?string $name = null): Connection
     {
@@ -87,7 +87,7 @@ class SpoolrailManager
      */
     public function transformHeadersUsing(Closure $callback): void
     {
-        $this->transformHeadersCallback = $callback;
+        $this->headerTransformer->use($callback);
     }
 
     /** @param Closure(array<array-key, mixed>, TransportContext): bool $callback */
@@ -149,13 +149,7 @@ class SpoolrailManager
 
     public function defaultConnectionName(): string
     {
-        $connectionName = $this->config->get('spoolrail.default');
-
-        if (! is_string($connectionName) || trim($connectionName) === '') {
-            throw ConfigurationException::invalidDefaultConnection();
-        }
-
-        return $connectionName;
+        return self::defaultConnectionNameFrom($this->config);
     }
 
     public function driverName(?string $connectionName = null): string
@@ -237,7 +231,11 @@ class SpoolrailManager
             throw ConfigurationException::unsupportedDriver($driverName);
         }
 
-        $resolveDriver = fn (): Driver => $this->createDriver(
+        $app = $this->app;
+        $config = $this->config;
+        $resolveDriver = static fn (): Driver => self::createDriver(
+            $app,
+            $config,
             $connectionName,
             $connectionConfig,
             $driverName,
@@ -248,18 +246,8 @@ class SpoolrailManager
             driver: $this->outboxEnabled() ? $resolveDriver : $resolveDriver(),
             envelope: $this->envelope,
             connectionName: $connectionName,
-            transformHeadersCallback: fn (array $headers): mixed => $this->transformHeaders($headers),
+            transformHeadersCallback: $this->headerTransformer->transform(...),
         );
-    }
-
-    /**
-     * @param  array<string, string>  $headers
-     */
-    private function transformHeaders(array $headers): mixed
-    {
-        return $this->transformHeadersCallback instanceof Closure
-            ? ($this->transformHeadersCallback)($headers)
-            : $headers;
     }
 
     private function outboxEnabled(): bool
@@ -272,35 +260,50 @@ class SpoolrailManager
      * @param  (Closure(Application, array<array-key, mixed>, string): Driver<covariant mixed>)|null  $creator
      * @return Driver<covariant mixed>
      */
-    private function createDriver(
+    private static function createDriver(
+        Application $app,
+        Repository $config,
         string $connectionName,
         array $connectionConfig,
         string $driverName,
         ?Closure $creator,
     ): Driver {
         if ($creator instanceof Closure) {
-            return $creator($this->app, $connectionConfig, $connectionName);
+            return $creator($app, $connectionConfig, $connectionName);
         }
 
-        return $this->createBuiltInDriver($connectionName, $connectionConfig, $driverName);
+        return self::createBuiltInDriver($app, $config, $connectionName, $connectionConfig, $driverName);
     }
 
     /**
      * @param  array<array-key, mixed>  $connectionConfig
      * @return Driver<covariant mixed>
      */
-    private function createBuiltInDriver(
+    private static function createBuiltInDriver(
+        Application $app,
+        Repository $config,
         string $connectionName,
         array $connectionConfig,
         string $driverName,
     ): Driver {
         return match ($driverName) {
-            'array' => $this->createArrayDriver($connectionName),
-            'rabbitmq' => $this->createRabbitMqDriver($connectionName, $connectionConfig),
-            'snssqs' => $this->createSnsSqsDriver($connectionName, $connectionConfig),
-            'pubsub' => $this->createPubSubDriver($connectionName, $connectionConfig),
+            'array' => self::createArrayDriver($app, $config, $connectionName),
+            'rabbitmq' => self::createRabbitMqDriver($app, $connectionName, $connectionConfig),
+            'snssqs' => self::createSnsSqsDriver($app, $connectionName, $connectionConfig),
+            'pubsub' => self::createPubSubDriver($app, $connectionName, $connectionConfig),
             default => throw ConfigurationException::unsupportedDriver($driverName),
         };
+    }
+
+    private static function defaultConnectionNameFrom(Repository $config): string
+    {
+        $connectionName = $config->get('spoolrail.default');
+
+        if (! is_string($connectionName) || trim($connectionName) === '') {
+            throw ConfigurationException::invalidDefaultConnection();
+        }
+
+        return $connectionName;
     }
 
     /**
@@ -335,12 +338,15 @@ class SpoolrailManager
         return $driver;
     }
 
-    private function createArrayDriver(string $connectionName): ArrayDriver
-    {
+    private static function createArrayDriver(
+        Application $app,
+        Repository $config,
+        string $connectionName,
+    ): ArrayDriver {
         return new ArrayDriver(
             $connectionName,
-            $this->defaultConnectionName(),
-            $this->app->make(SubscriptionRegistry::class),
+            self::defaultConnectionNameFrom($config),
+            $app->make(SubscriptionRegistry::class),
         );
     }
 
@@ -350,8 +356,11 @@ class SpoolrailManager
      * @throws BindingResolutionException
      * @throws ConfigurationException
      */
-    private function createRabbitMqDriver(string $connectionName, array $config): RabbitMqDriver
-    {
+    private static function createRabbitMqDriver(
+        Application $app,
+        string $connectionName,
+        array $config,
+    ): RabbitMqDriver {
         if (! class_exists(AMQPConnectionConfig::class)) {
             throw ConfigurationException::missingDriverDependency(
                 'RabbitMQ',
@@ -362,23 +371,26 @@ class SpoolrailManager
         $connectionConfig = new ConnectionConfig($connectionName, $config);
         $managementClient = new ManagementClient(
             $connectionConfig,
-            $this->app->make(HttpFactory::class),
+            $app->make(HttpFactory::class),
         );
 
         return new RabbitMqDriver(
             $connectionConfig,
             new Connector,
             new Topology($connectionConfig, $managementClient),
-            $this->app->make(OwnershipPrefix::class),
-            $this->app->make(ConsumerConfig::class)->idleWaitMilliseconds(),
+            $app->make(OwnershipPrefix::class),
+            $app->make(ConsumerConfig::class)->idleWaitMilliseconds(),
         );
     }
 
     /**
      * @param  array<array-key, mixed>  $config
      */
-    private function createSnsSqsDriver(string $connectionName, array $config): SnsSqsDriver
-    {
+    private static function createSnsSqsDriver(
+        Application $app,
+        string $connectionName,
+        array $config,
+    ): SnsSqsDriver {
         if (! class_exists(SnsClient::class)) {
             throw ConfigurationException::missingDriverDependency(
                 'AWS SNS/SQS',
@@ -389,13 +401,13 @@ class SpoolrailManager
         $connectionConfig = new SnsSqsConnectionConfig($connectionName, $config);
         $singleAttemptClientOptions = $connectionConfig->singleAttemptClientOptions();
         $singleAttemptSns = new SnsClient($singleAttemptClientOptions);
-        $idleWaitMilliseconds = $this->app->make(ConsumerConfig::class)
+        $idleWaitMilliseconds = $app->make(ConsumerConfig::class)
             ->idleWaitMilliseconds();
-        $httpHandler = $this->newConsumerHttpHandler($idleWaitMilliseconds);
+        $httpHandler = self::newConsumerHttpHandler($idleWaitMilliseconds);
         $consumerOptions = $connectionConfig->clientOptions();
 
         if ($connectionConfig->credentials() === null) {
-            $consumerOptions['credentials'] = $this->synchronousDefaultAwsCredentials($consumerOptions);
+            $consumerOptions['credentials'] = self::synchronousDefaultAwsCredentials($consumerOptions);
         }
 
         $consumerOptions['http_handler'] = new GuzzleHandler(new Client([
@@ -416,7 +428,7 @@ class SpoolrailManager
             $singleAttemptSns,
             $consumerSqs,
             $topology,
-            $this->app->make(OwnershipPrefix::class),
+            $app->make(OwnershipPrefix::class),
             $httpHandler,
             $idleWaitMilliseconds,
         );
@@ -425,8 +437,11 @@ class SpoolrailManager
     /**
      * @param  array<array-key, mixed>  $config
      */
-    private function createPubSubDriver(string $connectionName, array $config): PubSubDriver
-    {
+    private static function createPubSubDriver(
+        Application $app,
+        string $connectionName,
+        array $config,
+    ): PubSubDriver {
         if (! class_exists(PubSubClient::class)) {
             throw ConfigurationException::missingDriverDependency(
                 'Google Pub/Sub',
@@ -436,22 +451,22 @@ class SpoolrailManager
 
         $connectionConfig = new PubSubConnectionConfig($connectionName, $config);
         $singleAttemptClient = new PubSubClient($connectionConfig->singleAttemptClientOptions());
-        $idleWaitMilliseconds = $this->app->make(ConsumerConfig::class)
+        $idleWaitMilliseconds = $app->make(ConsumerConfig::class)
             ->idleWaitMilliseconds();
-        $httpHandler = $this->newConsumerHttpHandler($idleWaitMilliseconds);
+        $httpHandler = self::newConsumerHttpHandler($idleWaitMilliseconds);
 
         return new PubSubDriver(
             $connectionConfig,
             $singleAttemptClient,
             new SubscriberClient($connectionConfig->subscriberClientOptions($httpHandler)),
             new PubSubTopology($connectionConfig, $singleAttemptClient),
-            $this->app->make(OwnershipPrefix::class),
+            $app->make(OwnershipPrefix::class),
             $httpHandler,
             $idleWaitMilliseconds,
         );
     }
 
-    private function newConsumerHttpHandler(int $idleWaitMilliseconds): CurlMultiHandler
+    private static function newConsumerHttpHandler(int $idleWaitMilliseconds): CurlMultiHandler
     {
         return new CurlMultiHandler([
             'select_timeout' => $idleWaitMilliseconds / 1_000,
@@ -462,7 +477,7 @@ class SpoolrailManager
      * @param  array<string, mixed>  $clientOptions
      * @return Closure(): PromiseInterface
      */
-    private function synchronousDefaultAwsCredentials(array $clientOptions): Closure
+    private static function synchronousDefaultAwsCredentials(array $clientOptions): Closure
     {
         $defaultProvider = CredentialProvider::defaultProvider($clientOptions);
 

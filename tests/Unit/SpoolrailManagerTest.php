@@ -14,6 +14,7 @@ use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\PubSub\Receipt as PubSubReceipt;
 use Spoolrail\Spoolrail\SnsSqs\Receipt as SnsSqsReceipt;
+use Spoolrail\Spoolrail\SpoolrailManager;
 
 test('lazily creates and caches a custom connection with its unchanged config', function (): void {
     // --- Arrange ---
@@ -52,6 +53,68 @@ test('lazily creates and caches a custom connection with its unchanged config', 
         'driver' => 'custom',
         'label' => 'registered',
     ]);
+});
+
+test('releases a discarded manager and destroys its driver immediately without cyclic garbage collection', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.connections.ephemeral', ['driver' => 'ephemeral']);
+
+    $destructed = 0;
+    $sandbox = clone app();
+    $manager = $sandbox->make(SpoolrailManager::class);
+    $weakManager = WeakReference::create($manager);
+
+    $manager->extend('ephemeral', static function () use (&$destructed): Driver {
+        return new class($destructed) implements CanClose, Driver
+        {
+            public function __construct(private int &$destructed) {}
+
+            public function __destruct()
+            {
+                $this->destructed++;
+            }
+
+            public function publish(string $topic, string $body, array $headers, ?string $orderingKey = null): void {}
+
+            public function receive(string $subscription, Closure $received, Closure $fail): void {}
+
+            public function acknowledge(Delivery $delivery, Closure $acknowledged, Closure $fail): void {}
+
+            public function release(Delivery $delivery, Closure $released, Closure $fail): void {}
+
+            public function close(): void {}
+        };
+    });
+
+    $manager->connection('ephemeral');
+
+    // --- Act ---
+    unset($manager);
+    $sandbox->flush();
+    unset($sandbox);
+
+    // --- Assert ---
+    expect($weakManager->get())->toBeNull();
+    expect($destructed)->toBe(1);
+});
+
+test('releases a discarded manager with a lazy outbox connection immediately without cyclic garbage collection', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.enabled', true);
+
+    $sandbox = clone app();
+    $manager = $sandbox->make(SpoolrailManager::class);
+    $weakManager = WeakReference::create($manager);
+
+    $manager->connection();
+
+    // --- Act ---
+    unset($manager);
+    $sandbox->flush();
+    unset($sandbox);
+
+    // --- Assert ---
+    expect($weakManager->get())->toBeNull();
 });
 
 test('rejects SQS HTTP 400 settlement responses as SqsException through the consumer HTTP stack', function (): void {
