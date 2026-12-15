@@ -17,7 +17,7 @@ return new class extends Migration
 
     public function up(): void
     {
-        Schema::connection($this->getConnection())->create('outbox_publications', function (Blueprint $table): void {
+        Schema::create('outbox_publications', function (Blueprint $table): void {
             $table->id();
             $table->string('connection');
             $table->string('topic', 251);
@@ -30,7 +30,7 @@ return new class extends Migration
             $table->index(['connection', 'topic', 'id']);
         });
 
-        Schema::connection($this->getConnection())->create('outbox_locks', function (Blueprint $table): void {
+        Schema::create('outbox_locks', function (Blueprint $table): void {
             $table->string('name', 64)->primary();
             $table->string('owner', 64)->nullable();
             $table->unsignedBigInteger('expires_at');
@@ -39,7 +39,7 @@ return new class extends Migration
 
     public function down(): void
     {
-        Schema::connection($this->getConnection())->dropIfExists('outbox_locks');
-        Schema::connection($this->getConnection())->dropIfExists('outbox_publications');
+        Schema::dropIfExists('outbox_locks');
+        Schema::dropIfExists('outbox_publications');
     }
 };

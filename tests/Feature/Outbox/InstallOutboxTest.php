@@ -2,14 +2,17 @@
 
 declare(strict_types=1);
 
+use Illuminate\Database\ConnectionResolverInterface;
+use Illuminate\Database\Migrations\Migrator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 test('indexes outbox publications by dispatch lane and sequence', function (): void {
     // --- Act ---
-    $migration = require dirname(__DIR__, 3).'/database/migrations/0001_01_01_000000_create_outbox_publications_table.php';
-
-    $migration->up();
+    $this->artisan('migrate', [
+        '--path' => dirname(__DIR__, 3).'/database/migrations',
+        '--realpath' => true,
+    ])->assertSuccessful();
 
     // --- Assert ---
     $laneIndex = collect(Schema::getIndexes('outbox_publications'))
@@ -30,13 +33,93 @@ test('drops the outbox publications table on the configured database connection 
     config()->set('spoolrail.outbox.database_connection', 'outbox');
     DB::purge('outbox');
 
-    $migration = require dirname(__DIR__, 3).'/database/migrations/0001_01_01_000000_create_outbox_publications_table.php';
-    $migration->up();
+    $migrationsPath = dirname(__DIR__, 3).'/database/migrations';
+
+    $this->artisan('migrate', [
+        '--path' => $migrationsPath,
+        '--realpath' => true,
+    ])->assertSuccessful();
 
     // --- Act ---
-    $migration->down();
+    $this->artisan('migrate:rollback', [
+        '--path' => $migrationsPath,
+        '--realpath' => true,
+    ])->assertSuccessful();
 
     // --- Assert ---
     expect(Schema::connection('outbox')->hasTable('outbox_publications'))->toBeFalse();
     expect(Schema::connection('outbox')->hasTable('outbox_locks'))->toBeFalse();
+});
+
+test('migrates the requested database option when no outbox database connection is configured', function (): void {
+    // --- Arrange ---
+    config()->set('database.connections.secondary', [
+        'driver' => 'sqlite',
+        'database' => ':memory:',
+        'prefix' => '',
+        'foreign_key_constraints' => true,
+    ]);
+    DB::purge('secondary');
+
+    // --- Act ---
+    $this->artisan('migrate', [
+        '--database' => 'secondary',
+        '--path' => dirname(__DIR__, 3).'/database/migrations',
+        '--realpath' => true,
+    ])->assertSuccessful();
+
+    // --- Assert ---
+    expect(Schema::connection('secondary')->hasTable('outbox_publications'))->toBeTrue();
+    expect(Schema::connection('secondary')->hasTable('outbox_locks'))->toBeTrue();
+    expect(Schema::connection('testing')->hasTable('outbox_publications'))->toBeFalse();
+    expect(Schema::connection('testing')->hasTable('outbox_locks'))->toBeFalse();
+});
+
+test('runs outbox schema changes on the migrator resolved connection', function (): void {
+    // --- Arrange ---
+    foreach (['pooled', 'unpooled'] as $connection) {
+        config()->set("database.connections.$connection", [
+            'driver' => 'sqlite',
+            'database' => ':memory:',
+            'prefix' => '',
+            'foreign_key_constraints' => true,
+        ]);
+        DB::purge($connection);
+    }
+
+    config()->set('spoolrail.outbox.database_connection', 'pooled');
+
+    Migrator::resolveConnectionsUsing(
+        static fn (ConnectionResolverInterface $resolver, ?string $connection) => $resolver->connection(
+            $connection === 'pooled' ? 'unpooled' : $connection,
+        ),
+    );
+
+    $migrationsPath = dirname(__DIR__, 3).'/database/migrations';
+
+    try {
+        // --- Act ---
+        $this->artisan('migrate', [
+            '--path' => $migrationsPath,
+            '--realpath' => true,
+            '--pretend' => true,
+        ])->assertSuccessful();
+
+        $createdDuringPretend = Schema::connection('pooled')->hasTable('outbox_publications')
+            || Schema::connection('unpooled')->hasTable('outbox_publications');
+
+        $this->artisan('migrate', [
+            '--path' => $migrationsPath,
+            '--realpath' => true,
+        ])->assertSuccessful();
+    } finally {
+        new ReflectionProperty(Migrator::class, 'connectionResolverCallback')->setValue(null, null);
+    }
+
+    // --- Assert ---
+    expect($createdDuringPretend)->toBeFalse();
+    expect(Schema::connection('unpooled')->hasTable('outbox_publications'))->toBeTrue();
+    expect(Schema::connection('unpooled')->hasTable('outbox_locks'))->toBeTrue();
+    expect(Schema::connection('pooled')->hasTable('outbox_publications'))->toBeFalse();
+    expect(Schema::connection('pooled')->hasTable('outbox_locks'))->toBeFalse();
 });

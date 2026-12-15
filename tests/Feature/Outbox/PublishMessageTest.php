@@ -116,6 +116,30 @@ test('uses the configured outbox connection independently of other database tran
     expect(DB::connection('outbox')->table('outbox_publications')->count())->toBe(1);
 });
 
+test('follows the active default database connection when no outbox database connection is configured', function (): void {
+    // --- Arrange ---
+    config()->set('database.connections.secondary', [
+        'driver' => 'sqlite',
+        'database' => ':memory:',
+        'prefix' => '',
+        'foreign_key_constraints' => true,
+    ]);
+    DB::purge('secondary');
+    DB::usingConnection('secondary', fn () => $this->migrateOutbox());
+
+    // --- Act ---
+    DB::usingConnection('secondary', function (): void {
+        Spoolrail::publish(
+            'orders',
+            Message::make('order.created', ['order_id' => 42]),
+        );
+    });
+
+    // --- Assert ---
+    expect(DB::connection('secondary')->table('outbox_publications')->count())->toBe(1);
+    expect(DB::connection('testing')->table('outbox_publications')->count())->toBe(0);
+});
+
 test('rejects an invalid outbox database connection', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.outbox.database_connection', '');
