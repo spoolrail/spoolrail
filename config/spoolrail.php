@@ -148,7 +148,7 @@ return [
 
     'outbox' => [
         'enabled' => env('SPOOLRAIL_OUTBOX', false),
-        'database_connection' => env('SPOOLRAIL_OUTBOX_DATABASE_CONNECTION', env('DB_CONNECTION', 'sqlite')),
+        'database_connection' => env('SPOOLRAIL_OUTBOX_DATABASE_CONNECTION'),
         'concurrency' => env('SPOOLRAIL_OUTBOX_CONCURRENCY', 1),
         'exception_cooldown' => 300,
     ],
