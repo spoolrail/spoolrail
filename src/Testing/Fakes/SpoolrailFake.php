@@ -5,11 +5,15 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Testing\Fakes;
 
 use ArrayObject;
-use Carbon\CarbonImmutable;
 use Closure;
+use Illuminate\Contracts\Config\Repository;
+use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Support\Testing\Fakes\Fake;
+use Override;
 use PHPUnit\Framework\Assert as PHPUnit;
-use Spoolrail\Spoolrail\Message;
+use Spoolrail\Spoolrail\Connection;
+use Spoolrail\Spoolrail\MessageEnvelope;
+use Spoolrail\Spoolrail\SpoolrailManager;
 
 /**
  * @phpstan-type RecordedPublication array{
@@ -21,53 +25,35 @@ use Spoolrail\Spoolrail\Message;
  *     orderingKey: ?string
  * }
  */
-class SpoolrailFake implements Fake
+class SpoolrailFake extends SpoolrailManager implements Fake
 {
     /**
      * @var ArrayObject<int, RecordedPublication>
      */
     private ArrayObject $publications;
 
-    private bool $scoped = false;
+    public function __construct(
+        Application $app,
+        private Repository $fakeConfig,
+        private MessageEnvelope $fakeEnvelope,
+    ) {
+        parent::__construct($app, $fakeConfig, $fakeEnvelope);
 
-    private ?string $scopedConnection = null;
-
-    public function __construct()
-    {
         $this->publications = new ArrayObject;
     }
 
-    public function connection(?string $name = null): self
+    #[Override]
+    public function connection(?string $name = null): Connection
     {
-        $scoped = clone $this;
-        $scoped->scoped = true;
-        $scoped->scopedConnection = $this->resolveConnectionName($name);
-
-        return $scoped;
+        return new FakeConnection(
+            $this->publications,
+            $this->resolveConnectionName($name),
+            $this->fakeEnvelope,
+        );
     }
 
-    /**
-     * @param  array<string, string>  $headers
-     */
-    public function publish(
-        string $topic,
-        Message $message,
-        array $headers = [],
-        ?string $orderingKey = null,
-    ): Message {
-        $this->publications->append([
-            'connection' => $this->scoped
-                ? $this->scopedConnection
-                : $this->resolveConnectionName(null),
-            'topic' => $topic,
-            'type' => $message->type,
-            'payload' => $message->payload,
-            'headers' => $headers,
-            'orderingKey' => $orderingKey,
-        ]);
-
-        return $message->withPublishedAt(CarbonImmutable::now('UTC'));
-    }
+    #[Override]
+    public function forgetConnection(?string $name = null): void {}
 
     /**
      * @param  (Closure(array<array-key, mixed>, array<string, string>, ?string, ?string): bool)|int|null  $callback
@@ -77,10 +63,67 @@ class SpoolrailFake implements Fake
         string $type,
         Closure|int|null $callback = null,
     ): void {
-        $onConnection = $this->connectionLabel();
+        $this->assertPublishedFor(null, $topic, $type, $callback);
+    }
+
+    /**
+     * @param  (Closure(array<array-key, mixed>, array<string, string>, ?string, ?string): bool)|int|null  $callback
+     */
+    public function assertPublishedOn(
+        string $connection,
+        string $topic,
+        string $type,
+        Closure|int|null $callback = null,
+    ): void {
+        $this->assertPublishedFor($connection, $topic, $type, $callback);
+    }
+
+    /**
+     * @param  (Closure(array<array-key, mixed>, array<string, string>, ?string, ?string): bool)|null  $callback
+     */
+    public function assertNotPublished(
+        string $topic,
+        string $type,
+        ?Closure $callback = null,
+    ): void {
+        $this->assertNotPublishedFor(null, $topic, $type, $callback);
+    }
+
+    /**
+     * @param  (Closure(array<array-key, mixed>, array<string, string>, ?string, ?string): bool)|null  $callback
+     */
+    public function assertNotPublishedOn(
+        string $connection,
+        string $topic,
+        string $type,
+        ?Closure $callback = null,
+    ): void {
+        $this->assertNotPublishedFor($connection, $topic, $type, $callback);
+    }
+
+    public function assertNothingPublished(): void
+    {
+        $this->assertNothingPublishedFor(null);
+    }
+
+    public function assertNothingPublishedOn(string $connection): void
+    {
+        $this->assertNothingPublishedFor($connection);
+    }
+
+    /**
+     * @param  (Closure(array<array-key, mixed>, array<string, string>, ?string, ?string): bool)|int|null  $callback
+     */
+    private function assertPublishedFor(
+        ?string $connection,
+        string $topic,
+        string $type,
+        Closure|int|null $callback,
+    ): void {
+        $onConnection = $this->connectionLabel($connection);
 
         if (is_int($callback)) {
-            $published = $this->matchingPublications($topic, $type);
+            $published = $this->matchingPublications($connection, $topic, $type);
             $noun = $callback === 1 ? 'message' : 'messages';
 
             PHPUnit::assertCount(
@@ -93,82 +136,54 @@ class SpoolrailFake implements Fake
         }
 
         PHPUnit::assertNotEmpty(
-            $this->matchingPublications($topic, $type, $callback),
+            $this->matchingPublications($connection, $topic, $type, $callback),
             "The expected [$type] message was not published to [$topic]$onConnection.",
         );
     }
 
     /**
-     * @param  (Closure(array<array-key, mixed>, array<string, string>, ?string, ?string): bool)|int|null  $callback
-     */
-    public function assertPublishedOn(
-        string $connection,
-        string $topic,
-        string $type,
-        Closure|int|null $callback = null,
-    ): void {
-        $this->connection($connection)->assertPublished($topic, $type, $callback);
-    }
-
-    /**
      * @param  (Closure(array<array-key, mixed>, array<string, string>, ?string, ?string): bool)|null  $callback
      */
-    public function assertNotPublished(
+    private function assertNotPublishedFor(
+        ?string $connection,
         string $topic,
         string $type,
-        ?Closure $callback = null,
+        ?Closure $callback,
     ): void {
         PHPUnit::assertEmpty(
-            $this->matchingPublications($topic, $type, $callback),
-            "The unexpected [$type] message was published to [$topic]{$this->connectionLabel()}.",
+            $this->matchingPublications($connection, $topic, $type, $callback),
+            "The unexpected [$type] message was published to [$topic]{$this->connectionLabel($connection)}.",
         );
     }
 
-    /**
-     * @param  (Closure(array<array-key, mixed>, array<string, string>, ?string, ?string): bool)|null  $callback
-     */
-    public function assertNotPublishedOn(
-        string $connection,
-        string $topic,
-        string $type,
-        ?Closure $callback = null,
-    ): void {
-        $this->connection($connection)->assertNotPublished($topic, $type, $callback);
-    }
-
-    public function assertNothingPublished(): void
+    private function assertNothingPublishedFor(?string $connection): void
     {
-        $publications = $this->scopedPublications();
+        $publications = $this->scopedPublications($connection);
         $published = implode("\n- ", array_map(
-            $this->formatPublication(...),
+            fn (array $publication): string => $this->formatPublication($publication, $connection),
             $publications,
         ));
 
         PHPUnit::assertEmpty(
             $publications,
-            "The following messages were published unexpectedly{$this->connectionLabel()}:\n\n- $published\n",
+            "The following messages were published unexpectedly{$this->connectionLabel($connection)}:\n\n- $published\n",
         );
-    }
-
-    public function assertNothingPublishedOn(string $connection): void
-    {
-        $this->connection($connection)->assertNothingPublished();
     }
 
     /**
      * @return list<RecordedPublication>
      */
-    private function scopedPublications(): array
+    private function scopedPublications(?string $connection): array
     {
         $publications = array_values($this->publications->getArrayCopy());
 
-        if (! $this->scoped) {
+        if ($connection === null) {
             return $publications;
         }
 
         return array_values(array_filter(
             $publications,
-            fn (array $publication): bool => $publication['connection'] === $this->scopedConnection,
+            static fn (array $publication): bool => $publication['connection'] === $connection,
         ));
     }
 
@@ -177,13 +192,14 @@ class SpoolrailFake implements Fake
      * @return list<RecordedPublication>
      */
     private function matchingPublications(
+        ?string $connection,
         string $topic,
         string $type,
         ?Closure $callback = null,
     ): array {
         return array_values(array_filter(
-            $this->scopedPublications(),
-            fn (array $publication): bool => $publication['topic'] === $topic
+            $this->scopedPublications($connection),
+            static fn (array $publication): bool => $publication['topic'] === $topic
                 && $publication['type'] === $type
                 && (! $callback instanceof Closure || $callback(
                     $publication['payload'],
@@ -200,31 +216,25 @@ class SpoolrailFake implements Fake
             return $name;
         }
 
-        $default = config('spoolrail.default');
+        $default = $this->fakeConfig->get('spoolrail.default');
 
         return is_string($default) && trim($default) !== '' ? $default : null;
     }
 
-    private function connectionLabel(): string
+    private function connectionLabel(?string $connection): string
     {
-        if (! $this->scoped) {
-            return '';
-        }
-
-        return $this->scopedConnection !== null
-            ? " on connection [$this->scopedConnection]"
-            : ' on the default connection';
+        return $connection !== null ? " on connection [$connection]" : '';
     }
 
     /**
      * @param  RecordedPublication  $publication
      */
-    private function formatPublication(array $publication): string
+    private function formatPublication(array $publication, ?string $connection): string
     {
-        $connection = ! $this->scoped && $publication['connection'] !== null
+        $via = $connection === null && $publication['connection'] !== null
             ? " via [{$publication['connection']}]"
             : '';
 
-        return "[{$publication['type']}] on [{$publication['topic']}]$connection";
+        return "[{$publication['type']}] on [{$publication['topic']}]$via";
     }
 }
