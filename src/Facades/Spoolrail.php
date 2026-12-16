@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Facades;
 
 use Closure;
+use Illuminate\Contracts\Config\Repository;
 use Illuminate\Contracts\Container\BindingResolutionException;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Support\Facades\Facade;
@@ -14,6 +15,7 @@ use Spoolrail\Spoolrail\Connection;
 use Spoolrail\Spoolrail\Contracts\MessageHandler;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Message;
+use Spoolrail\Spoolrail\MessageEnvelope;
 use Spoolrail\Spoolrail\SpoolrailManager;
 use Spoolrail\Spoolrail\Subscriptions\Subscription;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionRegistry;
@@ -40,7 +42,14 @@ class Spoolrail extends Facade
 {
     public static function fake(): SpoolrailFake
     {
-        $fake = new SpoolrailFake;
+        /** @var Application $app */
+        $app = static::getFacadeApplication();
+
+        $fake = new SpoolrailFake(
+            $app,
+            $app->make(Repository::class),
+            $app->make(MessageEnvelope::class),
+        );
 
         static::swap($fake);
 
@@ -67,6 +76,6 @@ class Spoolrail extends Facade
     #[Override]
     protected static function getFacadeAccessor(): string
     {
-        return 'spoolrail';
+        return SpoolrailManager::class;
     }
 }

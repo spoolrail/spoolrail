@@ -140,11 +140,15 @@ class SpoolrailManager
     }
 
     /**
-     * @param  array<int, mixed>  $parameters
+     * @param  array<string, string>  $headers
      */
-    public function __call(string $method, array $parameters): mixed
-    {
-        return $this->connection()->$method(...$parameters);
+    public function publish(
+        string $topic,
+        Message $message,
+        array $headers = [],
+        ?string $orderingKey = null,
+    ): Message {
+        return $this->connection()->publish($topic, $message, $headers, $orderingKey);
     }
 
     /**
