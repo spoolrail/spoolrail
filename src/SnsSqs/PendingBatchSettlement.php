@@ -8,7 +8,6 @@ use Closure;
 use Spoolrail\Spoolrail\Delivery;
 use Throwable;
 
-/** @internal */
 class PendingBatchSettlement
 {
     /** @var list<Delivery<Receipt>> */

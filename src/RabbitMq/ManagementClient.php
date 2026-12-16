@@ -449,9 +449,6 @@ class ManagementClient
         );
     }
 
-    /**
-     * @internal
-     */
     public function pendingRequest(): PendingRequest
     {
         $managementConfig = $this->managementConfig();

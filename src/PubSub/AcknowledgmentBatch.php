@@ -8,7 +8,6 @@ use Closure;
 use Spoolrail\Spoolrail\Delivery;
 use Throwable;
 
-/** @internal */
 class AcknowledgmentBatch
 {
     /** @var list<Delivery<Receipt>> */

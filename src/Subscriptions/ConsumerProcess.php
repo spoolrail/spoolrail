@@ -8,7 +8,6 @@ use Closure;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Symfony\Component\Process\Process;
 
-/** @internal */
 class ConsumerProcess
 {
     public const int REPORTED_FAILURE_EXIT_CODE = 70;

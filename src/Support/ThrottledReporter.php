@@ -9,7 +9,6 @@ use Illuminate\Cache\RateLimiter;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Throwable;
 
-/** @internal */
 class ThrottledReporter
 {
     public function __construct(

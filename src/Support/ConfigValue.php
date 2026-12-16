@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Support;
 
-/** @internal */
 class ConfigValue
 {
     public static function parseInt(mixed $value): ?int

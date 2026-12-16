@@ -29,9 +29,6 @@ class Connector
         );
     }
 
-    /**
-     * @internal
-     */
     public function ensureVersionIsSupported(AbstractConnection $amqpConnection): void
     {
         $version = $this->serverVersion($amqpConnection);
@@ -58,9 +55,6 @@ class Connector
         return is_string($version) ? $version : null;
     }
 
-    /**
-     * @internal
-     */
     public function amqpConfiguration(ConnectionConfig $config, string $host): AMQPConnectionConfig
     {
         $connectionTimeout = (float) $config->connectionTimeout();
@@ -92,8 +86,6 @@ class Connector
     }
 
     /**
-     * @internal
-     *
      * @return resource|null
      */
     public function streamContext(AMQPConnectionConfig $amqpConfiguration)

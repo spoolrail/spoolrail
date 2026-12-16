@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Subscriptions;
 
-/** @internal */
 class RecoveryBackoff
 {
     private const array DELAYS = [1, 5, 15, 30, 60];

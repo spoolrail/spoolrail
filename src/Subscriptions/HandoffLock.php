@@ -7,7 +7,6 @@ namespace Spoolrail\Spoolrail\Subscriptions;
 use Closure;
 use Illuminate\Cache\Lock;
 
-/** @internal */
 class HandoffLock
 {
     private bool $promoted = false;

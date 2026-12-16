@@ -9,7 +9,6 @@ use Spoolrail\Spoolrail\Exceptions\SpoolrailException;
 use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Throwable;
 
-/** @internal */
 trait RendersSpoolrailErrors
 {
     protected function renderSpoolrailError(SpoolrailException $exception): void
