@@ -19,7 +19,9 @@ class SpoolrailCommand extends Command
 {
     use RendersSpoolrailErrors;
 
-    protected $signature = 'spoolrail {subscription?} {--connection=}';
+    protected $signature = 'spoolrail
+                            {subscription? : Declared subscription to consume}
+                            {--connection= : Spoolrail connection to consume}';
 
     protected $description = 'Consume Spoolrail subscriptions';
 
@@ -30,12 +32,21 @@ class SpoolrailCommand extends Command
         ConsumerSupervisor $supervisor,
         ExceptionHandler $exceptions,
     ): int {
+        $connectionOption = $this->connectionOption();
+
+        if ($connectionOption !== null && trim($connectionOption) === '') {
+            $this->components->error('The --connection option must name a Spoolrail connection.');
+
+            return self::FAILURE;
+        }
+
         try {
             $subscriptionName = $this->subscriptionArgument();
 
             if ($subscriptionName !== null) {
                 return $this->consumeSubscription(
                     $subscriptionName,
+                    $connectionOption,
                     $manager,
                     $subscriptions,
                     $consumer,
@@ -43,7 +54,7 @@ class SpoolrailCommand extends Command
                 );
             }
 
-            return $this->consumeConnection($manager, $subscriptions, $supervisor);
+            return $this->consumeConnection($connectionOption, $manager, $subscriptions, $supervisor);
         } catch (SpoolrailException $exception) {
             $this->reportAndRenderSpoolrailError($exceptions, $exception);
 
@@ -53,12 +64,13 @@ class SpoolrailCommand extends Command
 
     private function consumeSubscription(
         string $subscriptionName,
+        ?string $connectionOption,
         SpoolrailManager $manager,
         SubscriptionRegistry $subscriptions,
         SubscriptionConsumer $consumer,
         ConsumerSupervisor $supervisor,
     ): int {
-        if ($this->connectionOption() !== null) {
+        if ($connectionOption !== null) {
             $this->components->error('The [--connection] option cannot be used when a subscription is selected.');
 
             return self::FAILURE;
@@ -77,12 +89,13 @@ class SpoolrailCommand extends Command
     }
 
     private function consumeConnection(
+        ?string $connectionOption,
         SpoolrailManager $manager,
         SubscriptionRegistry $subscriptions,
         ConsumerSupervisor $supervisor,
     ): int {
         $defaultConnectionName = $manager->defaultConnectionName();
-        $connectionName = $this->connectionOption() ?? $defaultConnectionName;
+        $connectionName = $connectionOption ?? $defaultConnectionName;
 
         if ($manager->driverName($connectionName) === 'array') {
             $this->components->error(
