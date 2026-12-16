@@ -22,6 +22,7 @@ class OutboxLease
 
     public function __construct(
         private readonly ConnectionInterface $connection,
+        private readonly string $table,
         private readonly string $owner,
         private readonly int $ttlSeconds,
         int $acquiredAt,
@@ -69,7 +70,7 @@ class OutboxLease
         $this->released = true;
 
         try {
-            $this->connection->table(OutboxLeaseStore::TABLE)
+            $this->connection->table($this->table)
                 ->useWritePdo()
                 ->where('name', OutboxLeaseStore::LOCK_NAME)
                 ->where('owner', $this->owner)
@@ -87,7 +88,7 @@ class OutboxLease
         $newExpiresAt = $now + $this->ttlSeconds;
 
         try {
-            $updated = $this->connection->table(OutboxLeaseStore::TABLE)
+            $updated = $this->connection->table($this->table)
                 ->useWritePdo()
                 ->where('name', OutboxLeaseStore::LOCK_NAME)
                 ->where('owner', $this->owner)

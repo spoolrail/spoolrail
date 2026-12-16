@@ -157,6 +157,23 @@ test('rejects an invalid outbox database connection', function (): void {
     );
 });
 
+test('rejects an invalid outbox table name', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.table_names.publications', '');
+
+    // --- Act ---
+    $publish = fn (): Message => Spoolrail::publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+    );
+
+    // --- Assert ---
+    expect($publish)->toThrow(
+        ConfigurationException::class,
+        'Spoolrail outbox table name [publications] must be a non-empty string.',
+    );
+});
+
 test('publishes directly without an outbox table when the policy is disabled', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.outbox.enabled', false);

@@ -9,12 +9,11 @@ use Illuminate\Contracts\Config\Repository;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\SqlServerConnection;
+use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Support\ConfigValue;
 
 class OutboxLeaseStore
 {
-    public const string TABLE = 'outbox_locks';
-
     public const string LOCK_NAME = 'publish';
 
     private const int TTL_MARGIN_SECONDS = 60;
@@ -29,17 +28,18 @@ class OutboxLeaseStore
 
     public function acquire(): ?OutboxLease
     {
+        $table = $this->lockTable();
         $connection = OutboxPublication::query()->getConnection();
         $now = CarbonImmutable::now()->getTimestamp();
         $ttlSeconds = $this->ttlSeconds();
         $owner = bin2hex(random_bytes(16));
         $expiresAt = $now + $ttlSeconds;
 
-        if (! $this->claimLockRow($connection, $owner, $now, $expiresAt)) {
+        if (! $this->claimLockRow($connection, $table, $owner, $now, $expiresAt)) {
             return null;
         }
 
-        return new OutboxLease($connection, $owner, $ttlSeconds, $now, $expiresAt);
+        return new OutboxLease($connection, $table, $owner, $ttlSeconds, $now, $expiresAt);
     }
 
     public function ttlSeconds(): int
@@ -62,11 +62,12 @@ class OutboxLeaseStore
 
     private function claimLockRow(
         ConnectionInterface $connection,
+        string $table,
         string $owner,
         int $now,
         int $expiresAt,
     ): bool {
-        $claimed = $connection->table(self::TABLE)
+        $claimed = $connection->table($table)
             ->useWritePdo()
             ->where('name', self::LOCK_NAME)
             ->where('expires_at', '<=', $now)
@@ -79,7 +80,7 @@ class OutboxLeaseStore
             return true;
         }
 
-        $exists = $connection->table(self::TABLE)
+        $exists = $connection->table($table)
             ->useWritePdo()
             ->where('name', self::LOCK_NAME)
             ->exists();
@@ -88,11 +89,12 @@ class OutboxLeaseStore
             return false;
         }
 
-        return $this->insertInitialLockRow($connection, $owner, $expiresAt);
+        return $this->insertInitialLockRow($connection, $table, $owner, $expiresAt);
     }
 
     private function insertInitialLockRow(
         ConnectionInterface $connection,
+        string $table,
         string $owner,
         int $expiresAt,
     ): bool {
@@ -103,18 +105,29 @@ class OutboxLeaseStore
         ];
 
         if (! $connection instanceof SqlServerConnection) {
-            return $connection->table(self::TABLE)
+            return $connection->table($table)
                 ->useWritePdo()
                 ->insertOrIgnore($record) > 0;
         }
 
         try {
-            return $connection->table(self::TABLE)
+            return $connection->table($table)
                 ->useWritePdo()
                 ->insert($record);
         } catch (QueryException) {
             return false;
         }
+    }
+
+    private function lockTable(): string
+    {
+        $table = $this->config->get('spoolrail.outbox.table_names.locks');
+
+        if (! is_string($table) || trim($table) === '') {
+            throw ConfigurationException::invalidOutboxTableName('locks');
+        }
+
+        return $table;
     }
 
     /**

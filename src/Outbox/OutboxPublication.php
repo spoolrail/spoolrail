@@ -25,6 +25,22 @@ class OutboxPublication extends Model
     protected $guarded = [];
 
     #[Override]
+    public function getTable(): string
+    {
+        if (isset($this->table)) {
+            return $this->table;
+        }
+
+        $table = config('spoolrail.outbox.table_names.publications');
+
+        if (! is_string($table) || trim($table) === '') {
+            throw ConfigurationException::invalidOutboxTableName('publications');
+        }
+
+        return $table;
+    }
+
+    #[Override]
     public function getConnectionName(): ?string
     {
         $connection = parent::getConnectionName();
