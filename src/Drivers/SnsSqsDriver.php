@@ -171,7 +171,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
      *     QueueUrl: string,
      *     MaxNumberOfMessages: int,
      *     WaitTimeSeconds: int,
-     *     AttributeNames: list<'All'>,
+     *     MessageSystemAttributeNames: list<'All'>,
      *     MessageAttributeNames: list<string>,
      *     ReceiveRequestAttemptId?: string,
      * }
@@ -182,7 +182,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             'QueueUrl' => $queueUrl,
             'MaxNumberOfMessages' => $this->config->receiveBatchSize(),
             'WaitTimeSeconds' => 20,
-            'AttributeNames' => ['All'],
+            'MessageSystemAttributeNames' => ['All'],
             'MessageAttributeNames' => ['All'],
         ];
 

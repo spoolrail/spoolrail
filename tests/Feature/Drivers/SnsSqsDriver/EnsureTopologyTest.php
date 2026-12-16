@@ -36,7 +36,7 @@ test('synchronizes high-throughput FIFO topology and raw fanout', function (): v
         'QueueUrl' => $this->sqsQueueUrl('warehouse-orders'),
         'MaxNumberOfMessages' => 1,
         'WaitTimeSeconds' => 1,
-        'AttributeNames' => ['All'],
+        'MessageSystemAttributeNames' => ['All'],
         'MessageAttributeNames' => ['All'],
     ])->get('Messages')[0];
 
@@ -95,7 +95,7 @@ test('synchronizes standard topology and propagates a supplied fair-queue group'
         'QueueUrl' => $this->sqsQueueUrl('warehouse-orders', false),
         'MaxNumberOfMessages' => 1,
         'WaitTimeSeconds' => 1,
-        'AttributeNames' => ['All'],
+        'MessageSystemAttributeNames' => ['All'],
     ])->get('Messages')[0];
 
     expect($this->snsTopicAttributes('orders', false)['FifoTopic'] ?? 'false')->toBe('false');
