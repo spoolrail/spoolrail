@@ -55,6 +55,7 @@ class SubscriptionConsumer
     {
         $idleWaitMilliseconds = $this->config->idleWaitMilliseconds();
         [$driver, $connectionName, $driverName, $lanes] = $this->resolve($subscriptionNames);
+        $closed = false;
 
         try {
             for (; ;) {
@@ -72,6 +73,7 @@ class SubscriptionConsumer
                 $releasesStarted = $this->startReleases($driver, $lanes);
 
                 if ($this->shouldStop($lanes, $stopWhenIdle)) {
+                    $closed = true;
                     $this->closeDriver($driver);
 
                     return;
@@ -91,6 +93,14 @@ class SubscriptionConsumer
             throw $exception;
         } catch (Exception $exception) {
             throw ConsumerException::consumerStopped($exception);
+        } finally {
+            if (! $closed) {
+                try {
+                    $this->closeDriver($driver);
+                } catch (Throwable) {
+                    // Preserve the failure that terminated consumption.
+                }
+            }
         }
     }
 
@@ -466,6 +476,10 @@ class SubscriptionConsumer
         }
 
         try {
+            if (! str_starts_with(ltrim($body), '{')) {
+                throw InvalidMessageException::mustBeObject();
+            }
+
             return $this->envelope->fromArray($decoded);
         } catch (InvalidMessageException $exception) {
             if (! $this->manager->shouldDiscardInvalidMessage($decoded, $transport)) {

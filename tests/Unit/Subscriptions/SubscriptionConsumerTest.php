@@ -225,6 +225,62 @@ test('discards an unsupported envelope only on the subscription selected by its 
     expect(RecordingMessageHandler::$messages[0]->payload['reference'])->toBe('warehouse-tail');
 });
 
+test('keeps JSON array deliveries retryable with an object error unless discarded by policy', function (): void {
+    // --- Arrange ---
+    Log::spy();
+    $driver = new RuntimeDriver;
+    $driver->batches = [
+        'warehouse-orders' => [[
+            new Delivery('[1, 2, 3]', 'warehouse-array', headers: ['source' => 'legacy'], transportMessageId: 'array-1'),
+            runtimeDelivery('warehouse-tail'),
+        ]],
+        'billing-orders' => [[
+            new Delivery('[]', 'billing-array'),
+            runtimeDelivery('billing-tail'),
+        ]],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    $decisions = [];
+    Spoolrail::discardInvalidMessagesWhen(static function (array $envelope, TransportContext $transport) use (&$decisions): bool {
+        $decisions[] = [$envelope, $transport];
+
+        return $transport->subscription === 'warehouse-orders';
+    });
+
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(JobProcessed::class, $consumer->stop(...));
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders']);
+
+    // --- Assert ---
+    Log::shouldNotHaveReceived('error');
+    expect($driver->acknowledged)->toBe(['warehouse-array', 'warehouse-tail']);
+    expect($driver->released)->toBe(['billing-array', 'billing-tail']);
+    expect($decisions)->toHaveCount(2);
+    expect($decisions[0][0])->toBe([1, 2, 3]);
+    expect($decisions[0][1])->toEqual(new TransportContext(
+        driver: 'runtime',
+        connectionName: 'runtime',
+        topic: 'orders',
+        subscription: 'warehouse-orders',
+        headers: ['source' => 'legacy'],
+        transportMessageId: 'array-1',
+    ));
+    expect($decisions[1][0])->toBe([]);
+    expect($this->consumerFailures)->toHaveCount(1);
+    expect($this->consumerFailures[0]->getPrevious())
+        ->toBeInstanceOf(InvalidMessageException::class)
+        ->and($this->consumerFailures[0]->getPrevious()?->getMessage())
+        ->toBe('The message envelope must be a JSON object.');
+    expect(RecordingMessageHandler::$messages)->toHaveCount(1);
+    expect(RecordingMessageHandler::$messages[0]->payload['reference'])->toBe('warehouse-tail');
+});
+
 test('reports automatic discards independently for each subscription', function (): void {
     // --- Arrange ---
     $driver = new RuntimeDriver;
@@ -718,6 +774,83 @@ test('propagates PHP errors uncaught from the consume loop', function (): void {
     expect($this->consumerFailures)->toBe([]);
 });
 
+test('closes the driver once when consumption aborts on an exception or error', function (Throwable $failure): void {
+    // --- Arrange ---
+    $driver = new RuntimeDriver;
+    $driver->reactorFailure = $failure;
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    $consumer = app(SubscriptionConsumer::class);
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $consumer->consume(['warehouse-orders']);
+    } catch (Throwable $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBeInstanceOf(Throwable::class);
+    expect($driver->closeCount)->toBe(1);
+})->with([
+    'exception' => [fn (): Throwable => new RuntimeException('Shared reactor failed.')],
+    'error' => [fn (): Throwable => new TypeError('Unexpected internal type mismatch.')],
+]);
+
+test('preserves the original failure when closing the driver throws during unwind', function (): void {
+    // --- Arrange ---
+    $driver = new RuntimeDriver;
+    $driver->reactorFailure = new RuntimeException('Shared reactor failed.');
+    $driver->closeFailure = new RuntimeException('Driver close failed.');
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    $consumer = app(SubscriptionConsumer::class);
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $consumer->consume(['warehouse-orders']);
+    } catch (Throwable $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBeInstanceOf(ConsumerException::class);
+    expect($caught?->getPrevious())->toBe($driver->reactorFailure);
+    expect($driver->closeCount)->toBe(1);
+});
+
+test('wraps a driver close failure on normal shutdown without closing twice', function (): void {
+    // --- Arrange ---
+    $driver = new RuntimeDriver;
+    $driver->batches['warehouse-orders'] = [[runtimeDelivery('warehouse-1')]];
+    $driver->closeFailure = new RuntimeException('Driver close failed.');
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(JobProcessed::class, $consumer->stop(...));
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        $consumer->consume(['warehouse-orders']);
+    } catch (Throwable $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught)->toBeInstanceOf(ConsumerException::class);
+    expect($caught?->getPrevious())->toBe($driver->closeFailure);
+    expect($driver->closeCount)->toBe(1);
+});
+
 test('defers an in-progress handoff without acknowledging or reporting an exception', function (): void {
     // --- Arrange ---
     $delivery = runtimeDelivery('warehouse-1');
@@ -827,7 +960,7 @@ test('releases a batch returned after shutdown while draining prior work', funct
     ))->toBe(['warehouse-1', 'warehouse-2']);
     expect($driver->acknowledged)->toBe(['warehouse-1', 'warehouse-2']);
     expect($driver->released)->toBe(['billing-late']);
-    expect($driver->closed)->toBeTrue();
+    expect($driver->closeCount)->toBe(1);
 });
 
 test('closes a pending receive after buffered work drains during shutdown', function (): void {
@@ -1671,6 +1804,10 @@ class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
 
     public bool $closed = false;
 
+    public int $closeCount = 0;
+
+    public ?Throwable $closeFailure = null;
+
     public bool $settlementsBeforeReceives = false;
 
     public ?Throwable $reactorFailure = null;
@@ -1819,9 +1956,14 @@ class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
     public function close(): void
     {
         $this->closed = true;
+        $this->closeCount++;
         $this->cancelledReceives = array_keys($this->receives);
         $this->receives = [];
         $this->operations = [];
+
+        if ($this->closeFailure instanceof Throwable) {
+            throw $this->closeFailure;
+        }
     }
 }
 

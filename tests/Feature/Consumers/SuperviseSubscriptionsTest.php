@@ -112,6 +112,19 @@ test('rejects a connection option when selecting one subscription without report
         ->assertFailed();
 });
 
+test('rejects a blank connection option without reporting', function (string $connection): void {
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldNotReceive('report');
+    app()->instance(ExceptionHandler::class, $exceptions);
+
+    $this->artisan('spoolrail', ['--connection' => $connection])
+        ->expectsOutputToContain('The --connection option must name a Spoolrail connection.')
+        ->assertFailed();
+})->with([
+    'empty' => '',
+    'whitespace' => ' ',
+]);
+
 test('rejects all-subscription supervision for an array connection without reporting', function (): void {
     Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class);
 
