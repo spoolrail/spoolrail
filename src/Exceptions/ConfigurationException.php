@@ -194,6 +194,11 @@ class ConfigurationException extends InvalidArgumentException implements Spoolra
         return new self('Spoolrail outbox connection must be null or a non-empty Laravel database connection name.');
     }
 
+    public static function invalidOutboxTableName(string $setting): self
+    {
+        return new self("Spoolrail outbox table name [$setting] must be a non-empty string.");
+    }
+
     public static function invalidOutboxConcurrency(): self
     {
         return new self('Spoolrail outbox concurrency must be a positive integer.');

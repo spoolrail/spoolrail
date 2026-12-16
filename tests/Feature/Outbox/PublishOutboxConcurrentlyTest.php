@@ -377,7 +377,7 @@ test('forcefully stops unresponsive workers after the shutdown deadline without 
     $succeeded = $dispatcher(static function (): void {});
 
     // --- Assert ---
-    $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $leaseRow = DB::table('outbox_locks')->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
 
     expect($succeeded)->toBeFalse();
     expect($clock)->toBe(110.0);
@@ -401,7 +401,7 @@ test('caps worker shutdown grace period to the remaining lease duration', functi
             $calls++;
 
             if ($calls === 1) {
-                Schema::drop(OutboxLeaseStore::TABLE);
+                Schema::drop('outbox_locks');
                 CarbonImmutable::setTestNow(
                     CarbonImmutable::parse('2026-08-06 12:00:00 UTC')->addSeconds($ttl - 4),
                 );
@@ -453,7 +453,7 @@ test('forcefully stops unresponsive workers on the next poll when the lease was 
             $calls++;
 
             if ($calls === 1) {
-                DB::table(OutboxLeaseStore::TABLE)
+                DB::table('outbox_locks')
                     ->where('name', OutboxLeaseStore::LOCK_NAME)
                     ->update([
                         'owner' => 'replacement-dispatcher',
@@ -487,7 +487,7 @@ test('forcefully stops unresponsive workers on the next poll when the lease was 
     $succeeded = $dispatcher(static function (): void {});
 
     // --- Assert ---
-    $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $leaseRow = DB::table('outbox_locks')->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
 
     expect($succeeded)->toBeFalse();
     expect($clock)->toBe(100.01);
@@ -511,7 +511,7 @@ test('stops concurrent workers when the dispatch lease is lost mid-run', functio
             $calls++;
 
             if ($calls === 1) {
-                DB::table(OutboxLeaseStore::TABLE)
+                DB::table('outbox_locks')
                     ->where('name', OutboxLeaseStore::LOCK_NAME)
                     ->update([
                         'owner' => 'replacement-dispatcher',
@@ -547,7 +547,7 @@ test('stops concurrent workers when the dispatch lease is lost mid-run', functio
     $succeeded = $dispatcher(static function (): void {});
 
     // --- Assert ---
-    $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $leaseRow = DB::table('outbox_locks')->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
 
     expect($succeeded)->toBeTrue();
     expect($leaseRow->owner)->toBe('replacement-dispatcher');

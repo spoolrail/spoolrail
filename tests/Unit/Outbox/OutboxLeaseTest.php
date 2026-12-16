@@ -23,18 +23,18 @@ test('acquires, renews past the interval, and releases the lease by owner', func
 
     // --- Act ---
     $lease = $store->acquire();
-    $initialRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $initialRow = DB::table('outbox_locks')->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
 
     CarbonImmutable::setTestNow('2026-08-06 12:00:10 UTC');
     $renewedEarly = $lease?->renewIfDue();
-    $rowBeforeInterval = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $rowBeforeInterval = DB::table('outbox_locks')->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
 
     CarbonImmutable::setTestNow('2026-08-06 12:00:25 UTC');
     $renewedAtInterval = $lease?->renewIfDue();
-    $renewedRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $renewedRow = DB::table('outbox_locks')->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
 
     $lease?->release();
-    $releasedRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $releasedRow = DB::table('outbox_locks')->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
 
     // --- Assert ---
     expect($lease)->toBeInstanceOf(OutboxLease::class);
@@ -75,7 +75,7 @@ test('stops renewal and preserves the replacement owner when a lease is taken ov
     expect($lease)->toBeInstanceOf(OutboxLease::class);
 
     $replacementExpiry = CarbonImmutable::parse('2026-08-06 12:05:00 UTC')->getTimestamp();
-    DB::table(OutboxLeaseStore::TABLE)
+    DB::table('outbox_locks')
         ->where('name', OutboxLeaseStore::LOCK_NAME)
         ->update([
             'owner' => 'replacement-owner',
@@ -88,7 +88,7 @@ test('stops renewal and preserves the replacement owner when a lease is taken ov
     $lease->release();
 
     // --- Assert ---
-    $row = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $row = DB::table('outbox_locks')->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
 
     expect($renewed)->toBeFalse();
     expect($row->owner)->toBe('replacement-owner');
@@ -103,7 +103,7 @@ test('throttles retries on transient renewal errors and stops at the safety marg
     $lease = $store->acquire();
     expect($lease)->toBeInstanceOf(OutboxLease::class);
 
-    Schema::drop(OutboxLeaseStore::TABLE);
+    Schema::drop('outbox_locks');
 
     // --- Act ---
     CarbonImmutable::setTestNow('2026-08-06 12:00:25 UTC');
@@ -136,7 +136,7 @@ test('stops continuing when a transient renewal error finishes past the safety m
 
     $failed = false;
     DB::beforeExecuting(function (string $query) use (&$failed, $ttl): void {
-        if ($failed || ! str_contains($query, OutboxLeaseStore::TABLE)) {
+        if ($failed || ! str_contains($query, 'outbox_locks')) {
             return;
         }
 
@@ -166,7 +166,7 @@ test('stops continuing when a slow renewal succeeds inside the safety margin', f
     $renewedAt = CarbonImmutable::parse('2026-08-06 12:00:25 UTC');
     $advanced = false;
     DB::beforeExecuting(function (string $query) use (&$advanced, $renewedAt, $ttl): void {
-        if ($advanced || ! str_contains($query, OutboxLeaseStore::TABLE)) {
+        if ($advanced || ! str_contains($query, 'outbox_locks')) {
             return;
         }
 

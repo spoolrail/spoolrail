@@ -123,3 +123,37 @@ test('runs outbox schema changes on the migrator resolved connection', function 
     expect(Schema::connection('pooled')->hasTable('outbox_publications'))->toBeFalse();
     expect(Schema::connection('pooled')->hasTable('outbox_locks'))->toBeFalse();
 });
+
+test('creates and drops configured outbox tables', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.table_names.publications', 'billing_outbox_publications');
+    config()->set('spoolrail.outbox.table_names.locks', 'billing_outbox_locks');
+    $migrationsPath = dirname(__DIR__, 3).'/database/migrations';
+
+    // --- Act ---
+    $this->artisan('migrate', [
+        '--path' => $migrationsPath,
+        '--realpath' => true,
+    ])->assertSuccessful();
+
+    $createdPublications = Schema::hasTable('billing_outbox_publications');
+    $createdLocks = Schema::hasTable('billing_outbox_locks');
+    $laneIndex = collect(Schema::getIndexes('billing_outbox_publications'))
+        ->first(fn (array $index): bool => $index['columns'] === ['connection', 'topic', 'id']);
+    $createdDefaultPublications = Schema::hasTable('outbox_publications');
+    $createdDefaultLocks = Schema::hasTable('outbox_locks');
+
+    $this->artisan('migrate:rollback', [
+        '--path' => $migrationsPath,
+        '--realpath' => true,
+    ])->assertSuccessful();
+
+    // --- Assert ---
+    expect($createdPublications)->toBeTrue();
+    expect($createdLocks)->toBeTrue();
+    expect($laneIndex)->not->toBeNull();
+    expect($createdDefaultPublications)->toBeFalse();
+    expect($createdDefaultLocks)->toBeFalse();
+    expect(Schema::hasTable('billing_outbox_publications'))->toBeFalse();
+    expect(Schema::hasTable('billing_outbox_locks'))->toBeFalse();
+});

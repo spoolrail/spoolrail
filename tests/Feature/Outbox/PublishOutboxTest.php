@@ -7,6 +7,7 @@ use Illuminate\Cache\RateLimiter;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Sleep;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
@@ -320,7 +321,7 @@ test('renews the outbox lease between publication retry attempts', function (): 
             $attempts++;
 
             if ($attempts === 1) {
-                $expiryOnFirstAttempt = (int) DB::table(OutboxLeaseStore::TABLE)
+                $expiryOnFirstAttempt = (int) DB::table('outbox_locks')
                     ->where('name', OutboxLeaseStore::LOCK_NAME)
                     ->value('expires_at');
                 CarbonImmutable::setTestNow('2026-08-06 12:00:45 UTC');
@@ -328,7 +329,7 @@ test('renews the outbox lease between publication retry attempts', function (): 
                 throw PublicationException::notSent(new RuntimeException('Broker timed out.'));
             }
 
-            $expiryOnSecondAttempt = (int) DB::table(OutboxLeaseStore::TABLE)
+            $expiryOnSecondAttempt = (int) DB::table('outbox_locks')
                 ->where('name', OutboxLeaseStore::LOCK_NAME)
                 ->value('expires_at');
         });
@@ -368,7 +369,7 @@ test('skips publishing while another dispatcher holds the outbox lease and resum
         Message::make('order.created', ['order_id' => 42]),
     );
 
-    DB::table(OutboxLeaseStore::TABLE)->insert([
+    DB::table('outbox_locks')->insert([
         'name' => OutboxLeaseStore::LOCK_NAME,
         'owner' => 'other-dispatcher',
         'expires_at' => CarbonImmutable::parse('2026-08-06 12:01:00 UTC')->getTimestamp(),
@@ -382,7 +383,7 @@ test('skips publishing while another dispatcher holds the outbox lease and resum
     $resumedExitCode = $this->artisan('spoolrail:publish')->run();
 
     // --- Assert ---
-    $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $leaseRow = DB::table('outbox_locks')->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
 
     expect($skippedExitCode)->toBe(0);
     expect($pendingWhileLocked)->toBe(1);
@@ -398,7 +399,7 @@ test('does not touch the outbox lease table when no publications are pending', f
 
     // --- Assert ---
     expect($exitCode)->toBe(0);
-    expect(DB::table(OutboxLeaseStore::TABLE)->count())->toBe(0);
+    expect(DB::table('outbox_locks')->count())->toBe(0);
 });
 
 test('renews the outbox lease during a long serial drain and stops when the lease is lost', function (): void {
@@ -424,11 +425,11 @@ test('renews the outbox lease during a long serial drain and stops when the leas
             }
 
             if ($sequence === 'second') {
-                $renewedExpiry = (int) DB::table(OutboxLeaseStore::TABLE)
+                $renewedExpiry = (int) DB::table('outbox_locks')
                     ->where('name', OutboxLeaseStore::LOCK_NAME)
                     ->value('expires_at');
 
-                DB::table(OutboxLeaseStore::TABLE)
+                DB::table('outbox_locks')
                     ->where('name', OutboxLeaseStore::LOCK_NAME)
                     ->update([
                         'owner' => 'replacement-dispatcher',
@@ -455,7 +456,7 @@ test('renews the outbox lease during a long serial drain and stops when the leas
     $exitCode = $this->artisan('spoolrail:publish')->run();
 
     // --- Assert ---
-    $leaseRow = DB::table(OutboxLeaseStore::TABLE)->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
+    $leaseRow = DB::table('outbox_locks')->where('name', OutboxLeaseStore::LOCK_NAME)->sole();
     $remaining = DB::table('outbox_publications')->sole();
 
     expect($exitCode)->toBe(0);
@@ -1075,6 +1076,90 @@ test('reads pending rows from the write connection when a read replica lags', fu
         ['orders', 'second'],
     ]);
     expect($replicated->table('outbox_publications')->useWritePdo()->count())->toBe(0);
+});
+
+test('stages, leases, and publishes using configured outbox tables', function (): void {
+    // --- Arrange ---
+    CarbonImmutable::setTestNow('2026-08-06 12:00:00 UTC');
+    Schema::drop('outbox_publications');
+    Schema::drop('outbox_locks');
+    config()->set('spoolrail.outbox.table_names.publications', 'billing_outbox_publications');
+    config()->set('spoolrail.outbox.table_names.locks', 'billing_outbox_locks');
+    config()->set('spoolrail.connections.events', ['driver' => 'recording']);
+    $this->migrateOutbox();
+
+    $publications = [];
+    $firstLeaseExpiry = null;
+    $secondLeaseExpiry = null;
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')
+        ->twice()
+        ->andReturnUsing(function (string $topic, string $body) use (&$publications, &$firstLeaseExpiry, &$secondLeaseExpiry): void {
+            $message = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+            $publications[] = [$topic, $message['payload']['sequence']];
+
+            if ($firstLeaseExpiry === null) {
+                $firstLeaseExpiry = (int) DB::table('billing_outbox_locks')
+                    ->where('name', OutboxLeaseStore::LOCK_NAME)
+                    ->value('expires_at');
+                CarbonImmutable::setTestNow('2026-08-06 12:00:25 UTC');
+
+                return;
+            }
+
+            $secondLeaseExpiry = (int) DB::table('billing_outbox_locks')
+                ->where('name', OutboxLeaseStore::LOCK_NAME)
+                ->value('expires_at');
+        });
+    Spoolrail::extend('recording', static fn (): Driver => $driver);
+
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['sequence' => 'first']),
+    );
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['sequence' => 'second']),
+    );
+
+    $stagedCount = DB::table('billing_outbox_publications')->count();
+
+    // --- Act ---
+    $exitCode = $this->artisan('spoolrail:publish')->run();
+
+    // --- Assert ---
+    $releasedLease = DB::table('billing_outbox_locks')
+        ->where('name', OutboxLeaseStore::LOCK_NAME)
+        ->sole();
+
+    expect($exitCode)->toBe(0);
+    expect($stagedCount)->toBe(2);
+    expect($publications)->toBe([
+        ['orders', 'first'],
+        ['orders', 'second'],
+    ]);
+    expect($firstLeaseExpiry)->toBeGreaterThan(0);
+    expect($secondLeaseExpiry)->toBeGreaterThan($firstLeaseExpiry);
+    expect(DB::table('billing_outbox_publications')->count())->toBe(0);
+    expect($releasedLease->owner)->toBeNull();
+    expect((int) $releasedLease->expires_at)->toBe(0);
+});
+
+test('rejects an invalid outbox lock table name when dispatching', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.connections.events', ['driver' => 'array']);
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+    );
+    config()->set('spoolrail.outbox.table_names.locks', '');
+
+    // --- Act / Assert ---
+    $this->artisan('spoolrail:publish')
+        ->expectsOutputToContain('Spoolrail outbox table name [locks] must be a non-empty string.')
+        ->assertExitCode(1);
+
+    expect(DB::table('outbox_publications')->count())->toBe(1);
 });
 
 function currentOutboxAssignment(): OutboxAssignment
