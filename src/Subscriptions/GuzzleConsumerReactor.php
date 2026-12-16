@@ -11,7 +11,6 @@ use GuzzleHttp\Promise\Utils;
 use Throwable;
 use UnexpectedValueException;
 
-/** @internal */
 class GuzzleConsumerReactor
 {
     private const int FAST_TICK_THRESHOLD_NANOSECONDS = 200_000;

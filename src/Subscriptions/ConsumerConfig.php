@@ -8,7 +8,6 @@ use Illuminate\Contracts\Config\Repository;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Support\ConfigValue;
 
-/** @internal */
 class ConsumerConfig
 {
     public function __construct(private Repository $config) {}

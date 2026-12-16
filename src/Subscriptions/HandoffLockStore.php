@@ -29,7 +29,6 @@ use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Throwable;
 
-/** @internal */
 class HandoffLockStore
 {
     private const string COMPLETION_OWNER = 'spoolrail:completed';

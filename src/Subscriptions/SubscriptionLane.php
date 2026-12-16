@@ -9,7 +9,6 @@ use Illuminate\Queue\SyncQueue;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 
-/** @internal */
 class SubscriptionLane
 {
     /** @var list<Delivery<mixed>> */

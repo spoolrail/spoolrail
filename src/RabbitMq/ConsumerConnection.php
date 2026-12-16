@@ -13,8 +13,6 @@ use PhpAmqpLib\Exception\AMQPTimeoutException;
 /**
  * Subclasses AMQPStreamConnection to multiplex per-subscription channels without non-blocking wait().
  * Relies on php-amqplib 3.x protected frame_queue, last_frame, and wait_frame internals.
- *
- * @internal
  */
 class ConsumerConnection extends AMQPStreamConnection
 {

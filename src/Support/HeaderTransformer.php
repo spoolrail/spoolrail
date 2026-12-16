@@ -6,7 +6,6 @@ namespace Spoolrail\Spoolrail\Support;
 
 use Closure;
 
-/** @internal */
 final class HeaderTransformer
 {
     /**

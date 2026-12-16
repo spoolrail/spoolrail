@@ -9,7 +9,6 @@ use Illuminate\Contracts\Foundation\Application;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Symfony\Component\Process\Process;
 
-/** @internal */
 class StartConsumerProcess
 {
     private string $artisan;

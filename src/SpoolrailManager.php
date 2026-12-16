@@ -147,11 +147,17 @@ class SpoolrailManager
         return $this->connection()->$method(...$parameters);
     }
 
+    /**
+     * @internal
+     */
     public function defaultConnectionName(): string
     {
         return self::defaultConnectionNameFrom($this->config);
     }
 
+    /**
+     * @internal
+     */
     public function driverName(?string $connectionName = null): string
     {
         $connectionName ??= $this->defaultConnectionName();
@@ -195,7 +201,7 @@ class SpoolrailManager
     /**
      * @return list<string>
      */
-    public function configuredConnectionNames(): array
+    private function configuredConnectionNames(): array
     {
         $configuredConnections = $this->config->get('spoolrail.connections');
 
@@ -207,6 +213,8 @@ class SpoolrailManager
     }
 
     /**
+     * @internal
+     *
      * @return list<string>
      */
     public function connectionNamesThatMayManageTopology(): array
