@@ -43,7 +43,7 @@ test('fails consumer preflight before entering the consume loop when the ownersh
     $consumer = app(SubscriptionConsumer::class);
 
     // --- Act / Assert ---
-    expect(fn () => $consumer->ensureCanConsume('warehouse-orders'))
+    expect(fn () => $consumer->ensureCanConsume(['warehouse-orders']))
         ->toThrow(ConfigurationException::class, $expectedError);
     expect(fn () => $consumer->consume(['warehouse-orders']))
         ->toThrow(ConfigurationException::class, $expectedError);

@@ -923,10 +923,12 @@ test('rejects mixed connections and invalid exception cooldown during resolution
 
     expect(fn () => app(SubscriptionConsumer::class)->consume(['warehouse-orders', 'billing-orders']))
         ->toThrow(ConfigurationException::class, 'A consumer process cannot mix Spoolrail connections.');
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume(['warehouse-orders', 'billing-orders']))
+        ->toThrow(ConfigurationException::class, 'A consumer process cannot mix Spoolrail connections.');
 
     config()->set('spoolrail.consumer.exception_cooldown', -1);
 
-    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume(['warehouse-orders']))
         ->toThrow(ConfigurationException::class, 'consumer setting [exception_cooldown] must be a non-negative integer');
 });
 
@@ -1093,7 +1095,7 @@ test('rejects an AWS consumer when handoff idempotency expiry does not exceed vi
         ->onConnection('snssqs');
 
     // --- Act / Assert ---
-    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume(['warehouse-orders']))
         ->toThrow(
             ConfigurationException::class,
             "Spoolrail Queue handoff idempotency expiry ($expiry seconds) must be greater than connection [snssqs] setting [visibility_timeout] ($visibilityTimeout seconds).",
@@ -1116,7 +1118,7 @@ test('accepts an AWS consumer when handoff idempotency expiry exceeds visibility
         ->onConnection('snssqs');
 
     // --- Act / Assert ---
-    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume(['warehouse-orders']))
         ->not->toThrow(Throwable::class);
 });
 
@@ -1138,7 +1140,7 @@ test('rejects a Google Pub/Sub consumer when handoff idempotency expiry does not
         ->onConnection('pubsub');
 
     // --- Act / Assert ---
-    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume(['warehouse-orders']))
         ->toThrow(
             ConfigurationException::class,
             "Spoolrail Queue handoff idempotency expiry ($expiry seconds) must be greater than connection [pubsub] setting [acknowledgment_deadline] ($acknowledgmentDeadline seconds).",
@@ -1166,7 +1168,7 @@ test('accepts a Google Pub/Sub consumer when handoff idempotency expiry exceeds 
         ->onConnection('pubsub');
 
     // --- Act / Assert ---
-    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume(['warehouse-orders']))
         ->not->toThrow(Throwable::class);
 });
 
@@ -1189,7 +1191,7 @@ test('ignores unrelated connections and RabbitMQ heartbeat during consumer prefl
         ->onConnection('rabbitmq');
 
     // --- Act / Assert ---
-    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume(['warehouse-orders']))
         ->not->toThrow(Throwable::class);
 });
 
@@ -1203,7 +1205,7 @@ test('rejects topology-managed drivers during consumer resolution when the owner
         ->onConnection('runtime');
 
     // --- Act / Assert ---
-    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume('warehouse-orders'))
+    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume(['warehouse-orders']))
         ->toThrow(ConfigurationException::class, $expectedError);
     expect(fn () => app(SubscriptionConsumer::class)->consume(['warehouse-orders']))
         ->toThrow(ConfigurationException::class, $expectedError);
@@ -1241,8 +1243,8 @@ test('allows array and unmanaged drivers to consume without an ownership prefix'
     });
 
     // --- Act ---
-    $arrayConsumer->ensureCanConsume('array-orders');
-    $runtimeConsumer->ensureCanConsume('runtime-orders');
+    $arrayConsumer->ensureCanConsume(['array-orders']);
+    $runtimeConsumer->ensureCanConsume(['runtime-orders']);
     $arrayConsumer->consume(['array-orders'], stopWhenIdle: true);
     $runtimeConsumer->consume(['runtime-orders']);
 

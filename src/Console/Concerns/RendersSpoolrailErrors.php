@@ -5,13 +5,12 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Console\Concerns;
 
 use Illuminate\Contracts\Debug\ExceptionHandler;
-use Spoolrail\Spoolrail\Exceptions\SpoolrailException;
 use Spoolrail\Spoolrail\Exceptions\TopologyException;
 use Throwable;
 
 trait RendersSpoolrailErrors
 {
-    protected function renderSpoolrailError(SpoolrailException $exception): void
+    protected function renderSpoolrailError(Throwable $exception): void
     {
         if ($this->output->isVerbose()) {
             throw $exception;
@@ -32,7 +31,7 @@ trait RendersSpoolrailErrors
 
     protected function reportAndRenderSpoolrailError(
         ExceptionHandler $exceptions,
-        SpoolrailException $exception,
+        Throwable $exception,
     ): void {
         if ($this->output->isVerbose()) {
             throw $exception;

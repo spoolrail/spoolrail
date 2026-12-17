@@ -21,7 +21,6 @@ class ConsumerSupervisor
     private ?int $stopSignal = null;
 
     public function __construct(
-        private SubscriptionConsumer $consumer,
         private StartConsumerProcess $startProcess,
         private TerminationSignal $terminationSignal,
         private ConsumerConfig $config,
@@ -30,11 +29,20 @@ class ConsumerSupervisor
 
     /**
      * @param  non-empty-list<string>  $subscriptionNames
-     * @param  Closure(string, string): void  $writeOutput
+     * @param  Closure(string): void  $writeOutput
      */
     public function supervise(array $subscriptionNames, Closure $writeOutput): bool
     {
-        $processCount = $this->preflight($subscriptionNames);
+        $processCount = $this->validateSupervisorConfig();
+
+        if (! $this->runPreflight($subscriptionNames, $writeOutput)) {
+            return false;
+        }
+
+        if ($this->stopSignal !== null) {
+            return true;
+        }
+
         $generation = $this->terminationSignal->current();
         $consumers = array_map(
             static fn (array $subscriptionNames): SupervisedConsumer => new SupervisedConsumer($subscriptionNames),
@@ -57,7 +65,7 @@ class ConsumerSupervisor
             $this->pause();
         }
 
-        return $this->stopAll($consumers, $this->stopSignal ?? SIGTERM);
+        return $this->stopAll($this->activeProcesses($consumers), $this->stopSignal ?? SIGTERM);
     }
 
     public function stop(int $signal): void
@@ -65,19 +73,63 @@ class ConsumerSupervisor
         $this->stopSignal ??= $signal;
     }
 
-    /** @param  non-empty-list<string>  $subscriptionNames */
-    private function preflight(array $subscriptionNames): int
+    private function validateSupervisorConfig(): int
     {
         $this->startProcess->ensureSupported();
         $processCount = $this->config->processes();
         $this->config->idleWaitMilliseconds();
         $this->config->exceptionCooldown();
 
-        foreach ($subscriptionNames as $subscriptionName) {
-            $this->consumer->ensureCanConsume($subscriptionName);
+        return $processCount;
+    }
+
+    /**
+     * @param  non-empty-list<string>  $subscriptionNames
+     * @param  Closure(string): void  $writeOutput
+     */
+    private function runPreflight(array $subscriptionNames, Closure $writeOutput): bool
+    {
+        $process = $this->startPreflightProcess($subscriptionNames, $writeOutput);
+
+        if (! $process instanceof ConsumerProcess) {
+            return false;
         }
 
-        return $processCount;
+        while ($process->isRunning()) {
+            if ($this->stopSignal !== null) {
+                return $this->stopAll([$process], $this->stopSignal);
+            }
+
+            $this->pause();
+        }
+
+        if ($this->stopSignal !== null || $process->succeeded()) {
+            return true;
+        }
+
+        $this->reportUnreportedFailure('preflight', $process);
+
+        return false;
+    }
+
+    /**
+     * @param  non-empty-list<string>  $subscriptionNames
+     * @param  Closure(string): void  $writeOutput
+     */
+    private function startPreflightProcess(array $subscriptionNames, Closure $writeOutput): ?ConsumerProcess
+    {
+        try {
+            return $this->startProcess->preflight($subscriptionNames, $writeOutput);
+        } catch (Throwable $exception) {
+            $this->report(
+                'preflight',
+                hash('xxh128', implode(',', $subscriptionNames)),
+                ThrottledReporter::rootCauseClass($exception),
+                ConsumerException::consumerProcessCouldNotStart($subscriptionNames, $exception),
+            );
+
+            return null;
+        }
     }
 
     /**
@@ -109,7 +161,7 @@ class ConsumerSupervisor
         return array_values($assignments);
     }
 
-    /** @param  Closure(string, string): void  $writeOutput */
+    /** @param  Closure(string): void  $writeOutput */
     private function startWhenReady(
         SupervisedConsumer $consumer,
         Closure $writeOutput,
@@ -139,7 +191,7 @@ class ConsumerSupervisor
         $consumer->markAsStarted($process, $this->now());
     }
 
-    /** @param  Closure(string, string): void  $writeOutput */
+    /** @param  Closure(string): void  $writeOutput */
     private function monitor(
         SupervisedConsumer $consumer,
         Closure $writeOutput,
@@ -159,16 +211,24 @@ class ConsumerSupervisor
             return;
         }
 
-        if (($exception = $process->unreportedFailure()) instanceof ConsumerException) {
-            $this->report(
-                'exit',
-                hash('xxh128', implode(',', $consumer->subscriptionNames)),
-                hash('xxh128', $exception->getMessage()),
-                $exception,
-            );
+        $this->reportUnreportedFailure('exit', $process);
+        $consumer->markAsFailed($this->now());
+    }
+
+    private function reportUnreportedFailure(string $category, ConsumerProcess $process): void
+    {
+        $exception = $process->unreportedFailure();
+
+        if (! $exception instanceof ConsumerException) {
+            return;
         }
 
-        $consumer->markAsFailed($this->now());
+        $this->report(
+            $category,
+            hash('xxh128', implode(',', $process->subscriptionNames)),
+            hash('xxh128', $exception->getMessage()),
+            $exception,
+        );
     }
 
     private function checkForTermination(?string $generation): void
@@ -193,71 +253,88 @@ class ConsumerSupervisor
         }
     }
 
-    /** @param  list<SupervisedConsumer>  $consumers */
-    private function stopAll(array $consumers, int $signal): bool
+    /**
+     * @param  list<SupervisedConsumer>  $consumers
+     * @return list<ConsumerProcess>
+     */
+    private function activeProcesses(array $consumers): array
     {
-        $this->signalAll($consumers, $signal);
-        $this->waitForProcessesToStop($consumers);
-
-        return ! $this->killRemaining($consumers);
-    }
-
-    /** @param  list<SupervisedConsumer>  $consumers */
-    private function signalAll(array $consumers, int $signal): void
-    {
-        foreach ($consumers as $consumer) {
-            try {
-                $consumer->process()?->signal($signal);
-            } catch (Throwable $exception) {
-                $this->logSignalFailure($consumer, $exception);
-            }
-        }
-    }
-
-    /** @param  list<SupervisedConsumer>  $consumers */
-    private function waitForProcessesToStop(array $consumers): void
-    {
-        $deadline = $this->now() + self::SHUTDOWN_TIMEOUT_SECONDS;
-
-        while ($this->hasRunningProcess($consumers) && $this->now() < $deadline) {
-            $this->pause();
-        }
-    }
-
-    /** @param  list<SupervisedConsumer>  $consumers */
-    private function killRemaining(array $consumers): bool
-    {
-        $forced = false;
+        $processes = [];
 
         foreach ($consumers as $consumer) {
             $process = $consumer->process();
 
-            if ($process?->isRunning() !== true) {
+            if ($process instanceof ConsumerProcess) {
+                $processes[] = $process;
+            }
+        }
+
+        return $processes;
+    }
+
+    /** @param  list<ConsumerProcess>  $processes */
+    private function stopAll(array $processes, int $signal): bool
+    {
+        $this->signalAll($processes, $signal);
+        $this->waitForProcessesToStop($processes);
+
+        return ! $this->killRemaining($processes);
+    }
+
+    /** @param  list<ConsumerProcess>  $processes */
+    private function signalAll(array $processes, int $signal): void
+    {
+        foreach ($processes as $process) {
+            try {
+                $process->signal($signal);
+            } catch (Throwable $exception) {
+                $this->logSignalFailure($process, $exception);
+            }
+        }
+    }
+
+    /** @param  list<ConsumerProcess>  $processes */
+    private function waitForProcessesToStop(array $processes): void
+    {
+        $deadline = $this->now() + self::SHUTDOWN_TIMEOUT_SECONDS;
+
+        while ($this->hasRunningProcess($processes) && $this->now() < $deadline) {
+            $this->pause();
+        }
+    }
+
+    /** @param  list<ConsumerProcess>  $processes */
+    private function killRemaining(array $processes): bool
+    {
+        $forced = false;
+
+        foreach ($processes as $process) {
+            if (! $process->isRunning()) {
                 continue;
             }
 
             $forced = true;
             $process->kill();
-            $this->logForcedShutdown($consumer);
+            $this->logForcedShutdown($process);
         }
 
         return $forced;
     }
 
-    /** @param  list<SupervisedConsumer>  $consumers */
-    private function hasRunningProcess(array $consumers): bool
+    /** @param  list<ConsumerProcess>  $processes */
+    private function hasRunningProcess(array $processes): bool
     {
         return array_any(
-            $consumers,
-            static fn (SupervisedConsumer $consumer): bool => $consumer->process()?->isRunning() === true,
+            $processes,
+            static fn (ConsumerProcess $process): bool => $process->isRunning(),
         );
     }
 
-    private function logForcedShutdown(SupervisedConsumer $consumer): void
+    private function logForcedShutdown(ConsumerProcess $process): void
     {
         try {
             Log::warning('Spoolrail forcefully stopped an unresponsive consumer process.', [
-                'subscriptions' => $consumer->subscriptionNames,
+                'subscriptions' => $process->subscriptionNames,
             ]);
         } catch (Throwable) {
             // Shutdown must complete even when secondary logging fails.
@@ -265,12 +342,12 @@ class ConsumerSupervisor
     }
 
     private function logSignalFailure(
-        SupervisedConsumer $consumer,
+        ConsumerProcess $process,
         Throwable $exception,
     ): void {
         try {
             Log::warning('Spoolrail could not signal a consumer process during shutdown.', [
-                'subscriptions' => $consumer->subscriptionNames,
+                'subscriptions' => $process->subscriptionNames,
                 'exception' => $exception,
             ]);
         } catch (Throwable) {

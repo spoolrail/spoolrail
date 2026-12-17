@@ -35,17 +35,51 @@ class StartConsumerProcess
 
     /**
      * @param  non-empty-list<string>  $subscriptionNames
-     * @param  Closure(string, string): void  $writeOutput
+     * @param  Closure(string): void  $writeOutput
+     */
+    public function preflight(array $subscriptionNames, Closure $writeOutput): ConsumerProcess
+    {
+        return $this->start(
+            $subscriptionNames,
+            ['--check', ...$subscriptionNames],
+            $writeOutput,
+        );
+    }
+
+    /**
+     * @param  non-empty-list<string>  $subscriptionNames
+     * @param  Closure(string): void  $writeOutput
      */
     public function __invoke(array $subscriptionNames, Closure $writeOutput): ConsumerProcess
     {
+        $label = implode(',', $subscriptionNames);
+
+        return $this->start(
+            $subscriptionNames,
+            $subscriptionNames,
+            static function (string $output) use ($label, $writeOutput): void {
+                $writeOutput("[$label] $output");
+            },
+        );
+    }
+
+    /**
+     * @param  non-empty-list<string>  $subscriptionNames
+     * @param  non-empty-list<string>  $arguments
+     * @param  Closure(string): void  $writeOutput
+     */
+    private function start(
+        array $subscriptionNames,
+        array $arguments,
+        Closure $writeOutput,
+    ): ConsumerProcess {
         $process = new ConsumerProcess(
             $subscriptionNames,
             new Process([
                 PHP_BINARY,
                 $this->artisan,
                 'spoolrail:consume',
-                ...$subscriptionNames,
+                ...$arguments,
             ], timeout: null),
         );
         $process->start($writeOutput);

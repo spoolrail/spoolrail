@@ -2,12 +2,16 @@
 
 declare(strict_types=1);
 
+use Illuminate\Cache\RateLimiter;
 use Illuminate\Contracts\Debug\ExceptionHandler;
+use Illuminate\Contracts\Queue\Factory as QueueFactory;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
+use Spoolrail\Spoolrail\Subscriptions\ConsumerProcess;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerSupervisor;
 use Spoolrail\Spoolrail\Subscriptions\StartConsumerProcess;
+use Spoolrail\Spoolrail\Subscriptions\SubscriptionConsumer;
 use Spoolrail\Spoolrail\Subscriptions\TerminationSignal;
 use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
 
@@ -159,6 +163,7 @@ test('reports and renders startup configuration errors before process supervisio
 
     $start = Mockery::mock(StartConsumerProcess::class);
     $start->expects('ensureSupported');
+    $start->shouldNotReceive('preflight');
     $start->shouldNotReceive('__invoke');
     app()->instance(StartConsumerProcess::class, $start);
 
@@ -184,19 +189,52 @@ test('reports and renders startup configuration errors before process supervisio
     expect($reported)->toBeInstanceOf(ConfigurationException::class);
 });
 
-test('preflights lazy driver configuration before process supervision', function (): void {
+test('runs preflight in a child process without resolving broker, queue, consumer, or limiter services in the parent', function (): void {
     // --- Arrange ---
-    config()->set('spoolrail.outbox.enabled', true);
-    config()->set('spoolrail.connections.events', [
-        'driver' => 'rabbitmq',
-        'scheme' => 'https',
-    ]);
+    $driverCreated = false;
+    Spoolrail::extend('recording', static function () use (&$driverCreated): never {
+        $driverCreated = true;
+
+        throw new RuntimeException('Parent process must not construct the broker driver.');
+    });
+    config()->set('spoolrail.connections.events', ['driver' => 'recording']);
 
     Spoolrail::subscribe('orders', 'event-orders', RecordingMessageHandler::class)
         ->onConnection('events');
 
+    $consumerResolved = false;
+    app()->bind(SubscriptionConsumer::class, static function () use (&$consumerResolved): never {
+        $consumerResolved = true;
+
+        throw new RuntimeException('Parent process must not resolve SubscriptionConsumer.');
+    });
+
+    $limiterResolved = false;
+    app()->bind(RateLimiter::class, static function () use (&$limiterResolved): never {
+        $limiterResolved = true;
+
+        throw new RuntimeException('Parent process must not resolve RateLimiter.');
+    });
+
+    $queues = Mockery::mock(QueueFactory::class);
+    $queues->shouldNotReceive('connection');
+    app()->instance(QueueFactory::class, $queues);
+
+    $preflight = Mockery::mock(ConsumerProcess::class);
+    $preflight->allows('isRunning')->andReturnFalse();
+    $preflight->allows('succeeded')->andReturnFalse();
+    $preflight->allows('unreportedFailure')->andReturnNull();
+
     $start = Mockery::mock(StartConsumerProcess::class);
     $start->expects('ensureSupported');
+    $start->expects('preflight')
+        ->once()
+        ->with(['event-orders'], Mockery::type(Closure::class))
+        ->andReturnUsing(static function (array $subscriptions, Closure $writeOutput) use ($preflight): ConsumerProcess {
+            $writeOutput("Spoolrail ownership prefix is required for receive-side operations.\n");
+
+            return $preflight;
+        });
     $start->shouldNotReceive('__invoke');
     app()->instance(StartConsumerProcess::class, $start);
 
@@ -205,47 +243,16 @@ test('preflights lazy driver configuration before process supervision', function
     app()->instance(TerminationSignal::class, $termination);
 
     $exceptions = Mockery::mock(ExceptionHandler::class);
-    $exceptions->expects('report')->once()->with(Mockery::type(ConfigurationException::class));
+    $exceptions->shouldNotReceive('report');
     app()->instance(ExceptionHandler::class, $exceptions);
 
     // --- Act / Assert ---
     $this->artisan('spoolrail event-orders')
-        ->expectsOutputToContain('setting [scheme] must be [amqp] or [amqps]')
+        ->expectsOutputToContain('Spoolrail ownership prefix is required for receive-side operations.')
+        ->doesntExpectOutputToContain('[event-orders]')
         ->assertFailed();
+
+    expect($driverCreated)->toBeFalse();
+    expect($consumerResolved)->toBeFalse();
+    expect($limiterResolved)->toBeFalse();
 });
-
-test('preflights missing or invalid ownership prefix before process supervision', function (?string $prefix, string $expectedError): void {
-    // --- Arrange ---
-    config()->set('spoolrail.prefix', $prefix);
-    config()->set('spoolrail.connections.events', ['driver' => 'rabbitmq']);
-
-    Spoolrail::subscribe('orders', 'event-orders', RecordingMessageHandler::class)
-        ->onConnection('events');
-
-    $start = Mockery::mock(StartConsumerProcess::class);
-    $start->expects('ensureSupported');
-    $start->shouldNotReceive('__invoke');
-    app()->instance(StartConsumerProcess::class, $start);
-
-    $termination = Mockery::mock(TerminationSignal::class);
-    $termination->shouldNotReceive('current');
-    app()->instance(TerminationSignal::class, $termination);
-
-    $exceptions = Mockery::mock(ExceptionHandler::class);
-    $exceptions->expects('report')->once()->with(Mockery::type(ConfigurationException::class));
-    app()->instance(ExceptionHandler::class, $exceptions);
-
-    // --- Act / Assert ---
-    $this->artisan('spoolrail event-orders')
-        ->expectsOutputToContain($expectedError)
-        ->assertFailed();
-})->with([
-    'missing' => [
-        null,
-        'Spoolrail ownership prefix is required for receive-side operations.',
-    ],
-    'invalid' => [
-        'billing--v2',
-        'Spoolrail ownership prefix must contain at most 23 ASCII characters',
-    ],
-]);

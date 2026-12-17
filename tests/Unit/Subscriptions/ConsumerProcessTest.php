@@ -6,7 +6,7 @@ use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerProcess;
 use Symfony\Component\Process\Process;
 
-test('labels grouped child output without retaining process buffers', function (): void {
+test('streams child output without retaining process buffers', function (): void {
     // --- Arrange ---
     $process = new Process([
         PHP_BINARY,
@@ -20,8 +20,8 @@ test('labels grouped child output without retaining process buffers', function (
     $output = '';
 
     // --- Act ---
-    $consumer->start(function (string $group, string $chunk) use (&$output): void {
-        $output .= "[$group]$chunk";
+    $consumer->start(function (string $chunk) use (&$output): void {
+        $output .= $chunk;
     });
 
     while ($consumer->isRunning()) {
@@ -29,8 +29,8 @@ test('labels grouped child output without retaining process buffers', function (
     }
 
     // --- Assert ---
-    expect($output)->toContain('[warehouse-orders,billing-orders]out');
-    expect($output)->toContain('[warehouse-orders,billing-orders]err');
+    expect($output)->toContain('out');
+    expect($output)->toContain('err');
     expect($process->getOutput())->toBe('');
     expect($process->getErrorOutput())->toBe('');
 });
@@ -59,8 +59,28 @@ test('distinguishes a reported grouped failure from an abnormal process exit', f
     }
 
     // --- Assert ---
+    expect($reported->succeeded())->toBeFalse();
+    expect($abnormal->succeeded())->toBeFalse();
     expect($reported->unreportedFailure())->toBeNull();
     expect($abnormal->unreportedFailure())
         ->toBeInstanceOf(ConsumerException::class)
         ->getMessage()->toContain('warehouse-orders, billing-orders');
+});
+
+test('reports a clean exit code zero as succeeded', function (): void {
+    // --- Arrange ---
+    $process = new ConsumerProcess(
+        ['warehouse-orders'],
+        new Process([PHP_BINARY, '-r', 'exit(0);']),
+    );
+
+    // --- Act ---
+    $process->start(static function (): void {});
+
+    while ($process->isRunning()) {
+        usleep(1_000);
+    }
+
+    // --- Assert ---
+    expect($process->succeeded())->toBeTrue();
 });

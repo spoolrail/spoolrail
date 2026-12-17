@@ -109,9 +109,12 @@ class SubscriptionConsumer
         $this->stopping = true;
     }
 
-    public function ensureCanConsume(string $subscriptionName): void
+    /**
+     * @param  non-empty-list<string>  $subscriptionNames
+     */
+    public function ensureCanConsume(array $subscriptionNames): void
     {
-        $this->resolve([$subscriptionName]);
+        $this->resolve($subscriptionNames);
     }
 
     /**
