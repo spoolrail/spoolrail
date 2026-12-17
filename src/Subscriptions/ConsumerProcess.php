@@ -14,16 +14,16 @@ class ConsumerProcess
 
     /** @param  non-empty-list<string>  $subscriptionNames */
     public function __construct(
-        private array $subscriptionNames,
+        public readonly array $subscriptionNames,
         private Process $process,
     ) {}
 
-    /** @param  Closure(string, string): void  $writeOutput */
+    /** @param  Closure(string): void  $writeOutput */
     public function start(Closure $writeOutput): void
     {
         $this->process->start(
             function (string $type, string $output) use ($writeOutput): void {
-                $writeOutput(implode(',', $this->subscriptionNames), $output);
+                $writeOutput($output);
 
                 if ($type === Process::OUT) {
                     $this->process->clearOutput();
@@ -49,6 +49,12 @@ class ConsumerProcess
     public function kill(): void
     {
         $this->process->stop(0, SIGKILL);
+    }
+
+    public function succeeded(): bool
+    {
+        return ! $this->process->hasBeenSignaled()
+            && $this->process->getExitCode() === 0;
     }
 
     public function unreportedFailure(): ?ConsumerException

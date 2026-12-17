@@ -11,7 +11,7 @@ use Spoolrail\Spoolrail\Support\ThrottledReporter;
 
 test('throttles repeated reports per key during the cooldown window', function (): void {
     // --- Arrange ---
-    $limiter = new RateLimiter(new CacheRepository(new ArrayStore));
+    app()->instance(RateLimiter::class, new RateLimiter(new CacheRepository(new ArrayStore)));
     $reported = [];
     $exceptions = Mockery::mock(ExceptionHandler::class);
     $exceptions->shouldReceive('report')
@@ -19,7 +19,7 @@ test('throttles repeated reports per key during the cooldown window', function (
         ->andReturnUsing(static function (Throwable $exception) use (&$reported): void {
             $reported[] = $exception;
         });
-    $reporter = new ThrottledReporter($limiter, $exceptions);
+    $reporter = new ThrottledReporter(app(), $exceptions);
 
     $first = new RuntimeException('First failure.');
     $duplicate = new RuntimeException('Duplicate failure.');
@@ -37,13 +37,17 @@ test('throttles repeated reports per key during the cooldown window', function (
     expect($reported)->toBe([$first, $otherKey]);
 });
 
-test('disables throttling when cooldown is zero', function (): void {
+test('disables throttling without resolving the rate limiter when cooldown is zero', function (): void {
     // --- Arrange ---
-    $limiter = Mockery::mock(RateLimiter::class);
-    $limiter->shouldNotReceive('attempt');
+    $limiterResolved = false;
+    app()->bind(RateLimiter::class, static function () use (&$limiterResolved): never {
+        $limiterResolved = true;
+
+        throw new RuntimeException('RateLimiter should not be resolved.');
+    });
     $exceptions = Mockery::mock(ExceptionHandler::class);
     $exceptions->expects('report')->twice();
-    $reporter = new ThrottledReporter($limiter, $exceptions);
+    $reporter = new ThrottledReporter(app(), $exceptions);
     $failure = new RuntimeException('Repeated failure.');
 
     // --- Act ---
@@ -53,16 +57,18 @@ test('disables throttling when cooldown is zero', function (): void {
     // --- Assert ---
     expect($first)->toBeTrue();
     expect($second)->toBeTrue();
+    expect($limiterResolved)->toBeFalse();
 });
 
 test('fails open when the rate limiter store throws', function (): void {
     // --- Arrange ---
     $limiter = Mockery::mock(RateLimiter::class);
     $limiter->expects('attempt')->once()->andThrow(new RuntimeException('Cache unavailable.'));
+    app()->instance(RateLimiter::class, $limiter);
     $exceptions = Mockery::mock(ExceptionHandler::class);
     $failure = new RuntimeException('Broker unavailable.');
     $exceptions->expects('report')->once()->with($failure);
-    $reporter = new ThrottledReporter($limiter, $exceptions);
+    $reporter = new ThrottledReporter(app(), $exceptions);
 
     // --- Act ---
     $allowed = $reporter->reportException('spoolrail:test:fail-open', 300, $failure);
@@ -73,10 +79,10 @@ test('fails open when the rate limiter store throws', function (): void {
 
 test('swallows reporter failures without leaking or bypassing cooldown', function (): void {
     // --- Arrange ---
-    $limiter = new RateLimiter(new CacheRepository(new ArrayStore));
+    app()->instance(RateLimiter::class, new RateLimiter(new CacheRepository(new ArrayStore)));
     $exceptions = Mockery::mock(ExceptionHandler::class);
     $exceptions->expects('report')->once()->andThrow(new RuntimeException('Sentry unreachable.'));
-    $reporter = new ThrottledReporter($limiter, $exceptions);
+    $reporter = new ThrottledReporter(app(), $exceptions);
     $failure = new RuntimeException('Broker unavailable.');
 
     // --- Act ---

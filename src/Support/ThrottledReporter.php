@@ -6,13 +6,14 @@ namespace Spoolrail\Spoolrail\Support;
 
 use Closure;
 use Illuminate\Cache\RateLimiter;
+use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Throwable;
 
 class ThrottledReporter
 {
     public function __construct(
-        private RateLimiter $limiter,
+        private Container $container,
         private ExceptionHandler $exceptions,
     ) {}
 
@@ -69,7 +70,7 @@ class ThrottledReporter
         }
 
         try {
-            return $this->limiter->attempt(
+            return $this->container->make(RateLimiter::class)->attempt(
                 $key,
                 1,
                 static fn (): bool => true,

@@ -28,7 +28,6 @@ class SpoolrailCommand extends Command
     public function handle(
         SpoolrailManager $manager,
         SubscriptionRegistry $subscriptions,
-        SubscriptionConsumer $consumer,
         ConsumerSupervisor $supervisor,
         ExceptionHandler $exceptions,
     ): int {
@@ -49,7 +48,6 @@ class SpoolrailCommand extends Command
                     $connectionOption,
                     $manager,
                     $subscriptions,
-                    $consumer,
                     $supervisor,
                 );
             }
@@ -67,7 +65,6 @@ class SpoolrailCommand extends Command
         ?string $connectionOption,
         SpoolrailManager $manager,
         SubscriptionRegistry $subscriptions,
-        SubscriptionConsumer $consumer,
         ConsumerSupervisor $supervisor,
     ): int {
         if ($connectionOption !== null) {
@@ -80,7 +77,8 @@ class SpoolrailCommand extends Command
         $connectionName = $subscription->connectionName($manager->defaultConnectionName());
 
         if ($manager->driverName($connectionName) === 'array') {
-            $consumer->consume([$subscriptionName], stopWhenIdle: true);
+            $this->laravel->make(SubscriptionConsumer::class)
+                ->consume([$subscriptionName], stopWhenIdle: true);
 
             return self::SUCCESS;
         }
@@ -132,11 +130,10 @@ class SpoolrailCommand extends Command
             fn (int $signal) => $supervisor->stop($signal),
         );
 
-        $writeOutput = function (string $label, string $output): void {
-            $this->output->write("[$label] $output");
-        };
-
-        return $supervisor->supervise($subscriptionNames, $writeOutput)
+        return $supervisor->supervise(
+            $subscriptionNames,
+            fn (string $output) => $this->output->write($output),
+        )
             ? self::SUCCESS
             : self::FAILURE;
     }
