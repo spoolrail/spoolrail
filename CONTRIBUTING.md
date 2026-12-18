@@ -36,10 +36,7 @@ Install project hooks:
 sh install-git-hooks.sh
 ```
 
-Installed hooks:
-
-- `pre-commit` runs `composer format:check`
-- `pre-push` runs `composer analyse`
+The `pre-commit` hook runs `composer format:check` and `composer analyse`.
 
 If you use Fork and hooks misbehave, see [this issue](https://github.com/fork-dev/Tracker/issues/996).
 
@@ -81,11 +78,9 @@ The Pest 5 upgrade is deferred until after Laravel 12 support is dropped due to 
 
 ## Claude Setup (Optional)
 
-Claude-specific files are ignored so the repository can keep `AGENTS.md` and `.agents/skills` as its canonical agent guidance. Expose them to Claude Code with local symlinks:
+Agent guidance should be stored in `AGENTS.md` and `.agents/skills`. Claude Code reads `AGENTS.md` natively, and expose skills with a symlink:
 
 ```bash
-ln -s AGENTS.md CLAUDE.md
-
 mkdir -p .claude
 ln -s ../.agents/skills .claude/skills
 ```
@@ -104,7 +99,7 @@ Suggested extensions:
 
 The shared settings don't choose a PHP language server, so configure whichever you like in Zed user settings. [PHPantom](https://zed.dev/docs/languages/php#phpantom) is a good option.
 
-### VSCode/Cursor
+### VSCode
 
 When the repo is opened directly, VSCode and Cursor automatically load the shared configuration from `.vscode/` and suggest the recommended extensions for installation. However, they do not discover this configuration when the project is opened as part of a larger monorepo. In that case, the parent workspace must provide its own editor configuration.
 

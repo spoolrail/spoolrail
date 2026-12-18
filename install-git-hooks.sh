@@ -13,18 +13,10 @@ cat > "$hooks_dir/pre-commit" <<'EOF'
 #!/usr/bin/env sh
 set -e
 
-# Check formatting before commit
 composer format:check
-EOF
-
-cat > "$hooks_dir/pre-push" <<'EOF'
-#!/usr/bin/env sh
-set -e
-
-# Run PHPStan before push
 composer analyse
 EOF
 
-chmod +x "$hooks_dir/pre-commit" "$hooks_dir/pre-push"
+chmod +x "$hooks_dir/pre-commit"
 
-echo "Git hooks installed: pre-commit (format check), pre-push (PHPStan)."
+echo "Git hook installed: pre-commit (format check, PHPStan)."

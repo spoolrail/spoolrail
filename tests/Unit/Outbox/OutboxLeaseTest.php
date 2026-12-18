@@ -232,15 +232,15 @@ test('derives lease ttl from the longest configured broker publish timeout', fun
     ]);
 
     // --- Act ---
-    $rabbitMqTtl = (new OutboxLeaseStore(app('config')))->ttlSeconds();
+    $rabbitMqTtl = new OutboxLeaseStore(app('config'))->ttlSeconds();
 
     config()->set('spoolrail.connections.snssqs.request_timeout', 200);
-    $awsTtl = (new OutboxLeaseStore(app('config')))->ttlSeconds();
+    $awsTtl = new OutboxLeaseStore(app('config'))->ttlSeconds();
 
     config()->set('spoolrail.connections', [
         'array' => ['driver' => 'array'],
     ]);
-    $defaultTtl = (new OutboxLeaseStore(app('config')))->ttlSeconds();
+    $defaultTtl = new OutboxLeaseStore(app('config'))->ttlSeconds();
 
     // --- Assert ---
     expect($rabbitMqTtl)->toBe(215);
