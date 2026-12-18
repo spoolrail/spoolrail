@@ -150,7 +150,7 @@ class ConsumerConnection extends AMQPStreamConnection
             && $this->last_frame > 0
             && microtime(true) - ($this->heartbeat * 2) > $this->last_frame
         ) {
-            $this->setIsConnected(false);
+            $this->do_close();
 
             throw new AMQPHeartbeatMissedException('Missed server heartbeat');
         }

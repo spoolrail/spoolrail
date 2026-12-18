@@ -285,3 +285,82 @@ test('does not back off when completions immediately track replacement operation
     expect($completions)->toBe(20);
     expect($elapsedSeconds)->toBeLessThan(0.05);
 });
+
+test('drains cancelled promise tasks during shutdown so captured objects can be freed immediately', function (): void {
+    // --- Arrange ---
+    Utils::queue()->run();
+    $reactor = new GuzzleConsumerReactor(
+        new CurlMultiHandler(['select_timeout' => 0.001]),
+        100,
+    );
+    $sentinel = new stdClass;
+    $weakSentinel = WeakReference::create($sentinel);
+    $promise = new Promise;
+    $reactor->track(
+        $promise,
+        static function () use ($sentinel): void {
+            $sentinel->completed = true;
+        },
+        static function () use ($sentinel): void {
+            $sentinel->failed = true;
+        },
+    );
+    unset($sentinel, $promise);
+
+    // --- Act ---
+    $reactor->cancelPending();
+    gc_collect_cycles();
+
+    // --- Assert ---
+    expect(Utils::queue()->isEmpty())->toBeTrue();
+    expect($weakSentinel->get())->toBeNull();
+});
+
+test('does not drain unrelated queued tasks when cancelling with no pending operations', function (): void {
+    // --- Arrange ---
+    Utils::queue()->run();
+    $reactor = new GuzzleConsumerReactor(
+        new CurlMultiHandler(['select_timeout' => 0.001]),
+        100,
+    );
+    $unrelatedRan = false;
+    Utils::queue()->add(function () use (&$unrelatedRan): void {
+        $unrelatedRan = true;
+    });
+
+    // --- Act ---
+    try {
+        $reactor->cancelPending();
+
+        // --- Assert ---
+        expect($unrelatedRan)->toBeFalse();
+    } finally {
+        Utils::queue()->run();
+    }
+});
+
+test('suppresses exceptions thrown by queued tasks while draining cancelled operations', function (): void {
+    // --- Arrange ---
+    Utils::queue()->run();
+    $reactor = new GuzzleConsumerReactor(
+        new CurlMultiHandler(['select_timeout' => 0.001]),
+        100,
+    );
+    $cancelled = false;
+    $promise = new Promise(
+        cancelFn: function () use (&$cancelled): void {
+            $cancelled = true;
+        },
+    );
+    $reactor->track($promise, static function (): void {}, static function (): void {});
+    Utils::queue()->add(static function (): never {
+        throw new RuntimeException('Queued task failed.');
+    });
+
+    // --- Act ---
+    $reactor->cancelPending();
+
+    // --- Assert ---
+    expect($cancelled)->toBeTrue();
+    expect(Utils::queue()->isEmpty())->toBeTrue();
+});

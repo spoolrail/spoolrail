@@ -122,11 +122,25 @@ class GuzzleConsumerReactor
         $this->pending = [];
         $this->consecutiveFastIdleTicks = 0;
 
+        if ($pending === []) {
+            return;
+        }
+
         foreach ($pending as $operation) {
             try {
                 $operation->cancel();
             } catch (Throwable) {
                 // Cleanup cancellation must continue cancelling sibling pending operations.
+            }
+        }
+
+        $queue = Utils::queue();
+
+        while (! $queue->isEmpty()) {
+            try {
+                $queue->run();
+            } catch (Throwable) {
+                // Cleanup draining must continue if an unrelated queued task throws.
             }
         }
     }
