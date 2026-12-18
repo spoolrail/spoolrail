@@ -40,18 +40,23 @@ test('splits timeouts of one second or longer into valid select seconds and micr
     expect($connection->selectCalls)->toBe([[1, 250_000]]);
 });
 
-test('detects missed server heartbeats when idle select returns zero', function (): void {
+test('closes the socket and open channels when a server heartbeat is missed during idle select', function (): void {
     // --- Arrange ---
     $connection = fakeConsumerConnection(
         selectResults: [0],
         heartbeat: 5,
         lastFrame: microtime(true) - 12.0,
     );
+    $channel = fakeChannel(open: true, connection: $connection, channelId: 1);
+    $connection->channels = [0 => $connection, 1 => $channel];
 
     // --- Act / Assert ---
     expect(fn (): ?AMQPChannel => $connection->waitForAnyChannel(0.1))
         ->toThrow(AMQPHeartbeatMissedException::class);
     expect($connection->isConnected())->toBeFalse();
+    expect($connection->socketClosed)->toBeTrue();
+    expect($channel->is_open())->toBeFalse();
+    expect($connection->channels)->toBe([0 => $connection]);
 });
 
 test('reads a full frame with the connection read timeout and enqueues it onto the target channel', function (): void {
@@ -115,6 +120,8 @@ function fakeConsumerConnection(
         /** @var list<int|float|null> */
         public array $channelZeroWaitTimeouts = [];
 
+        public bool $socketClosed = false;
+
         /**
          * @param  list<int>  $selectResults
          * @param  list<Frame>  $frames
@@ -164,6 +171,11 @@ function fakeConsumerConnection(
             return null;
         }
 
+        protected function close_socket(): void
+        {
+            $this->socketClosed = true;
+        }
+
         protected function wait_frame($timeout = 0): Frame
         {
             $this->waitFrameTimeouts[] = $timeout;
@@ -183,17 +195,29 @@ function fakeConsumerConnection(
  * @param  list<Frame>  $queuedFrames
  * @param  list<mixed>  $pendingMethods
  */
-function fakeChannel(bool $open = true, array $queuedFrames = [], array $pendingMethods = []): AMQPChannel
-{
-    return new class($open, $queuedFrames, $pendingMethods) extends AMQPChannel
+function fakeChannel(
+    bool $open = true,
+    array $queuedFrames = [],
+    array $pendingMethods = [],
+    ?ConsumerConnection $connection = null,
+    ?int $channelId = null,
+): AMQPChannel {
+    return new class($open, $queuedFrames, $pendingMethods, $connection, $channelId) extends AMQPChannel
     {
         /**
          * @param  list<Frame>  $queuedFrames
          * @param  list<mixed>  $pendingMethods
          */
-        public function __construct(bool $open, array $queuedFrames, array $pendingMethods)
-        {
+        public function __construct(
+            bool $open,
+            array $queuedFrames,
+            array $pendingMethods,
+            ?ConsumerConnection $connection,
+            ?int $channelId,
+        ) {
             $this->is_open = $open;
+            $this->connection = $connection;
+            $this->channel_id = $channelId;
             $this->frame_queue = new SplQueue;
             $this->method_queue = $pendingMethods;
 
