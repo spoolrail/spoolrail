@@ -87,27 +87,21 @@ ln -s ../.agents/skills .claude/skills
 
 ## Editor Setup (Optional)
 
-### Zed
-
-Zed automatically loads the shared settings from `.zed/settings.json`, whether the repository is opened directly or as part of a parent workspace.
-
-Suggested extensions:
-
-- [EditorConfig](https://zed.dev/extensions/editorconfig)
-- [PHP](https://zed.dev/extensions/php)
-- [Laravel](https://zed.dev/extensions/laravel-official)
-
-The shared settings don't choose a PHP language server, so configure whichever you like in Zed user settings. [PHPantom](https://zed.dev/docs/languages/php#phpantom) is a good option.
-
 ### VSCode
 
-When the repo is opened directly, VSCode and Cursor automatically load the shared configuration from `.vscode/` and suggest the recommended extensions for installation. However, they do not discover this configuration when the project is opened as part of a larger monorepo. In that case, the parent workspace must provide its own editor configuration.
+VSCode automatically loads the shared configuration from `.vscode/` and suggests the recommended extensions for installation.
 
-For PHP language support, install whichever extension you like. [PHPantom](https://marketplace.visualstudio.com/items?itemName=phpantom.phpantom) is a good option.
+The config does not prescribe a PHP language server, so install whichever extension you prefer.
+
+### Zed
+
+Zed automatically loads the shared settings from `.zed/settings.json`. Please also install [EditorConfig](https://zed.dev/extensions/editorconfig).
+
+The config does not prescribe a PHP language server, so [configure whichever extension you prefer](https://zed.dev/docs/languages/php).
 
 ### PhpStorm
 
-Recommended setup for consistent formatting:
+Configure for consistent formatting:
 
 - `Settings | Editor | Code Style`: ensure "Enable EditorConfig support" is checked.
 - `Settings | PHP | Quality Tools | Laravel Pint`: set "Path to pint.json" to `pint.json` and select "defined in pint.json" as the ruleset
@@ -115,4 +109,4 @@ Recommended setup for consistent formatting:
 - `Settings | Tools | Actions on Save`: enable reformat on save
 - `Settings | Languages & Frameworks | JavaScript | Prettier`: use automatic config, enable "Run on save", and prefer Prettier config. Include `md` in Prettier file extensions.
 
-When opened from a parent monorepo, configure Laravel Pint to use this repository's `vendor/bin/pint` and `pint.json`. PhpStorm applies these settings project-wide, so sibling PHP projects cannot use different Pint rules.
+When opening the project from higher-level directory, configure Laravel Pint to use this repository's `vendor/bin/pint` and `pint.json`. PhpStorm applies these settings project-wide, so sibling PHP projects cannot use different Pint rules.
