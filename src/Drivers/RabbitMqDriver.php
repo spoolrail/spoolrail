@@ -183,17 +183,17 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
     }
 
     /**
-     * @param  Delivery<AMQPMessage>  $delivery
+     * @param  AMQPMessage  $receipt
      */
     public function acknowledge(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $acknowledged,
         Closure $fail,
     ): void {
         $channelFailure = null;
 
         try {
-            $delivery->receipt->ack();
+            $receipt->ack();
         } catch (Throwable $exception) {
             if (! $this->isChannelScopedFailure($exception)) {
                 $this->discardConsumerConnection();
@@ -201,7 +201,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
                 throw ConsumerException::settlementFailed($exception);
             }
 
-            $this->detachChannel($delivery->receipt->getChannel());
+            $this->detachChannel($receipt->getChannel());
             $channelFailure = $exception;
         }
 
@@ -215,14 +215,14 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
     }
 
     /**
-     * @param  Delivery<AMQPMessage>  $delivery
+     * @param  AMQPMessage  $receipt
      */
     public function release(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $released,
         Closure $fail,
     ): void {
-        $channel = $delivery->receipt->getChannel();
+        $channel = $receipt->getChannel();
 
         if (! $channel instanceof AMQPChannel) {
             $this->discardConsumerConnection();

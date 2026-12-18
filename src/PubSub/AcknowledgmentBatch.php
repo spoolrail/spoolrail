@@ -5,18 +5,17 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\PubSub;
 
 use Closure;
-use Spoolrail\Spoolrail\Delivery;
 use Throwable;
 
 class AcknowledgmentBatch
 {
-    /** @var list<Delivery<Receipt>> */
+    /** @var list<Receipt> */
     private array $settled = [];
 
     private ?Throwable $failure = null;
 
     /**
-     * @param  Closure(list<Delivery<Receipt>>, ?Throwable): void  $onSettled
+     * @param  Closure(list<Receipt>, ?Throwable): void  $onSettled
      */
     public function __construct(
         private int $pendingOperations,
@@ -24,11 +23,11 @@ class AcknowledgmentBatch
     ) {}
 
     /**
-     * @param  list<Delivery<Receipt>>  $deliveries
+     * @param  list<Receipt>  $receipts
      */
-    public function recordSettled(array $deliveries): void
+    public function recordSettled(array $receipts): void
     {
-        array_push($this->settled, ...$deliveries);
+        array_push($this->settled, ...$receipts);
     }
 
     public function recordFailure(Throwable $failure): void

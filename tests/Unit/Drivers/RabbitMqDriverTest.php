@@ -431,14 +431,14 @@ test('acknowledges deliveries with basic_ack and releases deliveries by closing 
 
     // --- Act ---
     $driver->acknowledge(
-        new Delivery('acknowledge', $first),
+        $first,
         function () use (&$acknowledged): void {
             $acknowledged = true;
         },
         static function (): void {},
     );
     $driver->release(
-        new Delivery('release', $second),
+        $second,
         function () use (&$released): void {
             $released = true;
         },
@@ -626,7 +626,7 @@ test('defers closing a cancelled channel until after an in-flight delivery can b
     $driver->waitForConsumerIo();
 
     assert($delivered instanceof Delivery);
-    $driver->acknowledge($delivered, function () use (&$acknowledged): void {
+    $driver->acknowledge($delivered->receipt, function () use (&$acknowledged): void {
         $acknowledged = true;
     }, static function (): void {});
 
@@ -704,7 +704,7 @@ test('clears a deferred protocol channel failure when settling the in-flight del
 
     assert($delivered instanceof Delivery);
     $driver->acknowledge(
-        $delivered,
+        $delivered->receipt,
         static function (): void {},
         function (Throwable $exception) use (&$ackReported): void {
             $ackReported = $exception;
@@ -760,14 +760,14 @@ test('isolates channel-scoped settlement failures while the consumer connection 
 
     // --- Act ---
     $driver->acknowledge(
-        new Delivery('acknowledge', $first),
+        $first,
         static function (): void {},
         function (Throwable $exception) use (&$reported): void {
             $reported['ack'] = $exception;
         },
     );
     $driver->release(
-        new Delivery('release', $second),
+        $second,
         static function (): void {},
         function (Throwable $exception) use (&$reported): void {
             $reported['release'] = $exception;
@@ -940,7 +940,7 @@ test('discards the shared connection and wraps receipt settlement errors in Cons
 
     // --- Act & Assert ---
     expect(fn () => $driver->acknowledge(
-        new Delivery('acknowledge', $first),
+        $first,
         static function (): void {},
         static function (): void {},
     ))->toThrow(function (ConsumerException $exception) use ($ackFailure): void {
@@ -950,7 +950,7 @@ test('discards the shared connection and wraps receipt settlement errors in Cons
     $driver->receive('order-imports', static function (): void {}, static function (): void {});
 
     expect(fn () => $driver->release(
-        new Delivery('release', $second),
+        $second,
         static function (): void {},
         static function (): void {},
     ))->toThrow(function (ConsumerException $exception) use ($closeFailure): void {
@@ -980,7 +980,7 @@ test('propagates settlement callback exceptions without discarding the shared Ra
 
     // --- Act & Assert ---
     expect(fn () => $driver->acknowledge(
-        new Delivery('acknowledge', $message),
+        $message,
         static function () use ($callbackFailure): never {
             throw $callbackFailure;
         },
@@ -1065,7 +1065,7 @@ test('keeps the active consumer connection and settlement intact when a publish 
     $acknowledged = false;
 
     assert($delivered instanceof Delivery);
-    $driver->acknowledge($delivered, function () use (&$acknowledged): void {
+    $driver->acknowledge($delivered->receipt, function () use (&$acknowledged): void {
         $acknowledged = true;
     }, static function (): void {});
     $driver->receive('order-imports', static function (): void {}, static function (): void {});

@@ -41,23 +41,23 @@ interface Driver
     ): void;
 
     /**
-     * @param  Delivery<TReceipt>  $delivery
+     * @param  TReceipt  $receipt
      * @param  Closure(): void  $acknowledged
      * @param  Closure(Throwable): void  $fail
      */
     public function acknowledge(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $acknowledged,
         Closure $fail,
     ): void;
 
     /**
-     * @param  Delivery<TReceipt>  $delivery
+     * @param  TReceipt  $receipt
      * @param  Closure(): void  $released
      * @param  Closure(Throwable): void  $fail
      */
     public function release(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $released,
         Closure $fail,
     ): void;

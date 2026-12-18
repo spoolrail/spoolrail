@@ -334,54 +334,48 @@ class ConsumerPropertyOracle
     }
 
     /**
-     * @param  Delivery<string>  $delivery
      * @param  Closure(): void  $acknowledged
      * @param  Closure(Throwable): void  $fail
      */
-    public function startSingleAck(Delivery $delivery, Closure $acknowledged, Closure $fail): void
+    public function startSingleAck(string $receipt, Closure $acknowledged, Closure $fail): void
     {
-        $subscription = $this->validateAckStart([$delivery], maxBatchSize: 1);
+        $subscription = $this->validateAckStart([$receipt], maxBatchSize: 1);
 
         if ($subscription === null) {
             return;
         }
 
-        $this->pendingOperations[] = function () use ($delivery, $subscription, $acknowledged, $fail): void {
+        $this->pendingOperations[] = function () use ($receipt, $subscription, $acknowledged, $fail): void {
             $this->inFlightAcks[$subscription]--;
-            unset($this->unsettledByLane[$subscription][$delivery->receipt]);
+            unset($this->unsettledByLane[$subscription][$receipt]);
 
             if ($this->random->getInt(1, 100) <= 20) {
-                $this->deliveries[$delivery->receipt]['ackFailed'] = true;
-                $this->record("ackFailed:{$delivery->receipt}");
-                $fail(new SimulatedPropertyFailure("Simulated ack failure for {$delivery->receipt}"));
+                $this->deliveries[$receipt]['ackFailed'] = true;
+                $this->record("ackFailed:$receipt");
+                $fail(new SimulatedPropertyFailure("Simulated ack failure for $receipt"));
 
                 return;
             }
 
-            $this->deliveries[$delivery->receipt]['ackConfirmed'] = true;
-            $this->record("acked:{$delivery->receipt}");
+            $this->deliveries[$receipt]['ackConfirmed'] = true;
+            $this->record("acked:$receipt");
             $acknowledged();
         };
     }
 
     /**
-     * @param  list<Delivery<string>>  $deliveries
-     * @param  Closure(list<Delivery<string>>, ?Throwable): void  $settled
+     * @param  list<string>  $receipts
+     * @param  Closure(list<string>, ?Throwable): void  $settled
      */
-    public function startBatchAck(array $deliveries, int $maxBatchSize, Closure $settled): void
+    public function startBatchAck(array $receipts, int $maxBatchSize, Closure $settled): void
     {
-        $subscription = $this->validateAckStart($deliveries, $maxBatchSize);
+        $subscription = $this->validateAckStart($receipts, $maxBatchSize);
 
         if ($subscription === null) {
             return;
         }
 
-        $receipts = array_map(
-            static fn (Delivery $delivery): string => $delivery->receipt,
-            $deliveries,
-        );
-
-        $this->pendingOperations[] = function () use ($deliveries, $receipts, $subscription, $settled): void {
+        $this->pendingOperations[] = function () use ($receipts, $subscription, $settled): void {
             $this->inFlightAcks[$subscription]--;
 
             foreach ($receipts as $receipt) {
@@ -401,15 +395,15 @@ class ConsumerPropertyOracle
                 return;
             }
 
-            if ($roll <= 40 && count($deliveries) >= 2) {
-                $shuffled = $this->random->shuffleArray($deliveries);
-                $confirmedCount = $this->random->getInt(1, count($deliveries) - 1);
+            if ($roll <= 40 && count($receipts) >= 2) {
+                $shuffled = $this->random->shuffleArray($receipts);
+                $confirmedCount = $this->random->getInt(1, count($receipts) - 1);
                 $confirmed = array_slice($shuffled, 0, $confirmedCount);
                 $confirmedLookup = [];
 
-                foreach ($confirmed as $delivery) {
-                    $this->deliveries[$delivery->receipt]['ackConfirmed'] = true;
-                    $confirmedLookup[$delivery->receipt] = true;
+                foreach ($confirmed as $receipt) {
+                    $this->deliveries[$receipt]['ackConfirmed'] = true;
+                    $confirmedLookup[$receipt] = true;
                 }
 
                 foreach ($receipts as $receipt) {
@@ -418,11 +412,7 @@ class ConsumerPropertyOracle
                     }
                 }
 
-                $confirmedReceipts = array_map(
-                    static fn (Delivery $delivery): string => $delivery->receipt,
-                    $confirmed,
-                );
-                $this->record('ackBatchPartial:'.implode(',', $confirmedReceipts).'/'.implode(',', $receipts));
+                $this->record('ackBatchPartial:'.implode(',', $confirmed).'/'.implode(',', $receipts));
                 $settled($confirmed, new SimulatedPropertyFailure('Simulated partial batch ack failure'));
 
                 return;
@@ -433,32 +423,32 @@ class ConsumerPropertyOracle
             }
 
             $this->record('ackBatchSucceeded:'.implode(',', $receipts));
-            $settled($deliveries, null);
+            $settled($receipts, null);
         };
     }
 
     /**
-     * @param  list<Delivery<string>>  $deliveries
+     * @param  list<string>  $receipts
      * @param  Closure(): void  $released
      * @param  Closure(Throwable): void  $fail
      */
-    public function startRelease(array $deliveries, Closure $released, Closure $fail): void
+    public function startRelease(array $receipts, Closure $released, Closure $fail): void
     {
-        if ($deliveries === []) {
-            $this->recordViolation('release started with empty deliveries');
+        if ($receipts === []) {
+            $this->recordViolation('release started with empty receipts');
 
             return;
         }
 
-        foreach ($deliveries as $delivery) {
-            if (! isset($this->deliveries[$delivery->receipt])) {
-                $this->recordViolation("release started with unknown delivery [{$delivery->receipt}]");
+        foreach ($receipts as $receipt) {
+            if (! isset($this->deliveries[$receipt])) {
+                $this->recordViolation("release started with unknown receipt [$receipt]");
 
                 return;
             }
         }
 
-        $subscription = $this->deliveries[$deliveries[0]->receipt]['subscription'];
+        $subscription = $this->deliveries[$receipts[0]]['subscription'];
 
         $this->check(
             $this->inFlightReleases[$subscription] === 0,
@@ -473,10 +463,8 @@ class ConsumerPropertyOracle
             "release started on [$subscription] while handed-off deliveries were still awaiting acknowledgment",
         );
 
-        $receipts = [];
-
-        foreach ($deliveries as $delivery) {
-            $meta = $this->deliveries[$delivery->receipt];
+        foreach ($receipts as $receipt) {
+            $meta = $this->deliveries[$receipt];
 
             $this->check(
                 $meta['subscription'] === $subscription,
@@ -484,19 +472,18 @@ class ConsumerPropertyOracle
             );
             $this->check(
                 $meta['settlement'] === null,
-                "delivery [{$delivery->receipt}] was already settled as [{$meta['settlement']}] before release",
+                "delivery [$receipt] was already settled as [{$meta['settlement']}] before release",
             );
             $this->check(
                 ! $meta['pushed'],
-                "delivery [{$delivery->receipt}] was pushed to queue and then released",
+                "delivery [$receipt] was pushed to queue and then released",
             );
             $this->check(
-                $this->isReleaseJustified($delivery->receipt),
-                "delivery [{$delivery->receipt}] ({$meta['kind']}) was released without a qualifying failure or shutdown",
+                $this->isReleaseJustified($receipt),
+                "delivery [$receipt] ({$meta['kind']}) was released without a qualifying failure or shutdown",
             );
 
-            $this->deliveries[$delivery->receipt]['settlement'] = 'release';
-            $receipts[] = $delivery->receipt;
+            $this->deliveries[$receipt]['settlement'] = 'release';
         }
 
         $this->inFlightReleases[$subscription]++;
@@ -796,39 +783,37 @@ class ConsumerPropertyOracle
         return $deliveries;
     }
 
-    /** @param list<Delivery<string>> $deliveries */
-    private function validateAckStart(array $deliveries, int $maxBatchSize): ?string
+    /** @param list<string> $receipts */
+    private function validateAckStart(array $receipts, int $maxBatchSize): ?string
     {
-        if ($deliveries === []) {
-            $this->recordViolation('ack started with empty deliveries');
+        if ($receipts === []) {
+            $this->recordViolation('ack started with empty receipts');
 
             return null;
         }
 
-        foreach ($deliveries as $delivery) {
-            if (! isset($this->deliveries[$delivery->receipt])) {
-                $this->recordViolation("ack started with unknown delivery [{$delivery->receipt}]");
+        foreach ($receipts as $receipt) {
+            if (! isset($this->deliveries[$receipt])) {
+                $this->recordViolation("ack started with unknown receipt [$receipt]");
 
                 return null;
             }
         }
 
         $this->check(
-            count($deliveries) <= $maxBatchSize,
+            count($receipts) <= $maxBatchSize,
             'ack batch exceeded configured settlementBatchSize',
         );
 
-        $subscription = $this->deliveries[$deliveries[0]->receipt]['subscription'];
+        $subscription = $this->deliveries[$receipts[0]]['subscription'];
 
         $this->check(
             $this->inFlightAcks[$subscription] === 0,
             "concurrent ack started on [$subscription]",
         );
 
-        $receipts = [];
-
-        foreach ($deliveries as $delivery) {
-            $meta = $this->deliveries[$delivery->receipt];
+        foreach ($receipts as $receipt) {
+            $meta = $this->deliveries[$receipt];
 
             $this->check(
                 $meta['subscription'] === $subscription,
@@ -836,31 +821,30 @@ class ConsumerPropertyOracle
             );
             $this->check(
                 $meta['settlement'] === null,
-                "delivery [{$delivery->receipt}] was already settled as [{$meta['settlement']}] before ack",
+                "delivery [$receipt] was already settled as [{$meta['settlement']}] before ack",
             );
             $this->check(
                 ! $meta['afterStop'],
-                "delivery [{$delivery->receipt}] arrived after stop() and must not be acknowledged",
+                "delivery [$receipt] arrived after stop() and must not be acknowledged",
             );
             $this->check(
                 $meta['kind'] !== 'retryable_invalid',
-                "retryable invalid delivery [{$delivery->receipt}] must not be acknowledged",
+                "retryable invalid delivery [$receipt] must not be acknowledged",
             );
 
             if ($meta['kind'] === 'valid') {
                 $key = "$subscription:{$meta['messageId']}";
                 $this->check(
                     isset($this->queuedKeys[$key]),
-                    "valid delivery [{$delivery->receipt}] acknowledged without ever being queued",
+                    "valid delivery [$receipt] acknowledged without ever being queued",
                 );
             }
 
-            $this->checkEarlierBatchMembersWereAcknowledged($meta['batchId'], $meta['index'], $delivery->receipt);
-            $this->checkLaterBatchMembersWereNotReleased($meta['batchId'], $meta['index'], $delivery->receipt);
+            $this->checkEarlierBatchMembersWereAcknowledged($meta['batchId'], $meta['index'], $receipt);
+            $this->checkLaterBatchMembersWereNotReleased($meta['batchId'], $meta['index'], $receipt);
 
-            $this->deliveries[$delivery->receipt]['settlement'] = 'ack';
-            unset($this->awaitingAckByLane[$subscription][$delivery->receipt]);
-            $receipts[] = $delivery->receipt;
+            $this->deliveries[$receipt]['settlement'] = 'ack';
+            unset($this->awaitingAckByLane[$subscription][$receipt]);
         }
 
         $this->inFlightAcks[$subscription]++;
@@ -982,14 +966,14 @@ class SingleConsumerPropertyDriver implements CanClose, CanWaitForConsumerIo, Dr
         $this->oracle->startReceive($subscription, $received, $fail);
     }
 
-    public function acknowledge(Delivery $delivery, Closure $acknowledged, Closure $fail): void
+    public function acknowledge(mixed $receipt, Closure $acknowledged, Closure $fail): void
     {
-        $this->oracle->startSingleAck($delivery, $acknowledged, $fail);
+        $this->oracle->startSingleAck($receipt, $acknowledged, $fail);
     }
 
-    public function release(Delivery $delivery, Closure $released, Closure $fail): void
+    public function release(mixed $receipt, Closure $released, Closure $fail): void
     {
-        $this->oracle->startRelease([$delivery], $released, $fail);
+        $this->oracle->startRelease([$receipt], $released, $fail);
     }
 
     public function waitForConsumerIo(): void
@@ -1015,17 +999,17 @@ class BatchingConsumerPropertyDriver extends SingleConsumerPropertyDriver implem
     }
 
     #[Override]
-    public function acknowledge(Delivery $delivery, Closure $acknowledged, Closure $fail): void
+    public function acknowledge(mixed $receipt, Closure $acknowledged, Closure $fail): void
     {
-        $this->oracle->recordViolation("single acknowledge() called on batching driver for [{$delivery->receipt}]");
-        parent::acknowledge($delivery, $acknowledged, $fail);
+        $this->oracle->recordViolation("single acknowledge() called on batching driver for [$receipt]");
+        parent::acknowledge($receipt, $acknowledged, $fail);
     }
 
     #[Override]
-    public function release(Delivery $delivery, Closure $released, Closure $fail): void
+    public function release(mixed $receipt, Closure $released, Closure $fail): void
     {
-        $this->oracle->recordViolation("single release() called on batching driver for [{$delivery->receipt}]");
-        parent::release($delivery, $released, $fail);
+        $this->oracle->recordViolation("single release() called on batching driver for [$receipt]");
+        parent::release($receipt, $released, $fail);
     }
 
     public function settlementBatchSize(): int
@@ -1033,13 +1017,13 @@ class BatchingConsumerPropertyDriver extends SingleConsumerPropertyDriver implem
         return $this->batchSize;
     }
 
-    public function acknowledgeBatch(array $deliveries, Closure $settled): void
+    public function acknowledgeBatch(array $receipts, Closure $settled): void
     {
-        $this->oracle->startBatchAck($deliveries, $this->batchSize, $settled);
+        $this->oracle->startBatchAck($receipts, $this->batchSize, $settled);
     }
 
-    public function releaseBatch(array $deliveries, Closure $released, Closure $fail): void
+    public function releaseBatch(array $receipts, Closure $released, Closure $fail): void
     {
-        $this->oracle->startRelease($deliveries, $released, $fail);
+        $this->oracle->startRelease($receipts, $released, $fail);
     }
 }

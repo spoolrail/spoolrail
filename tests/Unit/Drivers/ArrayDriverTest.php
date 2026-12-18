@@ -45,7 +45,7 @@ test('releases a delivery for prompt redelivery', function (): void {
     // --- Act ---
     $released = false;
     $driver->release(
-        $delivery,
+        $delivery->receipt,
         function () use (&$released): void {
             $released = true;
         },

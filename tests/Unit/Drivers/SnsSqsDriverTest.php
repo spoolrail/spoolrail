@@ -17,7 +17,6 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Response;
 use Ramsey\Uuid\Uuid;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
-use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Drivers\SnsSqsDriver;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
@@ -250,7 +249,7 @@ test('receives a native SQS batch through a long poll and settles each delivery 
     $acknowledged = 0;
     foreach ($deliveries as $delivery) {
         $driver->acknowledge(
-            $delivery,
+            $delivery->receipt,
             function () use (&$acknowledged): void {
                 $acknowledged++;
             },
@@ -713,7 +712,7 @@ test('releases an SQS delivery by making it immediately visible', function (): v
     // --- Act ---
     $released = false;
     $driver->release(
-        $delivery,
+        $delivery->receipt,
         function () use (&$released): void {
             $released = true;
         },
@@ -745,16 +744,13 @@ test('reports independent SQS settlement failures through their delivery callbac
         new MockHandler,
         new MockHandler([$acknowledgmentFailure, $releaseFailure]),
     );
-    $delivery = new Delivery(
-        'body',
-        new Receipt('https://sqs.example/warehouse-orders', 'receipt-handle'),
-    );
+    $receipt = new Receipt('https://sqs.example/warehouse-orders', 'receipt-handle');
     $completed = 0;
     $failures = [];
 
     // --- Act ---
     $driver->acknowledge(
-        $delivery,
+        $receipt,
         function () use (&$completed): void {
             $completed++;
         },
@@ -763,7 +759,7 @@ test('reports independent SQS settlement failures through their delivery callbac
         },
     );
     $driver->release(
-        $delivery,
+        $receipt,
         function () use (&$completed): void {
             $completed++;
         },
@@ -795,20 +791,20 @@ test('acknowledges a batch with positional entry IDs even when deliveries share 
         },
     ]);
     $driver = snsSqsDriver(new MockHandler, $sqsHandler, fifo: false);
-    $deliveries = [
-        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1'), transportMessageId: 'duplicate-id'),
-        new Delivery(snsSqsMessageBody('A-2'), new Receipt($queueUrl, 'handle-2'), transportMessageId: 'duplicate-id'),
+    $receipts = [
+        new Receipt($queueUrl, 'handle-1'),
+        new Receipt($queueUrl, 'handle-2'),
     ];
     $calls = 0;
-    $settledDeliveries = null;
+    $settledReceipts = null;
     $failure = null;
 
     // --- Act ---
     $driver->acknowledgeBatch(
-        $deliveries,
-        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+        $receipts,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledReceipts, &$failure): void {
             $calls++;
-            $settledDeliveries = $settled;
+            $settledReceipts = $settled;
             $failure = $exception;
         },
     );
@@ -817,7 +813,7 @@ test('acknowledges a batch with positional entry IDs even when deliveries share 
     // --- Assert ---
     expect($driver->settlementBatchSize())->toBe(10);
     expect($calls)->toBe(1);
-    expect($settledDeliveries)->toBe($deliveries);
+    expect($settledReceipts)->toBe($receipts);
     expect($failure)->toBeNull();
     expect($commands)->toHaveCount(1);
     expect($commands[0]->getName())->toBe('DeleteMessageBatch');
@@ -854,23 +850,20 @@ test('chunks batch acknowledgments into ten-entry SQS requests', function (): vo
         },
     ]);
     $driver = snsSqsDriver(new MockHandler, $sqsHandler);
-    $deliveries = array_map(
-        static fn (int $index): Delivery => new Delivery(
-            snsSqsMessageBody("A-$index"),
-            new Receipt($queueUrl, "handle-$index"),
-        ),
+    $receipts = array_map(
+        static fn (int $index): Receipt => new Receipt($queueUrl, "handle-$index"),
         range(1, 12),
     );
     $calls = 0;
-    $settledDeliveries = null;
+    $settledReceipts = null;
     $failure = null;
 
     // --- Act ---
     $driver->acknowledgeBatch(
-        $deliveries,
-        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+        $receipts,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledReceipts, &$failure): void {
             $calls++;
-            $settledDeliveries = $settled;
+            $settledReceipts = $settled;
             $failure = $exception;
         },
     );
@@ -881,7 +874,7 @@ test('chunks batch acknowledgments into ten-entry SQS requests', function (): vo
 
     // --- Assert ---
     expect($calls)->toBe(1);
-    expect($settledDeliveries)->toBe($deliveries);
+    expect($settledReceipts)->toBe($receipts);
     expect($failure)->toBeNull();
     expect($commands)->toHaveCount(2);
     expect($commands[0]->getName())->toBe('DeleteMessageBatch');
@@ -926,21 +919,21 @@ test('retries only transient partial acknowledgment failures without blocking an
         },
     ]);
     $driver = clockedSnsSqsDriver(new MockHandler, $sqsHandler, $clock);
-    $deliveries = [
-        new Delivery(snsSqsMessageBody('A-1'), new Receipt($warehouseQueueUrl, 'handle-1')),
-        new Delivery(snsSqsMessageBody('A-2'), new Receipt($warehouseQueueUrl, 'handle-2')),
+    $receipts = [
+        new Receipt($warehouseQueueUrl, 'handle-1'),
+        new Receipt($warehouseQueueUrl, 'handle-2'),
     ];
     $calls = 0;
-    $settledDeliveries = null;
+    $settledReceipts = null;
     $failure = null;
     $billingDeliveries = [];
 
     // --- Act ---
     $driver->acknowledgeBatch(
-        $deliveries,
-        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+        $receipts,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledReceipts, &$failure): void {
             $calls++;
-            $settledDeliveries = $settled;
+            $settledReceipts = $settled;
             $failure = $exception;
         },
     );
@@ -965,7 +958,7 @@ test('retries only transient partial acknowledgment failures without blocking an
     expect($billingDeliveries[0]->body)->toBe(snsSqsMessageBody('B-99'));
     expect($settledBeforeDue)->toBe(0);
     expect($calls)->toBe(1);
-    expect($settledDeliveries)->toBe($deliveries);
+    expect($settledReceipts)->toBe($receipts);
     expect($failure)->toBeNull();
     expect($deleteCommands)->toHaveCount(2);
     expect($deleteCommands[1]->get('Entries'))->toBe([
@@ -993,20 +986,20 @@ test('reports permanent partial acknowledgment failures without retrying while p
         },
     ]);
     $driver = snsSqsDriver(new MockHandler, $sqsHandler);
-    $deliveries = [
-        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1')),
-        new Delivery(snsSqsMessageBody('A-2'), new Receipt($queueUrl, 'handle-2')),
+    $receipts = [
+        new Receipt($queueUrl, 'handle-1'),
+        new Receipt($queueUrl, 'handle-2'),
     ];
     $calls = 0;
-    $settledDeliveries = null;
+    $settledReceipts = null;
     $failure = null;
 
     // --- Act ---
     $driver->acknowledgeBatch(
-        $deliveries,
-        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+        $receipts,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledReceipts, &$failure): void {
             $calls++;
-            $settledDeliveries = $settled;
+            $settledReceipts = $settled;
             $failure = $exception;
         },
     );
@@ -1015,7 +1008,7 @@ test('reports permanent partial acknowledgment failures without retrying while p
     // --- Assert ---
     expect($calls)->toBe(1);
     expect($commands)->toHaveCount(1);
-    expect($settledDeliveries)->toBe([$deliveries[0]]);
+    expect($settledReceipts)->toBe([$receipts[0]]);
     expect($failure)->toBeInstanceOf(UnexpectedValueException::class);
     expect($failure->getMessage())->toContain('ReceiptHandleIsInvalid');
 });
@@ -1067,20 +1060,20 @@ test('reports partial acknowledgment progress when transient partial retries are
         },
     ]);
     $driver = clockedSnsSqsDriver(new MockHandler, $sqsHandler, $clock);
-    $deliveries = [
-        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1')),
-        new Delivery(snsSqsMessageBody('A-2'), new Receipt($queueUrl, 'handle-2')),
+    $receipts = [
+        new Receipt($queueUrl, 'handle-1'),
+        new Receipt($queueUrl, 'handle-2'),
     ];
     $calls = 0;
-    $settledDeliveries = null;
+    $settledReceipts = null;
     $failure = null;
 
     // --- Act ---
     $driver->acknowledgeBatch(
-        $deliveries,
-        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+        $receipts,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledReceipts, &$failure): void {
             $calls++;
-            $settledDeliveries = $settled;
+            $settledReceipts = $settled;
             $failure = $exception;
         },
     );
@@ -1095,7 +1088,7 @@ test('reports partial acknowledgment progress when transient partial retries are
     // --- Assert ---
     expect($calls)->toBe(1);
     expect($commands)->toHaveCount(3);
-    expect($settledDeliveries)->toBe([$deliveries[0]]);
+    expect($settledReceipts)->toBe([$receipts[0]]);
     expect($failure)->toBeInstanceOf(UnexpectedValueException::class);
     expect($failure->getMessage())->toContain('InternalError');
 });
@@ -1110,19 +1103,19 @@ test('reports a whole-request batch acknowledgment error as a settlement failure
         ['response' => new Response(503)],
     );
     $driver = snsSqsDriver(new MockHandler, new MockHandler([$sqsFailure]));
-    $deliveries = [
-        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1')),
+    $receipts = [
+        new Receipt($queueUrl, 'handle-1'),
     ];
     $calls = 0;
-    $settledDeliveries = null;
+    $settledReceipts = null;
     $failure = null;
 
     // --- Act ---
     $driver->acknowledgeBatch(
-        $deliveries,
-        function (array $settled, ?Throwable $exception) use (&$calls, &$settledDeliveries, &$failure): void {
+        $receipts,
+        function (array $settled, ?Throwable $exception) use (&$calls, &$settledReceipts, &$failure): void {
             $calls++;
-            $settledDeliveries = $settled;
+            $settledReceipts = $settled;
             $failure = $exception;
         },
     );
@@ -1130,7 +1123,7 @@ test('reports a whole-request batch acknowledgment error as a settlement failure
 
     // --- Assert ---
     expect($calls)->toBe(1);
-    expect($settledDeliveries)->toBe([]);
+    expect($settledReceipts)->toBe([]);
     expect($failure)->toBe($sqsFailure);
 });
 
@@ -1160,11 +1153,8 @@ test('releases a batch with zero visibility timeout and chunks beyond ten entrie
         },
     ]);
     $driver = snsSqsDriver(new MockHandler, $sqsHandler);
-    $deliveries = array_map(
-        static fn (int $index): Delivery => new Delivery(
-            snsSqsMessageBody("A-$index"),
-            new Receipt($queueUrl, "handle-$index"),
-        ),
+    $receipts = array_map(
+        static fn (int $index): Receipt => new Receipt($queueUrl, "handle-$index"),
         range(1, 12),
     );
     $releasedCalls = 0;
@@ -1172,7 +1162,7 @@ test('releases a batch with zero visibility timeout and chunks beyond ten entrie
 
     // --- Act ---
     $driver->releaseBatch(
-        $deliveries,
+        $receipts,
         function () use (&$releasedCalls): void {
             $releasedCalls++;
         },
@@ -1232,16 +1222,16 @@ test('retries only transient partial release failures until the batch succeeds',
         },
     ]);
     $driver = clockedSnsSqsDriver(new MockHandler, $sqsHandler, $clock);
-    $deliveries = [
-        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1')),
-        new Delivery(snsSqsMessageBody('A-2'), new Receipt($queueUrl, 'handle-2')),
+    $receipts = [
+        new Receipt($queueUrl, 'handle-1'),
+        new Receipt($queueUrl, 'handle-2'),
     ];
     $releasedCalls = 0;
     $failure = null;
 
     // --- Act ---
     $driver->releaseBatch(
-        $deliveries,
+        $receipts,
         function () use (&$releasedCalls): void {
             $releasedCalls++;
         },
@@ -1283,16 +1273,16 @@ test('reports a permanent partial release failure without retrying', function ()
         },
     ]);
     $driver = snsSqsDriver(new MockHandler, $sqsHandler);
-    $deliveries = [
-        new Delivery(snsSqsMessageBody('A-1'), new Receipt($queueUrl, 'handle-1')),
-        new Delivery(snsSqsMessageBody('A-2'), new Receipt($queueUrl, 'handle-2')),
+    $receipts = [
+        new Receipt($queueUrl, 'handle-1'),
+        new Receipt($queueUrl, 'handle-2'),
     ];
     $releasedCalls = 0;
     $failure = null;
 
     // --- Act ---
     $driver->releaseBatch(
-        $deliveries,
+        $receipts,
         function () use (&$releasedCalls): void {
             $releasedCalls++;
         },

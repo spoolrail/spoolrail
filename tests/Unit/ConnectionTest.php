@@ -8,7 +8,6 @@ use Illuminate\Support\Sleep;
 use Spoolrail\Spoolrail\Connection;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\Driver;
-use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
@@ -334,13 +333,13 @@ test('closes a driver that owns external resources', function (): void {
         ): void {}
 
         public function acknowledge(
-            Delivery $delivery,
+            mixed $receipt,
             Closure $acknowledged,
             Closure $fail,
         ): void {}
 
         public function release(
-            Delivery $delivery,
+            mixed $receipt,
             Closure $released,
             Closure $fail,
         ): void {}

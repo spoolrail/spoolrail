@@ -62,7 +62,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
      * @var list<array{
      *     due_at: float,
      *     batch: AcknowledgmentBatch,
-     *     entries: non-empty-list<array{delivery: Delivery<Receipt>, started_at: float}>,
+     *     entries: non-empty-list<array{receipt: Receipt, started_at: float}>,
      *     attempt: int
      * }>
      */
@@ -174,15 +174,15 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  Delivery<Receipt>  $delivery
+     * @param  Receipt  $receipt
      */
     public function acknowledge(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $acknowledged,
         Closure $fail,
     ): void {
         $this->acknowledgeBatch(
-            [$delivery],
+            [$receipt],
             static function (array $settled, ?Throwable $failure) use ($acknowledged, $fail): void {
                 if ($failure instanceof Throwable) {
                     $fail($failure);
@@ -196,22 +196,22 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
-     * @param  Closure(list<Delivery<Receipt>>, ?Throwable): void  $settled
+     * @param  non-empty-list<Receipt>  $receipts
+     * @param  Closure(list<Receipt>, ?Throwable): void  $settled
      */
     public function acknowledgeBatch(
-        array $deliveries,
+        array $receipts,
         Closure $settled,
     ): void {
-        $chunks = $this->settlementChunks($deliveries);
+        $chunks = $this->settlementChunks($receipts);
         $now = $this->now();
         $batch = new AcknowledgmentBatch(count($chunks), $settled);
 
         foreach ($chunks as $chunk) {
             $entries = array_map(
-                static fn (Delivery $delivery): array => [
-                    'delivery' => $delivery,
-                    'started_at' => $delivery->receipt->receivedAt ?? $now,
+                static fn (Receipt $receipt): array => [
+                    'receipt' => $receipt,
+                    'started_at' => $receipt->receivedAt ?? $now,
                 ],
                 $chunk,
             );
@@ -221,27 +221,27 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  Delivery<Receipt>  $delivery
+     * @param  Receipt  $receipt
      */
     public function release(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $released,
         Closure $fail,
     ): void {
-        $this->releaseBatch([$delivery], $released, $fail);
+        $this->releaseBatch([$receipt], $released, $fail);
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  non-empty-list<Receipt>  $receipts
      * @param  Closure(): void  $released
      * @param  Closure(Throwable): void  $fail
      */
     public function releaseBatch(
-        array $deliveries,
+        array $receipts,
         Closure $released,
         Closure $fail,
     ): void {
-        $chunks = $this->settlementChunks($deliveries);
+        $chunks = $this->settlementChunks($receipts);
         $pending = count($chunks);
         $failure = null;
 
@@ -274,7 +274,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             try {
                 $promise = $this->subscriber->modifyAckDeadlineAsync(
                     ModifyAckDeadlineRequest::build(
-                        $chunk[0]->receipt->subscriptionPath,
+                        $chunk[0]->subscriptionPath,
                         $this->ackIds($chunk),
                         0,
                     ),
@@ -498,23 +498,23 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
-     * @return non-empty-list<non-empty-list<Delivery<Receipt>>>
+     * @param  non-empty-list<Receipt>  $receipts
+     * @return non-empty-list<non-empty-list<Receipt>>
      */
-    private function settlementChunks(array $deliveries): array
+    private function settlementChunks(array $receipts): array
     {
         $chunks = [];
         $chunk = [];
         $chunkBytes = 0;
         $chunkSubscription = null;
 
-        foreach ($deliveries as $delivery) {
-            $entryBytes = strlen($delivery->receipt->ackId) + 3;
+        foreach ($receipts as $receipt) {
+            $entryBytes = strlen($receipt->ackId) + 3;
 
             if (
                 $chunk !== []
                 && (
-                    $delivery->receipt->subscriptionPath !== $chunkSubscription
+                    $receipt->subscriptionPath !== $chunkSubscription
                     || count($chunk) >= self::MAX_SETTLEMENT_ACK_IDS
                     || $chunkBytes + $entryBytes > self::MAX_SETTLEMENT_REQUEST_BYTES
                 )
@@ -524,9 +524,9 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
                 $chunkBytes = 0;
             }
 
-            $chunk[] = $delivery;
+            $chunk[] = $receipt;
             $chunkBytes += $entryBytes;
-            $chunkSubscription = $delivery->receipt->subscriptionPath;
+            $chunkSubscription = $receipt->subscriptionPath;
         }
 
         $chunks[] = $chunk;
@@ -535,32 +535,32 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  non-empty-list<Receipt>  $receipts
      * @return non-empty-list<string>
      */
-    private function ackIds(array $deliveries): array
+    private function ackIds(array $receipts): array
     {
         return array_map(
-            static fn (Delivery $delivery): string => $delivery->receipt->ackId,
-            $deliveries,
+            static fn (Receipt $receipt): string => $receipt->ackId,
+            $receipts,
         );
     }
 
     /**
-     * @param  non-empty-list<array{delivery: Delivery<Receipt>, started_at: float}>  $entries
+     * @param  non-empty-list<array{receipt: Receipt, started_at: float}>  $entries
      */
     private function attemptAcknowledgeChunk(
         AcknowledgmentBatch $batch,
         array $entries,
         int $attempt,
     ): void {
-        $deliveries = array_column($entries, 'delivery');
+        $receipts = array_column($entries, 'receipt');
 
         try {
             $promise = $this->subscriber->acknowledgeAsync(
                 AcknowledgeRequest::build(
-                    $entries[0]['delivery']->receipt->subscriptionPath,
-                    $this->ackIds($deliveries),
+                    $entries[0]['receipt']->subscriptionPath,
+                    $this->ackIds($receipts),
                 ),
             );
         } catch (Throwable $exception) {
@@ -571,8 +571,8 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
         $this->consumerReactor->track(
             $promise,
-            static function () use ($batch, $deliveries): void {
-                $batch->recordSettled($deliveries);
+            static function () use ($batch, $receipts): void {
+                $batch->recordSettled($receipts);
                 $batch->finishOperation();
             },
             function (Throwable $exception) use ($batch, $entries, $attempt): void {
@@ -582,7 +582,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<array{delivery: Delivery<Receipt>, started_at: float}>  $entries
+     * @param  non-empty-list<array{receipt: Receipt, started_at: float}>  $entries
      */
     private function handleAcknowledgeChunkFailure(
         AcknowledgmentBatch $batch,
@@ -645,7 +645,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<array{delivery: Delivery<Receipt>, started_at: float}>  $entries
+     * @param  non-empty-list<array{receipt: Receipt, started_at: float}>  $entries
      * @param  array<array-key, mixed>  $metadata
      */
     private function retryExactlyOnceAckIdFailures(
@@ -662,10 +662,10 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         $hasFailure = false;
 
         foreach ($entries as $entry) {
-            $ackId = $entry['delivery']->receipt->ackId;
+            $ackId = $entry['receipt']->ackId;
 
             if (! array_key_exists($ackId, $metadata)) {
-                $settled[] = $entry['delivery'];
+                $settled[] = $entry['receipt'];
 
                 continue;
             }
@@ -697,7 +697,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<array{delivery: Delivery<Receipt>, started_at: float}>  $entries
+     * @param  non-empty-list<array{receipt: Receipt, started_at: float}>  $entries
      */
     private function retryTransientChunkFailures(
         AcknowledgmentBatch $batch,
@@ -726,7 +726,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  list<array{delivery: Delivery<Receipt>, started_at: float}>  $retryable
+     * @param  list<array{receipt: Receipt, started_at: float}>  $retryable
      */
     private function scheduleRetryOrFinish(
         AcknowledgmentBatch $batch,

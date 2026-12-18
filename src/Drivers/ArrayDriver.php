@@ -74,10 +74,10 @@ class ArrayDriver implements Driver
     }
 
     /**
-     * @param  Delivery<Receipt>  $delivery
+     * @param  Receipt  $receipt
      */
     public function acknowledge(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $acknowledged,
         Closure $fail,
     ): void {
@@ -85,18 +85,18 @@ class ArrayDriver implements Driver
     }
 
     /**
-     * @param  Delivery<Receipt>  $delivery
+     * @param  Receipt  $receipt
      */
     public function release(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $released,
         Closure $fail,
     ): void {
-        $message = $delivery->receipt['message'];
+        $message = $receipt['message'];
         $message['redelivered'] = true;
 
         array_unshift(
-            $this->messages[$delivery->receipt['subscription']],
+            $this->messages[$receipt['subscription']],
             $message,
         );
 

@@ -56,9 +56,9 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
      * @var list<array{
      *     due_at: float,
      *     queue_url: string,
-     *     deliveries: non-empty-list<Delivery<Receipt>>,
+     *     receipts: non-empty-list<Receipt>,
      *     operation: string,
-     *     send: Closure(string, non-empty-list<Delivery<Receipt>>): PromiseInterface,
+     *     send: Closure(string, non-empty-list<Receipt>): PromiseInterface,
      *     settlement: PendingBatchSettlement,
      *     attempt: int,
      * }>
@@ -194,17 +194,17 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  Delivery<Receipt>  $delivery
+     * @param  Receipt  $receipt
      */
     public function acknowledge(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $acknowledged,
         Closure $fail,
     ): void {
         try {
             $promise = $this->sqs->deleteMessageAsync([
-                'QueueUrl' => $delivery->receipt->queueUrl,
-                'ReceiptHandle' => $delivery->receipt->handle,
+                'QueueUrl' => $receipt->queueUrl,
+                'ReceiptHandle' => $receipt->handle,
             ]);
         } catch (Throwable $exception) {
             $fail($exception);
@@ -222,17 +222,17 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  Delivery<Receipt>  $delivery
+     * @param  Receipt  $receipt
      */
     public function release(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $released,
         Closure $fail,
     ): void {
         try {
             $promise = $this->sqs->changeMessageVisibilityAsync([
-                'QueueUrl' => $delivery->receipt->queueUrl,
-                'ReceiptHandle' => $delivery->receipt->handle,
+                'QueueUrl' => $receipt->queueUrl,
+                'ReceiptHandle' => $receipt->handle,
                 'VisibilityTimeout' => 0,
             ]);
         } catch (Throwable $exception) {
@@ -257,15 +257,15 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
-     * @param  Closure(list<Delivery<Receipt>>, ?Throwable): void  $settled
+     * @param  non-empty-list<Receipt>  $receipts
+     * @param  Closure(list<Receipt>, ?Throwable): void  $settled
      */
     public function acknowledgeBatch(
-        array $deliveries,
+        array $receipts,
         Closure $settled,
     ): void {
         $this->settleBatch(
-            $deliveries,
+            $receipts,
             'DeleteMessageBatch',
             $this->deleteBatchChunk(...),
             $settled,
@@ -273,17 +273,17 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  non-empty-list<Receipt>  $receipts
      * @param  Closure(): void  $released
      * @param  Closure(Throwable): void  $fail
      */
     public function releaseBatch(
-        array $deliveries,
+        array $receipts,
         Closure $released,
         Closure $fail,
     ): void {
         $this->settleBatch(
-            $deliveries,
+            $receipts,
             'ChangeMessageVisibilityBatch',
             $this->releaseBatchChunk(...),
             static function (array $settled, ?Throwable $failure) use ($released, $fail): void {
@@ -568,23 +568,23 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
-     * @param  Closure(string, non-empty-list<Delivery<Receipt>>): PromiseInterface  $sendChunk
-     * @param  Closure(list<Delivery<Receipt>>, ?Throwable): void  $complete
+     * @param  non-empty-list<Receipt>  $receipts
+     * @param  Closure(string, non-empty-list<Receipt>): PromiseInterface  $sendChunk
+     * @param  Closure(list<Receipt>, ?Throwable): void  $complete
      */
     private function settleBatch(
-        array $deliveries,
+        array $receipts,
         string $operation,
         Closure $sendChunk,
         Closure $complete,
     ): void {
-        $chunks = $this->settlementChunks($deliveries);
+        $chunks = $this->settlementChunks($receipts);
         $settlement = new PendingBatchSettlement(count($chunks), $complete);
 
         foreach ($chunks as $chunk) {
             $this->sendSettlementChunk(
                 $chunk['queue_url'],
-                $chunk['deliveries'],
+                $chunk['receipts'],
                 $operation,
                 $sendChunk,
                 $settlement,
@@ -594,16 +594,16 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
-     * @return non-empty-list<array{queue_url: string, deliveries: non-empty-list<Delivery<Receipt>>}>
+     * @param  non-empty-list<Receipt>  $receipts
+     * @return non-empty-list<array{queue_url: string, receipts: non-empty-list<Receipt>}>
      */
-    private function settlementChunks(array $deliveries): array
+    private function settlementChunks(array $receipts): array
     {
-        /** @var array<string, non-empty-list<Delivery<Receipt>>> $grouped */
+        /** @var array<string, non-empty-list<Receipt>> $grouped */
         $grouped = [];
 
-        foreach ($deliveries as $delivery) {
-            $grouped[$delivery->receipt->queueUrl][] = $delivery;
+        foreach ($receipts as $receipt) {
+            $grouped[$receipt->queueUrl][] = $receipt;
         }
 
         $chunks = [];
@@ -612,29 +612,29 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             foreach (array_chunk($group, self::MAX_SETTLEMENT_BATCH_SIZE) as $chunk) {
                 $chunks[] = [
                     'queue_url' => $queueUrl,
-                    'deliveries' => $chunk,
+                    'receipts' => $chunk,
                 ];
             }
         }
 
-        /** @var non-empty-list<array{queue_url: string, deliveries: non-empty-list<Delivery<Receipt>>}> $chunks */
+        /** @var non-empty-list<array{queue_url: string, receipts: non-empty-list<Receipt>}> $chunks */
         return $chunks;
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
-     * @param  Closure(string, non-empty-list<Delivery<Receipt>>): PromiseInterface  $sendChunk
+     * @param  non-empty-list<Receipt>  $receipts
+     * @param  Closure(string, non-empty-list<Receipt>): PromiseInterface  $sendChunk
      */
     private function sendSettlementChunk(
         string $queueUrl,
-        array $deliveries,
+        array $receipts,
         string $operation,
         Closure $sendChunk,
         PendingBatchSettlement $settlement,
         int $attempt,
     ): void {
         try {
-            $promise = $sendChunk($queueUrl, $deliveries);
+            $promise = $sendChunk($queueUrl, $receipts);
         } catch (Throwable $exception) {
             $settlement->recordFailure($exception);
             $settlement->finishChunk();
@@ -646,7 +646,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             $promise,
             function (ResultInterface $result) use (
                 $queueUrl,
-                $deliveries,
+                $receipts,
                 $operation,
                 $sendChunk,
                 $settlement,
@@ -655,7 +655,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
                 $this->handleSettlementChunkResult(
                     $result,
                     $queueUrl,
-                    $deliveries,
+                    $receipts,
                     $operation,
                     $sendChunk,
                     $settlement,
@@ -670,19 +670,19 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
-     * @param  Closure(string, non-empty-list<Delivery<Receipt>>): PromiseInterface  $sendChunk
+     * @param  non-empty-list<Receipt>  $receipts
+     * @param  Closure(string, non-empty-list<Receipt>): PromiseInterface  $sendChunk
      */
     private function handleSettlementChunkResult(
         ResultInterface $result,
         string $queueUrl,
-        array $deliveries,
+        array $receipts,
         string $operation,
         Closure $sendChunk,
         PendingBatchSettlement $settlement,
         int $attempt,
     ): void {
-        $outcome = $this->parseSettlementChunkResult($result, $deliveries, $operation, $attempt);
+        $outcome = $this->parseSettlementChunkResult($result, $receipts, $operation, $attempt);
 
         if ($outcome['settled'] !== []) {
             $settlement->recordSettled($outcome['settled']);
@@ -708,16 +708,16 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  non-empty-list<Receipt>  $receipts
      * @return array{
-     *     settled: list<Delivery<Receipt>>,
-     *     retryable: list<Delivery<Receipt>>,
+     *     settled: list<Receipt>,
+     *     retryable: list<Receipt>,
      *     failure: ?UnexpectedValueException,
      * }
      */
     private function parseSettlementChunkResult(
         ResultInterface $result,
-        array $deliveries,
+        array $receipts,
         string $operation,
         int $attempt,
     ): array {
@@ -727,18 +727,18 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         $failure = null;
 
         foreach ($this->arrayList($result->get('Successful')) as $entry) {
-            $index = $this->batchEntryIndex($entry['Id'] ?? null, $deliveries);
+            $index = $this->batchEntryIndex($entry['Id'] ?? null, $receipts);
 
             if ($index === null || isset($handled[$index])) {
                 continue;
             }
 
             $handled[$index] = true;
-            $settled[] = $deliveries[$index];
+            $settled[] = $receipts[$index];
         }
 
         foreach ($this->arrayList($result->get('Failed')) as $entry) {
-            $index = $this->batchEntryIndex($entry['Id'] ?? null, $deliveries);
+            $index = $this->batchEntryIndex($entry['Id'] ?? null, $receipts);
 
             if ($index === null || isset($handled[$index])) {
                 continue;
@@ -747,7 +747,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             $handled[$index] = true;
 
             if (($entry['SenderFault'] ?? true) === false && $attempt < self::MAX_PARTIAL_FAILURE_RETRIES) {
-                $retryable[] = $deliveries[$index];
+                $retryable[] = $receipts[$index];
 
                 continue;
             }
@@ -755,7 +755,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
             $failure ??= $this->batchEntryFailure($operation, $entry);
         }
 
-        if (count($handled) < count($deliveries)) {
+        if (count($handled) < count($receipts)) {
             $failure ??= new UnexpectedValueException("SQS $operation did not report the outcome of every delivery.");
         }
 
@@ -767,16 +767,16 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  non-empty-list<Receipt>  $receipts
      */
-    private function deleteBatchChunk(string $queueUrl, array $deliveries): PromiseInterface
+    private function deleteBatchChunk(string $queueUrl, array $receipts): PromiseInterface
     {
         $entries = [];
 
-        foreach ($deliveries as $index => $delivery) {
+        foreach ($receipts as $index => $receipt) {
             $entries[] = [
                 'Id' => (string) $index,
-                'ReceiptHandle' => $delivery->receipt->handle,
+                'ReceiptHandle' => $receipt->handle,
             ];
         }
 
@@ -787,16 +787,16 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  non-empty-list<Receipt>  $receipts
      */
-    private function releaseBatchChunk(string $queueUrl, array $deliveries): PromiseInterface
+    private function releaseBatchChunk(string $queueUrl, array $receipts): PromiseInterface
     {
         $entries = [];
 
-        foreach ($deliveries as $index => $delivery) {
+        foreach ($receipts as $index => $receipt) {
             $entries[] = [
                 'Id' => (string) $index,
-                'ReceiptHandle' => $delivery->receipt->handle,
+                'ReceiptHandle' => $receipt->handle,
                 'VisibilityTimeout' => 0,
             ];
         }
@@ -808,12 +808,12 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
-     * @param  Closure(string, non-empty-list<Delivery<Receipt>>): PromiseInterface  $sendChunk
+     * @param  non-empty-list<Receipt>  $receipts
+     * @param  Closure(string, non-empty-list<Receipt>): PromiseInterface  $sendChunk
      */
     private function scheduleSettlementRetry(
         string $queueUrl,
-        array $deliveries,
+        array $receipts,
         string $operation,
         Closure $sendChunk,
         PendingBatchSettlement $settlement,
@@ -824,7 +824,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         $this->settlementRetries[] = [
             'due_at' => $this->now() + $delay,
             'queue_url' => $queueUrl,
-            'deliveries' => $deliveries,
+            'receipts' => $receipts,
             'operation' => $operation,
             'send' => $sendChunk,
             'settlement' => $settlement,
@@ -851,7 +851,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
             $this->sendSettlementChunk(
                 $retry['queue_url'],
-                $retry['deliveries'],
+                $retry['receipts'],
                 $retry['operation'],
                 $retry['send'],
                 $retry['settlement'],
@@ -872,9 +872,9 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     }
 
     /**
-     * @param  non-empty-list<Delivery<Receipt>>  $deliveries
+     * @param  non-empty-list<Receipt>  $receipts
      */
-    private function batchEntryIndex(mixed $id, array $deliveries): ?int
+    private function batchEntryIndex(mixed $id, array $receipts): ?int
     {
         if (! is_string($id) || ! ctype_digit($id)) {
             return null;
@@ -882,7 +882,7 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
         $index = (int) $id;
 
-        if ((string) $index !== $id || ! array_key_exists($index, $deliveries)) {
+        if ((string) $index !== $id || ! array_key_exists($index, $receipts)) {
             return null;
         }
 
