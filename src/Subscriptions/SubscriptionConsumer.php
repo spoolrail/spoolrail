@@ -29,6 +29,9 @@ use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
 use Spoolrail\Spoolrail\TransportContext;
 use Throwable;
 
+/**
+ * @phpstan-import-type DiscardContext from SubscriptionLane
+ */
 class SubscriptionConsumer
 {
     private const float MAX_PENDING_ACKNOWLEDGMENT_AGE_SECONDS = 1.0;
@@ -119,7 +122,7 @@ class SubscriptionConsumer
 
     /**
      * @param  non-empty-list<string>  $subscriptionNames
-     * @return array{Driver<covariant mixed>, string, string, non-empty-list<SubscriptionLane>}
+     * @return array{Driver<mixed>, string, string, non-empty-list<SubscriptionLane>}
      */
     private function resolve(array $subscriptionNames): array
     {
@@ -148,6 +151,7 @@ class SubscriptionConsumer
             $this->queueHandoff->expiry(),
         );
 
+        /** @var Driver<mixed> $driver */
         $driver = $this->manager->connection($connectionName)->consumerDriver();
 
         if ($driver instanceof CanManageTopology) {
@@ -163,7 +167,7 @@ class SubscriptionConsumer
     }
 
     /**
-     * @param  Driver<covariant mixed>  $driver
+     * @param  Driver<mixed>  $driver
      * @param  list<SubscriptionLane>  $lanes
      */
     private function startReceives(Driver $driver, array $lanes, float $now): void
@@ -223,7 +227,7 @@ class SubscriptionConsumer
     }
 
     /**
-     * @param  Driver<covariant mixed>  $driver
+     * @param  Driver<mixed>  $driver
      * @param  list<SubscriptionLane>  $lanes
      */
     private function handoffOne(
@@ -257,21 +261,25 @@ class SubscriptionConsumer
             return true;
         }
 
-        $discarded = $result instanceof InvalidMessageException ? $result : null;
+        $receipt = $delivery->receipt;
+        $discard = $result instanceof InvalidMessageException
+            ? $this->discardContext($delivery, $result)
+            : null;
 
         if ($driver instanceof CanBatchSettlement) {
-            $lane->queueAcknowledgment($delivery, $discarded, $now);
+            $lane->queueAcknowledgment($receipt, $discard, $now);
 
             return true;
         }
 
+        $lane->acknowledgmentStarted();
         $driver->acknowledge(
-            $delivery,
-            function () use ($lane, $delivery, $discarded): void {
+            $receipt,
+            function () use ($lane, $discard): void {
                 $lane->acknowledged();
 
-                if ($discarded instanceof InvalidMessageException) {
-                    $this->reportDiscard($lane, $delivery, $discarded);
+                if ($discard !== null) {
+                    $this->reportDiscard($lane, $discard);
                 }
             },
             function (Throwable $exception) use ($lane): void {
@@ -284,7 +292,7 @@ class SubscriptionConsumer
     }
 
     /**
-     * @param  Driver<covariant mixed>  $driver
+     * @param  Driver<mixed>  $driver
      * @param  list<SubscriptionLane>  $lanes
      */
     private function flushAcknowledgments(Driver $driver, array $lanes, float $now): bool
@@ -307,10 +315,11 @@ class SubscriptionConsumer
 
             $progressed = true;
             $entries = $lane->beginAcknowledgmentFlush();
-            $deliveries = array_column($entries, 'delivery');
+            /** @var non-empty-list<mixed> $receipts */
+            $receipts = array_column($entries, 'receipt');
 
             $driver->acknowledgeBatch(
-                $deliveries,
+                $receipts,
                 function (array $acknowledged, ?Throwable $failure) use ($lane, $entries): void {
                     if ($failure instanceof Throwable) {
                         $lane->batchAcknowledgmentFailed($this->now());
@@ -330,30 +339,36 @@ class SubscriptionConsumer
     }
 
     /**
-     * @param  list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageException}>  $entries
-     * @param  list<Delivery<mixed>>  $acknowledged
+     * @param  list<array{receipt: mixed, discard: ?DiscardContext}>  $entries
+     * @param  list<mixed>  $acknowledged
      */
     private function reportBatchDiscards(
         SubscriptionLane $lane,
         array $entries,
         array $acknowledged,
     ): void {
-        if ($acknowledged === []) {
+        if ($acknowledged === [] || ! array_any(
+            $entries,
+            static fn (array $entry): bool => $entry['discard'] !== null,
+        )) {
             return;
         }
 
-        $acknowledgedIds = [];
+        $matched = [];
 
-        foreach ($acknowledged as $delivery) {
-            $acknowledgedIds[spl_object_id($delivery)] = true;
+        foreach ($acknowledged as $settledReceipt) {
+            foreach ($entries as $index => $entry) {
+                if (! isset($matched[$index]) && $entry['receipt'] === $settledReceipt) {
+                    $matched[$index] = true;
+
+                    break;
+                }
+            }
         }
 
-        foreach ($entries as $entry) {
-            if (
-                $entry['discarded'] instanceof InvalidMessageException
-                && isset($acknowledgedIds[spl_object_id($entry['delivery'])])
-            ) {
-                $this->reportDiscard($lane, $entry['delivery'], $entry['discarded']);
+        foreach ($entries as $index => $entry) {
+            if (isset($matched[$index]) && $entry['discard'] !== null) {
+                $this->reportDiscard($lane, $entry['discard']);
             }
         }
     }
@@ -390,7 +405,7 @@ class SubscriptionConsumer
     }
 
     /**
-     * @param  Driver<covariant mixed>  $driver
+     * @param  Driver<mixed>  $driver
      * @param  list<SubscriptionLane>  $lanes
      */
     private function startReleases(Driver $driver, array $lanes): bool
@@ -493,24 +508,40 @@ class SubscriptionConsumer
         }
     }
 
-    /** @param Delivery<mixed> $delivery */
-    private function reportDiscard(
-        SubscriptionLane $lane,
+    /**
+     * @param  Delivery<mixed>  $delivery
+     * @return DiscardContext
+     */
+    private function discardContext(
         Delivery $delivery,
         InvalidMessageException $exception,
+    ): array {
+        return [
+            'transport_message_id' => $delivery->transportMessageId,
+            'body_fingerprint' => hash('sha256', $delivery->body),
+            'reason' => $exception->getMessage(),
+        ];
+    }
+
+    /**
+     * @param  DiscardContext  $discard
+     */
+    private function reportDiscard(
+        SubscriptionLane $lane,
+        array $discard,
     ): void {
         $subscription = $lane->subscription->name();
-        $key = "spoolrail:consumer:discard:$subscription:".hash('sha256', $exception->getMessage());
+        $key = "spoolrail:consumer:discard:$subscription:".hash('sha256', $discard['reason']);
 
         $this->reporter->run(
             $key,
             $this->config->exceptionCooldown(),
-            static function () use ($subscription, $delivery, $exception): void {
+            static function () use ($subscription, $discard): void {
                 Log::error('Spoolrail discarded an invalid message classified as non-retryable.', [
                     'subscription' => $subscription,
-                    'transport_message_id' => $delivery->transportMessageId,
-                    'body_fingerprint' => hash('sha256', $delivery->body),
-                    'reason' => $exception->getMessage(),
+                    'transport_message_id' => $discard['transport_message_id'],
+                    'body_fingerprint' => $discard['body_fingerprint'],
+                    'reason' => $discard['reason'],
                 ]);
             },
         );
@@ -570,7 +601,7 @@ class SubscriptionConsumer
         );
     }
 
-    /** @param  Driver<covariant mixed>  $driver */
+    /** @param  Driver<mixed>  $driver */
     private function waitForProgress(Driver $driver, int $idleWaitMilliseconds): void
     {
         if ($driver instanceof CanWaitForConsumerIo) {
@@ -582,7 +613,7 @@ class SubscriptionConsumer
         usleep($idleWaitMilliseconds * 1_000);
     }
 
-    /** @param  Driver<covariant mixed>  $driver */
+    /** @param  Driver<mixed>  $driver */
     private function closeDriver(Driver $driver): void
     {
         if ($driver instanceof CanClose) {

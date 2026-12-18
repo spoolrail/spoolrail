@@ -128,7 +128,7 @@ test('releases an SQS delivery for immediate redelivery', function (): void {
         }
     });
     $released = false;
-    $driver->release($first, static function () use (&$released): void {
+    $driver->release($first->receipt, static function () use (&$released): void {
         $released = true;
     }, static function (Throwable $exception): never {
         throw $exception;
@@ -158,7 +158,7 @@ test('releases an SQS delivery for immediate redelivery', function (): void {
         }
     });
     $acknowledged = false;
-    $driver->acknowledge($redelivery, static function () use (&$acknowledged): void {
+    $driver->acknowledge($redelivery->receipt, static function () use (&$acknowledged): void {
         $acknowledged = true;
     }, static function (Throwable $exception): never {
         throw $exception;

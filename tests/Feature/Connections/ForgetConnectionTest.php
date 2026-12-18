@@ -5,7 +5,6 @@ declare(strict_types=1);
 use Illuminate\Contracts\Foundation\Application;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\Driver;
-use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\SpoolrailManager;
 
@@ -40,9 +39,9 @@ test('forgets a cached connection even when closing its driver throws', function
 
             public function receive(string $subscription, Closure $received, Closure $fail): void {}
 
-            public function acknowledge(Delivery $delivery, Closure $acknowledged, Closure $fail): void {}
+            public function acknowledge(mixed $receipt, Closure $acknowledged, Closure $fail): void {}
 
-            public function release(Delivery $delivery, Closure $released, Closure $fail): void {}
+            public function release(mixed $receipt, Closure $released, Closure $fail): void {}
 
             public function close(): void
             {
@@ -88,9 +87,9 @@ test('closes and forgets all open connections when an Octane worker stops', func
 
             public function receive(string $subscription, Closure $received, Closure $fail): void {}
 
-            public function acknowledge(Delivery $delivery, Closure $acknowledged, Closure $fail): void {}
+            public function acknowledge(mixed $receipt, Closure $acknowledged, Closure $fail): void {}
 
-            public function release(Delivery $delivery, Closure $released, Closure $fail): void {}
+            public function release(mixed $receipt, Closure $released, Closure $fail): void {}
 
             public function close(): void
             {
@@ -111,9 +110,9 @@ test('closes and forgets all open connections when an Octane worker stops', func
 
             public function receive(string $subscription, Closure $received, Closure $fail): void {}
 
-            public function acknowledge(Delivery $delivery, Closure $acknowledged, Closure $fail): void {}
+            public function acknowledge(mixed $receipt, Closure $acknowledged, Closure $fail): void {}
 
-            public function release(Delivery $delivery, Closure $released, Closure $fail): void {}
+            public function release(mixed $receipt, Closure $released, Closure $fail): void {}
 
             public function close(): void
             {

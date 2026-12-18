@@ -7,14 +7,20 @@ namespace Spoolrail\Spoolrail\Subscriptions;
 use Illuminate\Contracts\Queue\Queue;
 use Illuminate\Queue\SyncQueue;
 use Spoolrail\Spoolrail\Delivery;
-use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 
+/**
+ * @phpstan-type DiscardContext array{
+ *     transport_message_id: ?string,
+ *     body_fingerprint: string,
+ *     reason: string,
+ * }
+ */
 class SubscriptionLane
 {
     /** @var list<Delivery<mixed>> */
     private array $buffer = [];
 
-    /** @var list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageException}> */
+    /** @var list<array{receipt: mixed, discard: ?DiscardContext}> */
     private array $pendingAcknowledgments = [];
 
     private ?float $oldestPendingAcknowledgmentAt = null;
@@ -25,7 +31,7 @@ class SubscriptionLane
 
     private bool $failureRecordedBeforeFlush = false;
 
-    /** @var list<Delivery<mixed>> */
+    /** @var list<mixed> */
     private array $releases = [];
 
     /** @var Delivery<mixed>|null */
@@ -92,21 +98,30 @@ class SubscriptionLane
         return $this->active = $delivery;
     }
 
+    public function acknowledgmentStarted(): void
+    {
+        $this->active = null;
+        $this->acknowledging = true;
+    }
+
     public function acknowledged(): void
     {
         $this->active = null;
+        $this->acknowledging = false;
     }
 
-    /** @param  Delivery<mixed>  $delivery */
+    /**
+     * @param  ?DiscardContext  $discard
+     */
     public function queueAcknowledgment(
-        Delivery $delivery,
-        ?InvalidMessageException $discarded,
+        mixed $receipt,
+        ?array $discard,
         float $now,
     ): void {
         $this->active = null;
         $this->pendingAcknowledgments[] = [
-            'delivery' => $delivery,
-            'discarded' => $discarded,
+            'receipt' => $receipt,
+            'discard' => $discard,
         ];
         $this->oldestPendingAcknowledgmentAt ??= $now;
     }
@@ -133,14 +148,14 @@ class SubscriptionLane
     }
 
     /**
-     * @return non-empty-list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageException}>
+     * @return non-empty-list<array{receipt: mixed, discard: ?DiscardContext}>
      */
     public function beginAcknowledgmentFlush(): array
     {
         $this->acknowledging = true;
         $this->acknowledgingSince = $this->oldestPendingAcknowledgmentAt;
 
-        /** @var non-empty-list<array{delivery: Delivery<mixed>, discarded: ?InvalidMessageException}> $entries */
+        /** @var non-empty-list<array{receipt: mixed, discard: ?DiscardContext}> $entries */
         $entries = $this->pendingAcknowledgments;
         $this->pendingAcknowledgments = [];
         $this->oldestPendingAcknowledgmentAt = null;
@@ -179,7 +194,7 @@ class SubscriptionLane
     public function failedBeforeAcknowledgment(float $now): void
     {
         if ($this->active instanceof Delivery) {
-            $this->releases[] = $this->active;
+            $this->releases[] = $this->active->receipt;
         }
 
         if ($this->pendingAcknowledgments !== []) {
@@ -191,7 +206,7 @@ class SubscriptionLane
 
     public function acknowledgmentFailed(float $now): void
     {
-        $this->active = null;
+        $this->acknowledging = false;
         $this->fail($now);
     }
 
@@ -199,7 +214,7 @@ class SubscriptionLane
     public function receivedAfterShutdown(array $deliveries): void
     {
         $this->receiving = false;
-        array_push($this->releases, ...$deliveries);
+        $this->queueReleases($deliveries);
     }
 
     public function hasDeliveryToRelease(): bool
@@ -210,21 +225,19 @@ class SubscriptionLane
             && $this->releases !== [];
     }
 
-    /** @return Delivery<mixed> */
-    public function beginRelease(): Delivery
+    public function beginRelease(): mixed
     {
         $this->releasing = true;
 
-        /** @var Delivery<mixed> */
         return array_shift($this->releases);
     }
 
-    /** @return non-empty-list<Delivery<mixed>> */
+    /** @return non-empty-list<mixed> */
     public function beginBatchRelease(): array
     {
         $this->releasing = true;
 
-        /** @var non-empty-list<Delivery<mixed>> $releases */
+        /** @var non-empty-list<mixed> $releases */
         $releases = $this->releases;
         $this->releases = [];
 
@@ -256,7 +269,15 @@ class SubscriptionLane
         $this->recovery->recordFailure($now);
         $this->lastReceiveWasEmpty = false;
         $this->active = null;
-        array_push($this->releases, ...$this->buffer);
+        $this->queueReleases($this->buffer);
         $this->buffer = [];
+    }
+
+    /** @param  list<Delivery<mixed>>  $deliveries */
+    private function queueReleases(array $deliveries): void
+    {
+        foreach ($deliveries as $delivery) {
+            $this->releases[] = $delivery->receipt;
+        }
     }
 }

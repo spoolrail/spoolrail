@@ -156,7 +156,7 @@ test('receives a native Pub/Sub batch and acknowledges one delivery', function (
 
     $acknowledged = false;
     $driver->acknowledge(
-        $deliveries[0],
+        $deliveries[0]->receipt,
         function () use (&$acknowledged): void {
             $acknowledged = true;
         },
@@ -255,7 +255,7 @@ test('reports a permanent exactly-once acknowledgment failure for its delivery',
     // --- Act ---
     $failure = null;
     $driver->acknowledge(
-        $delivery,
+        $delivery->receipt,
         static function (): void {},
         function (Throwable $exception) use (&$failure): void {
             $failure = $exception;
@@ -304,7 +304,7 @@ test('retries a transient exactly-once acknowledgment without blocking another r
 
     // --- Act ---
     $driver->acknowledge(
-        $warehouse,
+        $warehouse->receipt,
         function () use (&$acknowledged): void {
             $acknowledged = true;
         },
@@ -363,7 +363,7 @@ test('preserves an exactly-once acknowledgment retry when a due attempt fails sy
 
     // --- Act ---
     $driver->acknowledge(
-        $delivery,
+        $delivery->receipt,
         function () use (&$acknowledged): void {
             $acknowledged = true;
         },
@@ -423,7 +423,7 @@ test('stops retrying a transient exactly-once acknowledgment before overshooting
 
     // --- Act ---
     $driver->acknowledge(
-        $delivery,
+        $delivery->receipt,
         function () use (&$acknowledged): void {
             $acknowledged = true;
         },
@@ -483,7 +483,7 @@ test('does not schedule an acknowledgment retry that lands on the acknowledgment
 
     // --- Act ---
     $driver->acknowledge(
-        $delivery,
+        $delivery->receipt,
         function () use (&$acknowledged): void {
             $acknowledged = true;
         },
@@ -538,7 +538,7 @@ test('counts elapsed time since receive against the acknowledgment retry budget'
     // --- Act ---
     $driver->now = 107.0;
     $driver->acknowledge(
-        $delivery,
+        $delivery->receipt,
         function () use (&$acknowledged): void {
             $acknowledged = true;
         },
@@ -577,7 +577,7 @@ test('releases a Pub/Sub delivery through its acknowledgment deadline', function
     // --- Act ---
     $released = false;
     $driver->release(
-        $delivery,
+        $delivery->receipt,
         function () use (&$released): void {
             $released = true;
         },
@@ -612,11 +612,12 @@ test('acknowledges a batch of Pub/Sub deliveries in one request', function (): v
     $driver->waitForConsumerIo();
 
     // --- Act ---
+    $receipts = array_map(static fn (Delivery $delivery): Receipt => $delivery->receipt, $deliveries);
     $calls = 0;
     $settled = [];
     $failure = null;
     $driver->acknowledgeBatch(
-        $deliveries,
+        $receipts,
         function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
             $calls++;
             $settled = $confirmed;
@@ -629,7 +630,7 @@ test('acknowledges a batch of Pub/Sub deliveries in one request', function (): v
     expect($driver->settlementBatchSize())->toBe(100);
     expect($calls)->toBe(1);
     expect($failure)->toBeNull();
-    expect($settled)->toBe($deliveries);
+    expect($settled)->toBe($receipts);
     expect($requests)->toHaveCount(1);
     expect((string) $requests[0]->getUri())->toContain(':acknowledge');
     expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR))
@@ -653,10 +654,10 @@ test('chunks batched acknowledgments to stay within the Pub/Sub request byte bud
     $ackOne = 'a'.str_repeat('1', 150_000);
     $ackTwo = 'b'.str_repeat('2', 150_000);
     $ackThree = 'c'.str_repeat('3', 150_000);
-    $deliveries = [
-        pubSubDelivery($subscriptionPath, $ackOne, 100.0),
-        pubSubDelivery($subscriptionPath, $ackTwo, 100.0),
-        pubSubDelivery($subscriptionPath, $ackThree, 100.0),
+    $receipts = [
+        new Receipt($subscriptionPath, $ackOne, 100.0),
+        new Receipt($subscriptionPath, $ackTwo, 100.0),
+        new Receipt($subscriptionPath, $ackThree, 100.0),
     ];
 
     // --- Act ---
@@ -664,7 +665,7 @@ test('chunks batched acknowledgments to stay within the Pub/Sub request byte bud
     $settled = [];
     $failure = null;
     $driver->acknowledgeBatch(
-        $deliveries,
+        $receipts,
         function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
             $calls++;
             $settled = $confirmed;
@@ -678,7 +679,7 @@ test('chunks batched acknowledgments to stay within the Pub/Sub request byte bud
     // --- Assert ---
     expect($calls)->toBe(1);
     expect($failure)->toBeNull();
-    expect($settled)->toBe($deliveries);
+    expect($settled)->toBe($receipts);
     expect($requests)->toHaveCount(2);
     expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
         ->toBe([$ackOne, $ackTwo]);
@@ -713,11 +714,12 @@ test('retries only transiently failed ack IDs from an exactly-once partial failu
     $driver->waitForConsumerIo();
 
     // --- Act ---
+    $receipts = array_map(static fn (Delivery $delivery): Receipt => $delivery->receipt, $deliveries);
     $calls = 0;
     $settled = [];
     $failure = null;
     $driver->acknowledgeBatch(
-        $deliveries,
+        $receipts,
         function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
             $calls++;
             $settled = $confirmed;
@@ -735,7 +737,7 @@ test('retries only transiently failed ack IDs from an exactly-once partial failu
 
     expect($calls)->toBe(1);
     expect($failure)->toBeNull();
-    expect($settled)->toBe([$deliveries[0], $deliveries[2], $deliveries[1]]);
+    expect($settled)->toBe([$receipts[0], $receipts[2], $receipts[1]]);
     expect($requests)->toHaveCount(2);
     expect(json_decode((string) $requests[1]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
         ->toBe(['ack-id-2']);
@@ -770,11 +772,12 @@ test('reports confirmed deliveries alongside failure when an exactly-once batch 
     $driver->waitForConsumerIo();
 
     // --- Act ---
+    $receipts = array_map(static fn (Delivery $delivery): Receipt => $delivery->receipt, $deliveries);
     $calls = 0;
     $settled = [];
     $failure = null;
     $driver->acknowledgeBatch(
-        $deliveries,
+        $receipts,
         function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
             $calls++;
             $settled = $confirmed;
@@ -787,7 +790,7 @@ test('reports confirmed deliveries alongside failure when an exactly-once batch 
 
     // --- Assert ---
     expect($calls)->toBe(1);
-    expect($settled)->toBe([$deliveries[0], $deliveries[1]]);
+    expect($settled)->toBe([$receipts[0], $receipts[1]]);
     expect($failure)->toBeInstanceOf(ApiException::class);
     expect($failure->getCode())->toBe(Code::INVALID_ARGUMENT);
     expect($requests)->toHaveCount(2);
@@ -818,12 +821,13 @@ test('stops retrying a transient exactly-once per-ack-ID failure that exceeds th
     $driver->waitForConsumerIo();
 
     // --- Act ---
+    $receipts = array_map(static fn (Delivery $delivery): Receipt => $delivery->receipt, $deliveries);
     $calls = 0;
     $settled = [];
     $failure = null;
     $driver->now = 109.0;
     $driver->acknowledgeBatch(
-        $deliveries,
+        $receipts,
         function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
             $calls++;
             $settled = $confirmed;
@@ -834,7 +838,7 @@ test('stops retrying a transient exactly-once per-ack-ID failure that exceeds th
 
     // --- Assert ---
     expect($calls)->toBe(1);
-    expect($settled)->toBe([$deliveries[0]]);
+    expect($settled)->toBe([$receipts[0]]);
     expect($failure)->toBeInstanceOf(ApiException::class);
     expect($requests)->toHaveCount(1);
     $driver->close();
@@ -863,8 +867,8 @@ test('retries only deliveries within their acknowledgment deadline budget after 
     ]);
     $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10);
     $subscriptionPath = 'projects/spoolrail/subscriptions/warehouse--warehouse-orders';
-    $expiredDelivery = pubSubDelivery($subscriptionPath, 'ack-expired', 100.0);
-    $freshDelivery = pubSubDelivery($subscriptionPath, 'ack-fresh', 105.0);
+    $expiredReceipt = new Receipt($subscriptionPath, 'ack-expired', 100.0);
+    $freshReceipt = new Receipt($subscriptionPath, 'ack-fresh', 105.0);
 
     // --- Act ---
     $calls = 0;
@@ -872,7 +876,7 @@ test('retries only deliveries within their acknowledgment deadline budget after 
     $failure = null;
     $driver->now = 109.0;
     $driver->acknowledgeBatch(
-        [$expiredDelivery, $freshDelivery],
+        [$expiredReceipt, $freshReceipt],
         function (array $confirmed, ?Throwable $error) use (&$calls, &$settled, &$failure): void {
             $calls++;
             $settled = $confirmed;
@@ -885,7 +889,7 @@ test('retries only deliveries within their acknowledgment deadline budget after 
 
     // --- Assert ---
     expect($calls)->toBe(1);
-    expect($settled)->toBe([$freshDelivery]);
+    expect($settled)->toBe([$freshReceipt]);
     expect($failure)->toBeInstanceOf(ApiException::class);
     expect($failure->getCode())->toBe(Code::UNAVAILABLE);
     expect($requests)->toHaveCount(2);
@@ -916,7 +920,7 @@ test('releases a batch of Pub/Sub deliveries in one modifyAckDeadline request', 
     $releasedCalls = 0;
     $failure = null;
     $driver->releaseBatch(
-        $deliveries,
+        array_map(static fn (Delivery $delivery): Receipt => $delivery->receipt, $deliveries),
         function () use (&$releasedCalls): void {
             $releasedCalls++;
         },
@@ -964,17 +968,17 @@ test('chunks batched releases within the Pub/Sub request byte budget and reports
     $ackOne = 'a'.str_repeat('1', 150_000);
     $ackTwo = 'b'.str_repeat('2', 150_000);
     $ackThree = 'c'.str_repeat('3', 150_000);
-    $deliveries = [
-        pubSubDelivery($subscriptionPath, $ackOne, 100.0),
-        pubSubDelivery($subscriptionPath, $ackTwo, 100.0),
-        pubSubDelivery($subscriptionPath, $ackThree, 100.0),
+    $receipts = [
+        new Receipt($subscriptionPath, $ackOne, 100.0),
+        new Receipt($subscriptionPath, $ackTwo, 100.0),
+        new Receipt($subscriptionPath, $ackThree, 100.0),
     ];
 
     // --- Act ---
     $releasedCalls = 0;
     $failures = [];
     $driver->releaseBatch(
-        $deliveries,
+        $receipts,
         function () use (&$releasedCalls): void {
             $releasedCalls++;
         },
@@ -1031,7 +1035,7 @@ test('retries transient acknowledgment errors on standard subscriptions too', fu
     $acknowledged = false;
     $failure = null;
     $driver->acknowledge(
-        $delivery,
+        $delivery->receipt,
         function () use (&$acknowledged): void {
             $acknowledged = true;
         },
@@ -1169,18 +1173,6 @@ function pubSubPullResponse(int $messages = 2): Response
     return new Response(200, ['Content-Type' => 'application/json'], json_encode([
         'receivedMessages' => $received,
     ], JSON_THROW_ON_ERROR));
-}
-
-/** @return Delivery<Receipt> */
-function pubSubDelivery(
-    string $subscriptionPath,
-    string $ackId,
-    float $receivedAt,
-): Delivery {
-    return new Delivery(
-        body: pubSubMessageBody(),
-        receipt: new Receipt($subscriptionPath, $ackId, $receivedAt),
-    );
 }
 
 /** @param array<string, string> $metadata */

@@ -7,6 +7,7 @@ use Illuminate\Cache\ArrayLock;
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\RateLimiter;
 use Illuminate\Contracts\Cache\Repository;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Contracts\Queue\Factory as QueueFactory;
 use Illuminate\Contracts\Queue\Queue;
@@ -21,6 +22,7 @@ use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Events\MessageConsumed;
+use Spoolrail\Spoolrail\Events\MessageConsuming;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
@@ -1377,6 +1379,342 @@ test('reports automatic discards only for confirmed deliveries in a partial batc
     expect($this->consumerFailures[0]->getPrevious())->toBe($failure);
 });
 
+test('reports automatic discards accurately when a batching driver uses non-object array receipts', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $failure = new RuntimeException('Partial batch acknowledgment failure.');
+    $corruptOne = ['id' => 1, 'handle' => 'corrupt-1'];
+    $validOne = ['id' => 2, 'handle' => 'valid-1'];
+    $corruptTwo = ['id' => 3, 'handle' => 'corrupt-2'];
+    $driver = new class($corruptOne, $validOne, $corruptTwo, $failure) implements CanBatchSettlement, CanClose, CanWaitForConsumerIo, Driver
+    {
+        /** @var list<list<Delivery<array{id: int, handle: string}>>> */
+        public array $batches = [];
+
+        /** @var list<Closure(): void> */
+        private array $operations = [];
+
+        /**
+         * @param  array{id: int, handle: string}  $corruptOne
+         * @param  array{id: int, handle: string}  $validOne
+         * @param  array{id: int, handle: string}  $corruptTwo
+         */
+        public function __construct(
+            private array $corruptOne,
+            private array $validOne,
+            private array $corruptTwo,
+            private Throwable $failure,
+        ) {
+            $validMessage = (new MessageEnvelope)->encode(
+                Message::make('order.created', ['reference' => 'valid-1'])
+                    ->withPublishedAt(CarbonImmutable::parse('2026-08-28T12:00:00Z')),
+            );
+
+            $this->batches = [[
+                new Delivery('{broken', $this->corruptOne, transportMessageId: 'transport-corrupt-1'),
+                new Delivery($validMessage, $this->validOne),
+                new Delivery('null', $this->corruptTwo, transportMessageId: 'transport-corrupt-2'),
+            ]];
+        }
+
+        public function publish(string $topic, string $body, array $headers, ?string $orderingKey = null): void {}
+
+        public function receive(string $subscription, Closure $received, Closure $fail): void
+        {
+            $batch = array_shift($this->batches) ?? [];
+            $this->operations[] = static fn () => $received($batch);
+        }
+
+        public function acknowledge(mixed $receipt, Closure $acknowledged, Closure $fail): void {}
+
+        public function release(mixed $receipt, Closure $released, Closure $fail): void {}
+
+        public function settlementBatchSize(): int
+        {
+            return 3;
+        }
+
+        public function acknowledgeBatch(array $receipts, Closure $settled): void
+        {
+            $this->operations[] = function () use ($settled): void {
+                $settled([$this->corruptTwo, $this->validOne], $this->failure);
+            };
+        }
+
+        public function releaseBatch(array $receipts, Closure $released, Closure $fail): void
+        {
+            $this->operations[] = $released;
+        }
+
+        public function waitForConsumerIo(): void
+        {
+            $operation = array_shift($this->operations);
+
+            if ($operation instanceof Closure) {
+                $operation();
+            }
+        }
+
+        public function close(): void {}
+    };
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $logged = [];
+    Log::partialMock()->shouldReceive('error')->once()->andReturnUsing(
+        static function (string $_message, array $context) use (&$logged): void {
+            $logged[] = $context;
+        },
+    );
+
+    $consumer = app(SubscriptionConsumer::class);
+    $driver->batches[] = [];
+
+    // --- Act ---
+    Event::listen(MessageConsumed::class, static function () use ($consumer): void {
+        $consumer->stop();
+    });
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($logged)->toHaveCount(1);
+    expect($logged[0]['transport_message_id'])->toBe('transport-corrupt-2');
+    expect($logged[0]['body_fingerprint'])->toBe(hash('sha256', 'null'));
+    expect($this->consumerFailures)->toHaveCount(1);
+    expect($this->consumerFailures[0]->getPrevious())->toBe($failure);
+});
+
+test('frees handed-off deliveries before batch acknowledgment or release completes', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $driver = new BatchingRuntimeDriver;
+    $driver->batchSize = 4;
+    $weakDeliveries = [];
+    $populateBatches = static function () use ($driver, &$weakDeliveries): void {
+        $validOne = runtimeDelivery('warehouse-1');
+        $corrupt = new Delivery('{broken', 'warehouse-corrupt', headers: ['trace' => str_repeat('x', 1_024)], transportMessageId: 'transport-corrupt');
+        $validThree = runtimeDelivery('warehouse-3');
+        $retryable = new Delivery('{}', 'warehouse-invalid');
+        $tail = runtimeDelivery('warehouse-tail');
+        $late = runtimeDelivery('billing-late');
+
+        $weakDeliveries = [
+            'warehouse-1' => WeakReference::create($validOne),
+            'warehouse-corrupt' => WeakReference::create($corrupt),
+            'warehouse-3' => WeakReference::create($validThree),
+            'warehouse-invalid' => WeakReference::create($retryable),
+            'warehouse-tail' => WeakReference::create($tail),
+            'billing-late' => WeakReference::create($late),
+        ];
+
+        $driver->batches = [
+            'warehouse-orders' => [[$validOne, $corrupt, $validThree, $retryable, $tail]],
+            'billing-orders' => [[$late]],
+        ];
+    };
+    $populateBatches();
+    unset($populateBatches);
+
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $reportedFailures = 0;
+    app()->instance(ExceptionHandler::class, new class($reportedFailures) implements ExceptionHandler
+    {
+        public function __construct(private int &$reportedFailures) {}
+
+        public function report(Throwable $e): void
+        {
+            $this->reportedFailures++;
+        }
+
+        public function shouldReport(Throwable $e): bool
+        {
+            return true;
+        }
+
+        public function render($request, Throwable $e): mixed
+        {
+            throw $e;
+        }
+
+        public function renderForConsole($output, Throwable $e): void {}
+    });
+
+    $loggedDiscards = [];
+    Log::partialMock()->shouldReceive('error')->once()->andReturnUsing(
+        static function (string $_message, array $context) use (&$loggedDiscards): void {
+            $loggedDiscards[] = $context;
+        },
+    );
+
+    $retainedDuringPendingAck = null;
+    $retainedDuringInFlightAck = null;
+    $retainedDuringInFlightRelease = null;
+    $retainedAfterShutdownReceive = null;
+    $consumer = app(SubscriptionConsumer::class);
+
+    Event::listen(MessageConsuming::class, static function (MessageConsuming $event) use ($driver, &$weakDeliveries, &$retainedDuringPendingAck): void {
+        if ($event->message->payload['reference'] === 'warehouse-3') {
+            $retainedDuringPendingAck = [
+                'ack_batch_started' => $driver->acknowledgeBatches !== [],
+                'warehouse-1' => $weakDeliveries['warehouse-1']->get() instanceof Delivery,
+                'warehouse-corrupt' => $weakDeliveries['warehouse-corrupt']->get() instanceof Delivery,
+            ];
+        }
+    });
+
+    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($consumer): void {
+        if ($event->message->payload['reference'] === 'warehouse-3') {
+            $consumer->stop();
+        }
+    });
+
+    $driver->onWait = static function () use (
+        $driver,
+        &$weakDeliveries,
+        &$retainedDuringInFlightAck,
+        &$retainedDuringInFlightRelease,
+        &$retainedAfterShutdownReceive,
+    ): void {
+        if (
+            $retainedDuringInFlightAck === null
+            && in_array('acknowledgeBatch:warehouse-1,warehouse-corrupt,warehouse-3', $driver->events, true)
+            && ! in_array('acknowledgedBatch:warehouse-1,warehouse-corrupt,warehouse-3', $driver->events, true)
+        ) {
+            $retainedDuringInFlightAck = [
+                'warehouse-1' => $weakDeliveries['warehouse-1']->get() instanceof Delivery,
+                'warehouse-corrupt' => $weakDeliveries['warehouse-corrupt']->get() instanceof Delivery,
+                'warehouse-3' => $weakDeliveries['warehouse-3']->get() instanceof Delivery,
+                'warehouse-invalid' => $weakDeliveries['warehouse-invalid']->get() instanceof Delivery,
+                'warehouse-tail' => $weakDeliveries['warehouse-tail']->get() instanceof Delivery,
+            ];
+        }
+
+        if (
+            $retainedDuringInFlightRelease === null
+            && in_array('releaseBatch:warehouse-invalid,warehouse-tail', $driver->events, true)
+            && ! in_array('releasedBatch:warehouse-invalid,warehouse-tail', $driver->events, true)
+        ) {
+            $retainedDuringInFlightRelease = [
+                'warehouse-invalid' => $weakDeliveries['warehouse-invalid']->get() instanceof Delivery,
+                'warehouse-tail' => $weakDeliveries['warehouse-tail']->get() instanceof Delivery,
+            ];
+        }
+
+        if (
+            $retainedAfterShutdownReceive === null
+            && in_array('releaseBatch:billing-late', $driver->events, true)
+            && ! in_array('releasedBatch:billing-late', $driver->events, true)
+        ) {
+            $retainedAfterShutdownReceive = $weakDeliveries['billing-late']->get() instanceof Delivery;
+        }
+    };
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders']);
+
+    // --- Assert ---
+    expect($retainedDuringPendingAck)->toBe([
+        'ack_batch_started' => false,
+        'warehouse-1' => false,
+        'warehouse-corrupt' => false,
+    ]);
+    expect($retainedDuringInFlightAck)->toBe([
+        'warehouse-1' => false,
+        'warehouse-corrupt' => false,
+        'warehouse-3' => false,
+        'warehouse-invalid' => false,
+        'warehouse-tail' => false,
+    ]);
+    expect($retainedDuringInFlightRelease)->toBe([
+        'warehouse-invalid' => false,
+        'warehouse-tail' => false,
+    ]);
+    expect($retainedAfterShutdownReceive)->toBeFalse();
+    expect($reportedFailures)->toBe(1);
+    expect($loggedDiscards)->toHaveCount(1);
+    expect($loggedDiscards[0])->toMatchArray([
+        'transport_message_id' => 'transport-corrupt',
+        'body_fingerprint' => hash('sha256', '{broken'),
+    ]);
+});
+
+test('frees discarded and valid deliveries before single async acknowledgment completes', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'null');
+    $driver = new RuntimeDriver;
+    $weakDeliveries = [];
+    $populateBatches = static function () use ($driver, &$weakDeliveries): void {
+        $corrupt = new Delivery('{broken', 'corrupt', headers: ['trace' => str_repeat('x', 1_024)], transportMessageId: 'transport-corrupt');
+        $valid = runtimeDelivery('warehouse-1');
+
+        $weakDeliveries = [
+            'corrupt' => WeakReference::create($corrupt),
+            'valid' => WeakReference::create($valid),
+        ];
+
+        $driver->batches['warehouse-orders'] = [[$corrupt, $valid]];
+    };
+    $populateBatches();
+    unset($populateBatches);
+
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $loggedDiscards = [];
+    Log::partialMock()->shouldReceive('error')->once()->andReturnUsing(
+        static function (string $_message, array $context) use (&$loggedDiscards): void {
+            $loggedDiscards[] = $context;
+        },
+    );
+
+    $retainedWhileCorruptAckInFlight = null;
+    $retainedWhileValidAckInFlight = null;
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(MessageConsumed::class, $consumer->stop(...));
+
+    $driver->onWait = static function () use (
+        $driver,
+        &$weakDeliveries,
+        &$retainedWhileCorruptAckInFlight,
+        &$retainedWhileValidAckInFlight,
+    ): void {
+        if (
+            $retainedWhileCorruptAckInFlight === null
+            && in_array('acknowledge:corrupt', $driver->events, true)
+            && ! in_array('acknowledged:corrupt', $driver->events, true)
+        ) {
+            $retainedWhileCorruptAckInFlight = $weakDeliveries['corrupt']->get() instanceof Delivery;
+        }
+
+        if (
+            $retainedWhileValidAckInFlight === null
+            && in_array('acknowledge:warehouse-1', $driver->events, true)
+            && ! in_array('acknowledged:warehouse-1', $driver->events, true)
+        ) {
+            $retainedWhileValidAckInFlight = $weakDeliveries['valid']->get() instanceof Delivery;
+        }
+    };
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders']);
+
+    // --- Assert ---
+    expect($retainedWhileCorruptAckInFlight)->toBeFalse();
+    expect($retainedWhileValidAckInFlight)->toBeFalse();
+    expect($loggedDiscards)->toHaveCount(1);
+    expect($loggedDiscards[0])->toMatchArray([
+        'transport_message_id' => 'transport-corrupt',
+        'body_fingerprint' => hash('sha256', '{broken'),
+    ]);
+});
+
 test('sequences batch acknowledgment before batch release on a mid-batch handoff failure', function (): void {
     // --- Arrange ---
     config()->set('queue.default', 'null');
@@ -1854,11 +2192,10 @@ class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
     }
 
     public function acknowledge(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $acknowledged,
         Closure $fail,
     ): void {
-        $receipt = $delivery->receipt;
         $this->events[] = "acknowledge:$receipt";
         $this->operations[] = function () use ($receipt, $acknowledged, $fail): void {
             if (($exception = $this->acknowledgmentFailures[$receipt] ?? null) instanceof Throwable) {
@@ -1875,11 +2212,10 @@ class RuntimeDriver implements CanClose, CanWaitForConsumerIo, Driver
     }
 
     public function release(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $released,
         Closure $fail,
     ): void {
-        $receipt = $delivery->receipt;
         $this->events[] = "release:$receipt";
         $this->operations[] = function () use ($receipt, $released, $fail): void {
             if (($exception = $this->releaseFailures[$receipt] ?? null) instanceof Throwable) {
@@ -1996,16 +2332,16 @@ class SynchronousRuntimeDriver implements CanClose, Driver
     }
 
     public function acknowledge(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $acknowledged,
         Closure $fail,
     ): void {
-        $this->acknowledged[] = $delivery->receipt;
+        $this->acknowledged[] = $receipt;
         $acknowledged();
     }
 
     public function release(
-        Delivery $delivery,
+        mixed $receipt,
         Closure $released,
         Closure $fail,
     ): void {
@@ -2046,26 +2382,22 @@ class BatchingRuntimeDriver extends RuntimeDriver implements CanBatchSettlement
     }
 
     /**
-     * @param  Delivery[]  $deliveries
+     * @param  non-empty-list<string>  $receipts
      */
-    public function acknowledgeBatch(array $deliveries, Closure $settled): void
+    public function acknowledgeBatch(array $receipts, Closure $settled): void
     {
-        $receipts = array_map(
-            static fn (Delivery $delivery): string => $delivery->receipt,
-            $deliveries,
-        );
         $this->acknowledgeBatches[] = $receipts;
         $label = implode(',', $receipts);
         $this->events[] = "acknowledgeBatch:$label";
 
-        $this->operations[] = function () use ($deliveries, $label, $settled): void {
+        $this->operations[] = function () use ($receipts, $label, $settled): void {
             $outcome = array_shift($this->batchAcknowledgmentOutcomes);
 
             if ($outcome !== null) {
                 [$confirmedReceipts, $failure] = $outcome;
                 $confirmed = array_values(array_filter(
-                    $deliveries,
-                    static fn (Delivery $delivery): bool => in_array($delivery->receipt, $confirmedReceipts, true),
+                    $receipts,
+                    static fn (string $receipt): bool => in_array($receipt, $confirmedReceipts, true),
                 ));
                 $this->events[] = "acknowledgedBatchFailed:$label";
                 $settled($confirmed, $failure);
@@ -2074,19 +2406,15 @@ class BatchingRuntimeDriver extends RuntimeDriver implements CanBatchSettlement
             }
 
             $this->events[] = "acknowledgedBatch:$label";
-            $settled($deliveries, null);
+            $settled($receipts, null);
         };
     }
 
     /**
-     * @param  Delivery[]  $deliveries
+     * @param  non-empty-list<string>  $receipts
      */
-    public function releaseBatch(array $deliveries, Closure $released, Closure $fail): void
+    public function releaseBatch(array $receipts, Closure $released, Closure $fail): void
     {
-        $receipts = array_map(
-            static fn (Delivery $delivery): string => $delivery->receipt,
-            $deliveries,
-        );
         $this->releaseBatches[] = $receipts;
         $label = implode(',', $receipts);
         $this->events[] = "releaseBatch:$label";

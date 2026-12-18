@@ -10,7 +10,6 @@ use Illuminate\Contracts\Foundation\Application;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
-use Spoolrail\Spoolrail\Delivery;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\PubSub\Receipt as PubSubReceipt;
 use Spoolrail\Spoolrail\SnsSqs\Receipt as SnsSqsReceipt;
@@ -78,9 +77,9 @@ test('releases a discarded manager and destroys its driver immediately without c
 
             public function receive(string $subscription, Closure $received, Closure $fail): void {}
 
-            public function acknowledge(Delivery $delivery, Closure $acknowledged, Closure $fail): void {}
+            public function acknowledge(mixed $receipt, Closure $acknowledged, Closure $fail): void {}
 
-            public function release(Delivery $delivery, Closure $released, Closure $fail): void {}
+            public function release(mixed $receipt, Closure $released, Closure $fail): void {}
 
             public function close(): void {}
         };
@@ -141,7 +140,7 @@ test('rejects SQS HTTP 400 settlement responses as SqsException through the cons
     try {
         // --- Act ---
         $driver->acknowledge(
-            new Delivery('{}', new SnsSqsReceipt("http://$address/123456789012/warehouse-orders.fifo", 'bad-handle')),
+            new SnsSqsReceipt("http://$address/123456789012/warehouse-orders.fifo", 'bad-handle'),
             function () use (&$acknowledged): void {
                 $acknowledged = true;
             },
@@ -197,7 +196,7 @@ test('retries and rejects SQS HTTP 503 settlement responses as SqsException thro
     try {
         // --- Act ---
         $driver->acknowledge(
-            new Delivery('{}', new SnsSqsReceipt("http://$address/123456789012/warehouse-orders.fifo", 'handle-1')),
+            new SnsSqsReceipt("http://$address/123456789012/warehouse-orders.fifo", 'handle-1'),
             function () use (&$acknowledged): void {
                 $acknowledged = true;
             },
@@ -262,7 +261,7 @@ test('settles async SQS consumer operations without deadlocking when container c
     try {
         // --- Act ---
         $driver->acknowledge(
-            new Delivery('{}', new SnsSqsReceipt('http://127.0.0.1:1/123456789012/warehouse-orders.fifo', 'handle-1')),
+            new SnsSqsReceipt('http://127.0.0.1:1/123456789012/warehouse-orders.fifo', 'handle-1'),
             function () use (&$acknowledged): void {
                 $acknowledged = true;
             },
@@ -326,7 +325,7 @@ test('resolves default provider credentials for async SQS consumer operations wh
     try {
         // --- Act ---
         $driver->acknowledge(
-            new Delivery('{}', new SnsSqsReceipt("http://$address/123456789012/warehouse-orders.fifo", 'handle-1')),
+            new SnsSqsReceipt("http://$address/123456789012/warehouse-orders.fifo", 'handle-1'),
             function () use (&$acknowledged): void {
                 $acknowledged = true;
             },
@@ -390,7 +389,7 @@ test('rejects Pub/Sub HTTP 400 exactly-once settlement responses as ApiException
     try {
         // --- Act ---
         $driver->acknowledge(
-            new Delivery('{}', new PubSubReceipt('projects/warehouse/subscriptions/orders', 'ack-1')),
+            new PubSubReceipt('projects/warehouse/subscriptions/orders', 'ack-1'),
             function () use (&$acknowledged): void {
                 $acknowledged = true;
             },

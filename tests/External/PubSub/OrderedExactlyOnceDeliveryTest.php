@@ -142,7 +142,7 @@ test('settles valid deliveries while surfacing live exactly-once partial acknowl
 
     $released = false;
     $driver->release(
-        $staleDelivery,
+        $staleDelivery->receipt,
         static function () use (&$released): void {
             $released = true;
         },
@@ -160,7 +160,7 @@ test('settles valid deliveries while surfacing live exactly-once partial acknowl
 
     $redeliverySettled = false;
     $driver->acknowledge(
-        $redeliveredStale,
+        $redeliveredStale->receipt,
         static function () use (&$redeliverySettled): void {
             $redeliverySettled = true;
         },
@@ -182,18 +182,18 @@ test('settles valid deliveries while surfacing live exactly-once partial acknowl
     $validDelivery = $pullDelivery($validPublished->id);
 
     $settledCalled = false;
-    /** @var list<Delivery<Receipt>> $settledDeliveries */
-    $settledDeliveries = [];
+    /** @var list<Receipt> $settledReceipts */
+    $settledReceipts = [];
     $settlementFailure = null;
     $driver->acknowledgeBatch(
-        [$staleDelivery, $validDelivery],
+        [$staleDelivery->receipt, $validDelivery->receipt],
         static function (array $confirmed, ?Throwable $failure) use (
             &$settledCalled,
-            &$settledDeliveries,
+            &$settledReceipts,
             &$settlementFailure,
         ): void {
             $settledCalled = true;
-            $settledDeliveries = $confirmed;
+            $settledReceipts = $confirmed;
             $settlementFailure = $failure;
         },
     );
@@ -205,7 +205,7 @@ test('settles valid deliveries while surfacing live exactly-once partial acknowl
 
     // --- Assert ---
     expect($redeliveredStale->receipt->ackId)->not->toBe($staleDelivery->receipt->ackId);
-    expect($settledDeliveries)->toBe([$validDelivery]);
+    expect($settledReceipts)->toBe([$validDelivery->receipt]);
     expect($settlementFailure)->toBeInstanceOf(ApiException::class);
     expect($settlementFailure->getCode())->toBe(Code::INVALID_ARGUMENT);
     expect($settlementFailure->getReason())->toBe('EXACTLY_ONCE_ACKID_FAILURE');
