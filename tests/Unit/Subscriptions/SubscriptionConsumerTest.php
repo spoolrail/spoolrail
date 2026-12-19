@@ -21,8 +21,8 @@ use Spoolrail\Spoolrail\Contracts\CanManageTopology;
 use Spoolrail\Spoolrail\Contracts\CanWaitForConsumerIo;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Delivery;
-use Spoolrail\Spoolrail\Events\MessageConsumed;
-use Spoolrail\Spoolrail\Events\MessageConsuming;
+use Spoolrail\Spoolrail\Events\MessageQueued;
+use Spoolrail\Spoolrail\Events\MessageQueueing;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
@@ -1332,7 +1332,7 @@ test('batches acknowledgments for an async queue when a lane buffer empties', fu
 
     $consumed = [];
     $consumer = app(SubscriptionConsumer::class);
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use (&$consumed, $consumer): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use (&$consumed, $consumer): void {
         $consumed[] = $event->message->payload['reference'];
 
         if (count($consumed) === 3) {
@@ -1367,7 +1367,7 @@ test('flushes acknowledgments mid-batch at the driver batch size and pauses hand
 
     $consumedCount = 0;
     $consumer = app(SubscriptionConsumer::class);
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($driver, &$consumedCount, $consumer): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use ($driver, &$consumedCount, $consumer): void {
         $reference = $event->message->payload['reference'];
         $driver->events[] = "consumed:$reference";
         $consumedCount++;
@@ -1423,7 +1423,7 @@ test('reports automatic discards only for confirmed deliveries in a partial batc
     );
 
     $consumer = app(SubscriptionConsumer::class);
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($consumer): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use ($consumer): void {
         if ($event->message->payload['reference'] === 'billing-1') {
             $consumer->stop();
         }
@@ -1532,7 +1532,7 @@ test('reports automatic discards accurately when a batching driver uses non-obje
     $driver->batches[] = [];
 
     // --- Act ---
-    Event::listen(MessageConsumed::class, static function () use ($consumer): void {
+    Event::listen(MessageQueued::class, static function () use ($consumer): void {
         $consumer->stop();
     });
     $consumer->consume(['warehouse-orders']);
@@ -1618,7 +1618,7 @@ test('frees handed-off deliveries before batch acknowledgment or release complet
     $retainedAfterShutdownReceive = null;
     $consumer = app(SubscriptionConsumer::class);
 
-    Event::listen(MessageConsuming::class, static function (MessageConsuming $event) use ($driver, &$weakDeliveries, &$retainedDuringPendingAck): void {
+    Event::listen(MessageQueueing::class, static function (MessageQueueing $event) use ($driver, &$weakDeliveries, &$retainedDuringPendingAck): void {
         if ($event->message->payload['reference'] === 'warehouse-3') {
             $retainedDuringPendingAck = [
                 'ack_batch_started' => $driver->acknowledgeBatches !== [],
@@ -1628,7 +1628,7 @@ test('frees handed-off deliveries before batch acknowledgment or release complet
         }
     });
 
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($consumer): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use ($consumer): void {
         if ($event->message->payload['reference'] === 'warehouse-3') {
             $consumer->stop();
         }
@@ -1737,7 +1737,7 @@ test('frees discarded and valid deliveries before single async acknowledgment co
     $retainedWhileCorruptAckInFlight = null;
     $retainedWhileValidAckInFlight = null;
     $consumer = app(SubscriptionConsumer::class);
-    Event::listen(MessageConsumed::class, $consumer->stop(...));
+    Event::listen(MessageQueued::class, $consumer->stop(...));
 
     $driver->onWait = static function () use (
         $driver,
@@ -1796,7 +1796,7 @@ test('sequences batch acknowledgment before batch release on a mid-batch handoff
 
     $consumed = [];
     $consumer = app(SubscriptionConsumer::class);
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use (&$consumed, $consumer): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use (&$consumed, $consumer): void {
         $consumed[] = $event->message->payload['reference'];
 
         if (count($consumed) === 3) {
@@ -1850,7 +1850,7 @@ test('preserves backoff and does not release handed-off deliveries when a mid-ba
     };
 
     $consumed = [];
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use (&$consumed, $consumer): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use (&$consumed, $consumer): void {
         $reference = $event->message->payload['reference'];
         $consumed[] = $reference;
 
@@ -1892,7 +1892,7 @@ test('finishes cleanly when a batch release fails', function (): void {
         ->onConnection('runtime');
 
     $consumer = app(SubscriptionConsumer::class);
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($consumer): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use ($consumer): void {
         if ($event->message->payload['reference'] === 'billing-1') {
             $consumer->stop();
         }
@@ -1922,7 +1922,7 @@ test('flushes each delivery immediately when consuming onto the sync queue', fun
         ->onConnection('runtime');
 
     $consumer = app(SubscriptionConsumer::class);
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($driver, $consumer): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use ($driver, $consumer): void {
         $reference = $event->message->payload['reference'];
         $driver->events[] = "consumed:$reference";
 
@@ -1968,7 +1968,7 @@ test('flushes overdue pending acknowledgments and yields to consumer I/O across 
 
     $consumer = app(ClockedSubscriptionConsumer::class);
     $consumed = 0;
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($driver, $consumer, &$consumed): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use ($driver, $consumer, &$consumed): void {
         $reference = $event->message->payload['reference'];
         $driver->events[] = "consumed:$reference";
         $consumed++;
@@ -2012,7 +2012,7 @@ test('yields to consumer I/O after a slow sync handoff before starting a ready s
         ->onConnection('runtime');
 
     $consumer = app(ClockedSubscriptionConsumer::class);
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use ($driver, $consumer): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use ($driver, $consumer): void {
         $reference = $event->message->payload['reference'];
         $driver->events[] = "consumed:$reference";
 
@@ -2058,7 +2058,7 @@ test('drains pending acknowledgments and batch-releases late arrivals during gra
 
     $consumed = [];
     $consumer = app(SubscriptionConsumer::class);
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use (&$consumed, $consumer): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use (&$consumed, $consumer): void {
         $consumed[] = $event->message->payload['reference'];
         $consumer->stop();
     });

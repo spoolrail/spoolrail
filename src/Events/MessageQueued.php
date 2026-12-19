@@ -6,7 +6,7 @@ namespace Spoolrail\Spoolrail\Events;
 
 use Spoolrail\Spoolrail\Message;
 
-readonly class MessageConsumed
+readonly class MessageQueued
 {
     public function __construct(
         public Message $message,
