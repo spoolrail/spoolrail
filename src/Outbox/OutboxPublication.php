@@ -13,7 +13,7 @@ use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
  * @property int $id
  * @property string $connection
  * @property string $topic
- * @property mixed $message
+ * @property string $message
  * @property mixed $headers
  * @property string|null $ordering_key
  * @property string|null $last_error
@@ -75,7 +75,7 @@ class OutboxPublication extends Model
     protected function casts(): array
     {
         return [
-            'message' => 'json',
+            // Keep `message` as raw wire JSON because Eloquent's json cast turns {} into PHP [], which hurts interoperability.
             'headers' => 'json',
             'head_id' => 'integer',
             'backlog_size' => 'integer',

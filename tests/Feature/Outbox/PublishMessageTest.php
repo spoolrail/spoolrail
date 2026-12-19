@@ -58,7 +58,7 @@ test('stages a normalized publication without resolving the broker driver', func
         'published_at' => '2026-08-06T10:11:12.345999Z',
     ]);
     expect($storedHeaders)->toBe(['correlation-id' => 'order-42']);
-    expect($publication->message)->toBe($storedMessage);
+    expect($publication->message)->toBe((string) $row->message);
     expect($publication->headers)->toBe($storedHeaders);
     expect($row->last_error)->toBeNull();
 });

@@ -10,6 +10,7 @@ use DateTimeZone;
 use JsonException;
 use Ramsey\Uuid\Uuid;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
+use stdClass;
 
 class MessageEnvelope
 {
@@ -18,50 +19,33 @@ class MessageEnvelope
     public function encode(Message $message): string
     {
         try {
-            return json_encode($this->toArray($message), JSON_THROW_ON_ERROR);
+            return json_encode([
+                'id' => $message->id,
+                'type' => $message->type,
+                'payload' => array_is_list($message->payload)
+                    ? (object) $message->payload
+                    : $message->payload,
+                'published_at' => $message->publishedAt?->format(self::TIMESTAMP_FORMAT),
+            ], JSON_THROW_ON_ERROR);
         } catch (JsonException $exception) {
             throw InvalidMessageException::encodingFailed($exception);
         }
     }
 
-    /**
-     * @return array{
-     *     id: string,
-     *     type: string,
-     *     payload: array<array-key, mixed>,
-     *     published_at: string|null
-     * }
-     */
-    public function toArray(Message $message): array
-    {
-        return [
-            'id' => $message->id,
-            'type' => $message->type,
-            'payload' => $message->payload,
-            'published_at' => $message->publishedAt?->format(self::TIMESTAMP_FORMAT),
-        ];
-    }
-
     public function decode(string $json): Message
     {
         try {
-            $decoded = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+            $decoded = json_decode($json, associative: false, flags: JSON_THROW_ON_ERROR);
         } catch (JsonException $exception) {
             throw InvalidMessageException::malformedJson($exception);
         }
 
-        if (! is_array($decoded) || ! str_starts_with(ltrim($json), '{')) {
+        if (! $decoded instanceof stdClass) {
             throw InvalidMessageException::mustBeObject();
         }
 
-        return $this->fromArray($decoded);
-    }
+        $envelope = get_object_vars($decoded);
 
-    /**
-     * @param  array<array-key, mixed>  $envelope
-     */
-    public function fromArray(array $envelope): Message
-    {
         return Message::fromEnvelope(
             $this->id($envelope),
             $this->type($envelope),
@@ -110,11 +94,35 @@ class MessageEnvelope
     {
         $payload = $envelope['payload'] ?? null;
 
-        if (is_array($payload)) {
-            return $payload;
+        if (! $payload instanceof stdClass) {
+            throw InvalidMessageException::payloadMustBeObject();
         }
 
-        throw InvalidMessageException::payloadMustBeArray();
+        return $this->objectToArray($payload);
+    }
+
+    /**
+     * @return array<array-key, mixed>
+     */
+    private function objectToArray(stdClass $object): array
+    {
+        return array_map(
+            $this->normalizeValue(...),
+            get_object_vars($object),
+        );
+    }
+
+    private function normalizeValue(mixed $value): mixed
+    {
+        if ($value instanceof stdClass) {
+            return $this->objectToArray($value);
+        }
+
+        if (is_array($value)) {
+            return array_map($this->normalizeValue(...), $value);
+        }
+
+        return $value;
     }
 
     /**

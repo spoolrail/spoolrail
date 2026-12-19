@@ -46,3 +46,20 @@ test('rejects message types that cannot cross the portable boundary', function (
     'invalid UTF-8' => "\xFF",
     'over 255 UTF-8 bytes' => str_repeat('é', 128),
 ]);
+
+test('accepts empty payloads and associative arrays with integer keys', function (array $payload): void {
+    $message = Message::make('order.created', $payload);
+
+    expect($message->payload)->toBe($payload);
+})->with([
+    'empty' => [[]],
+    'sparse integer keys' => [[42 => 'paid']],
+]);
+
+test('rejects non-empty list payloads', function (): void {
+    expect(fn (): Message => Message::make('order.created', ['first', 'second']))
+        ->toThrow(
+            InvalidMessageException::class,
+            'The message payload must be an empty or associative array.',
+        );
+});

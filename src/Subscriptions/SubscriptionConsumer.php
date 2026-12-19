@@ -474,38 +474,44 @@ class SubscriptionConsumer
         TransportContext $transport,
     ): Message|InvalidMessageException|null {
         try {
-            $decoded = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
-        } catch (JsonException $exception) {
-            if (in_array($exception->getCode(), [
+            return $this->envelope->decode($body);
+        } catch (InvalidMessageException $exception) {
+            return $this->handleInvalidDelivery($body, $transport, $exception);
+        }
+    }
+
+    private function handleInvalidDelivery(
+        string $body,
+        TransportContext $transport,
+        InvalidMessageException $exception,
+    ): ?InvalidMessageException {
+        $previous = $exception->getPrevious();
+
+        if ($previous instanceof JsonException) {
+            if (in_array($previous->getCode(), [
                 JSON_ERROR_STATE_MISMATCH,
                 JSON_ERROR_CTRL_CHAR,
                 JSON_ERROR_SYNTAX,
                 JSON_ERROR_UTF8,
                 JSON_ERROR_UTF16,
             ], true)) {
-                return InvalidMessageException::malformedJson($exception);
+                return $exception;
             }
 
-            throw InvalidMessageException::malformedJson($exception);
+            throw $exception;
         }
+
+        $decoded = json_decode($body, true);
 
         if (! is_array($decoded)) {
-            return InvalidMessageException::mustBeObject();
+            return $exception;
         }
 
-        try {
-            if (! str_starts_with(ltrim($body), '{')) {
-                throw InvalidMessageException::mustBeObject();
-            }
-
-            return $this->envelope->fromArray($decoded);
-        } catch (InvalidMessageException $exception) {
-            if (! $this->manager->shouldDiscardInvalidMessage($decoded, $transport)) {
-                throw $exception;
-            }
-
-            return null;
+        if (! $this->manager->shouldDiscardInvalidMessage($decoded, $transport)) {
+            throw $exception;
         }
+
+        return null;
     }
 
     /**

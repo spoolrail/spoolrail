@@ -14,6 +14,11 @@ class InvalidMessageException extends InvalidArgumentException implements Spoolr
         return new self('The message type must be a non-empty valid UTF-8 string of at most 255 bytes.');
     }
 
+    public static function invalidPayload(): self
+    {
+        return new self('The message payload must be an empty or associative array.');
+    }
+
     public static function invalidTopic(string $topic): self
     {
         return new self(
@@ -91,9 +96,9 @@ class InvalidMessageException extends InvalidArgumentException implements Spoolr
         );
     }
 
-    public static function payloadMustBeArray(): self
+    public static function payloadMustBeObject(): self
     {
-        return new self('The message envelope must contain an array payload.');
+        return new self('The message envelope must contain a JSON object payload.');
     }
 
     public static function invalidTimestamp(): self
