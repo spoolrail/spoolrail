@@ -389,7 +389,7 @@ test('publishes a normalized message envelope through the raw driver', function 
     expect($published->id)->toBe($original->id);
     expect($published->type)->toBe($original->type);
     expect($published->payload)->toBe($original->payload);
-    expect($published->publishedAt?->format('Y-m-d H:i:s.u e'))->toBe('2026-07-15 14:23:08.417000 UTC');
+    expect($published->publishedAt?->format('Y-m-d H:i:s.u e'))->toBe('2026-07-15 14:23:08.417999 UTC');
     expect($original->publishedAt)->toBeNull();
     expect($published->transport)->toBeNull();
     expect($publishedHeaders)->toBe(['correlation-id' => 'A-42']);
@@ -494,8 +494,8 @@ test('restamps repeated publications of the same logical message', function (): 
     // --- Assert ---
     expect($first->id)->toBe($original->id);
     expect($second->id)->toBe($original->id);
-    expect($first->publishedAt?->format('Y-m-d H:i:s.u e'))->toBe('2026-07-15 14:23:08.417000 UTC');
-    expect($second->publishedAt?->format('Y-m-d H:i:s.u e'))->toBe('2026-07-15 14:24:09.123000 UTC');
+    expect($first->publishedAt?->format('Y-m-d H:i:s.u e'))->toBe('2026-07-15 14:23:08.417999 UTC');
+    expect($second->publishedAt?->format('Y-m-d H:i:s.u e'))->toBe('2026-07-15 14:24:09.123999 UTC');
 });
 
 test('rejects payloads that cannot cross the JSON boundary before raw publication', function (): void {

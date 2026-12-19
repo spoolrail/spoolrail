@@ -80,7 +80,7 @@ readonly class Message
             id: $this->id,
             type: $this->type,
             payload: $this->payload,
-            publishedAt: $publishedAt->utc()->startOfMillisecond(),
+            publishedAt: $publishedAt->utc(),
             transport: null,
         );
     }
