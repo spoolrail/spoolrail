@@ -7,7 +7,7 @@ namespace Spoolrail\Spoolrail\Events;
 use Spoolrail\Spoolrail\Message;
 use Throwable;
 
-readonly class MessageConsumptionFailed
+readonly class MessageQueueingFailed
 {
     public function __construct(
         public Message $message,

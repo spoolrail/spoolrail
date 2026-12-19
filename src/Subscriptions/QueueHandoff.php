@@ -6,9 +6,9 @@ namespace Spoolrail\Spoolrail\Subscriptions;
 
 use Illuminate\Contracts\Config\Repository as Config;
 use Illuminate\Contracts\Queue\Queue;
-use Spoolrail\Spoolrail\Events\MessageConsumed;
-use Spoolrail\Spoolrail\Events\MessageConsuming;
-use Spoolrail\Spoolrail\Events\MessageConsumptionFailed;
+use Spoolrail\Spoolrail\Events\MessageQueued;
+use Spoolrail\Spoolrail\Events\MessageQueueing;
+use Spoolrail\Spoolrail\Events\MessageQueueingFailed;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Jobs\HandleMessageJob;
@@ -51,18 +51,18 @@ class QueueHandoff
         }
 
         try {
-            $this->dispatch(new MessageConsuming($message));
+            $this->dispatch(new MessageQueueing($message));
 
             try {
                 $this->pushJob($subscription, $message, $queue);
             } catch (Throwable $exception) {
-                $this->dispatch(new MessageConsumptionFailed($message, $exception));
+                $this->dispatch(new MessageQueueingFailed($message, $exception));
 
                 throw $exception;
             }
 
             $this->complete($lock, $subscription, $message);
-            $this->dispatch(new MessageConsumed($message));
+            $this->dispatch(new MessageQueued($message));
 
             return HandoffOutcome::Queued;
         } finally {

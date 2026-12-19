@@ -23,9 +23,9 @@ use Illuminate\Redis\Connections\PhpRedisConnection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
-use Spoolrail\Spoolrail\Events\MessageConsumed;
-use Spoolrail\Spoolrail\Events\MessageConsuming;
-use Spoolrail\Spoolrail\Events\MessageConsumptionFailed;
+use Spoolrail\Spoolrail\Events\MessageQueued;
+use Spoolrail\Spoolrail\Events\MessageQueueing;
+use Spoolrail\Spoolrail\Events\MessageQueueingFailed;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Message;
@@ -220,18 +220,18 @@ test('observes a queue push after suppression checks and contains successful obs
     );
     $message = Message::make('order.created', [])->withTransport($transport);
 
-    Event::listen(MessageConsuming::class, static function (MessageConsuming $event) use (&$timeline, &$observed): void {
-        $timeline[] = MessageConsuming::class;
+    Event::listen(MessageQueueing::class, static function (MessageQueueing $event) use (&$timeline, &$observed): void {
+        $timeline[] = MessageQueueing::class;
         $observed[] = $event;
     });
-    Event::listen(MessageConsuming::class, static function (): never {
+    Event::listen(MessageQueueing::class, static function (): never {
         throw new RuntimeException('Before observer failed.');
     });
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use (&$timeline, &$observed): void {
-        $timeline[] = MessageConsumed::class;
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use (&$timeline, &$observed): void {
+        $timeline[] = MessageQueued::class;
         $observed[] = $event;
     });
-    Event::listen(MessageConsumed::class, static function (): never {
+    Event::listen(MessageQueued::class, static function (): never {
         throw new RuntimeException('Terminal observer failed.');
     });
 
@@ -240,9 +240,9 @@ test('observes a queue push after suppression checks and contains successful obs
 
     // --- Assert ---
     expect($timeline)->toBe([
-        MessageConsuming::class,
+        MessageQueueing::class,
         'queue push',
-        MessageConsumed::class,
+        MessageQueued::class,
     ]);
     expect($observed[0]->message)->toBe($message);
     expect($observed[0]->message->transport)->toBe($transport);
@@ -259,13 +259,13 @@ test('reports a queue push failure without allowing its observer to replace it',
         ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
     $message = Message::make('order.created', []);
 
-    Event::listen(MessageConsuming::class, static function (MessageConsuming $event) use (&$events): void {
+    Event::listen(MessageQueueing::class, static function (MessageQueueing $event) use (&$events): void {
         $events[] = $event;
     });
-    Event::listen(MessageConsumed::class, static function (MessageConsumed $event) use (&$events): void {
+    Event::listen(MessageQueued::class, static function (MessageQueued $event) use (&$events): void {
         $events[] = $event;
     });
-    Event::listen(MessageConsumptionFailed::class, static function (MessageConsumptionFailed $event) use (&$events): never {
+    Event::listen(MessageQueueingFailed::class, static function (MessageQueueingFailed $event) use (&$events): never {
         $events[] = $event;
 
         throw new RuntimeException('Failure observer failed.');
@@ -283,8 +283,8 @@ test('reports a queue push failure without allowing its observer to replace it',
     // --- Assert ---
     expect($caught)->toBe($failure);
     expect(array_map(static fn (object $event): string => $event::class, $events))->toBe([
-        MessageConsuming::class,
-        MessageConsumptionFailed::class,
+        MessageQueueing::class,
+        MessageQueueingFailed::class,
     ]);
     expect($events[1]->exception)->toBe($failure);
 });
@@ -300,7 +300,7 @@ test('reports a job preparation failure before pushing to Laravel Queue', functi
         ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
     $message = Message::make('order.created', []);
 
-    foreach ([MessageConsuming::class, MessageConsumed::class, MessageConsumptionFailed::class] as $eventClass) {
+    foreach ([MessageQueueing::class, MessageQueued::class, MessageQueueingFailed::class] as $eventClass) {
         Event::listen($eventClass, static function (object $event) use (&$events): void {
             $events[] = $event;
         });
@@ -319,14 +319,14 @@ test('reports a job preparation failure before pushing to Laravel Queue', functi
     expect($caught)->toBeInstanceOf(RuntimeException::class);
     expect($caught?->getMessage())->toBe('Handler queue policy failed.');
     expect(array_map(static fn (object $event): string => $event::class, $events))->toBe([
-        MessageConsuming::class,
-        MessageConsumptionFailed::class,
+        MessageQueueing::class,
+        MessageQueueingFailed::class,
     ]);
     expect($events[1]->message)->toBe($message);
     expect($events[1]->exception)->toBe($caught);
 });
 
-test('emits no consumption lifecycle for a recently completed handoff', function (): void {
+test('emits no queueing lifecycle for a recently completed handoff', function (): void {
     // --- Arrange ---
     $events = [];
     $queue = Mockery::mock(Queue::class);
@@ -336,7 +336,7 @@ test('emits no consumption lifecycle for a recently completed handoff', function
     $message = Message::make('order.created', []);
     $handoff = app(QueueHandoff::class);
 
-    foreach ([MessageConsuming::class, MessageConsumed::class, MessageConsumptionFailed::class] as $eventClass) {
+    foreach ([MessageQueueing::class, MessageQueued::class, MessageQueueingFailed::class] as $eventClass) {
         Event::listen($eventClass, static function (object $event) use (&$events): void {
             $events[] = $event;
         });
@@ -385,7 +385,7 @@ test('reports completion bookkeeping failure without reclassifying or aborting a
         ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
     $message = Message::make('order.created', []);
 
-    foreach ([MessageConsuming::class, MessageConsumed::class, MessageConsumptionFailed::class] as $eventClass) {
+    foreach ([MessageQueueing::class, MessageQueued::class, MessageQueueingFailed::class] as $eventClass) {
         Event::listen($eventClass, static function (object $event) use (&$events): void {
             $events[] = $event;
         });
@@ -398,8 +398,8 @@ test('reports completion bookkeeping failure without reclassifying or aborting a
     expect($reported)->toHaveCount(1);
     expect($reported[0])->toBeInstanceOf(ConsumerException::class);
     expect(array_map(static fn (object $event): string => $event::class, $events))->toBe([
-        MessageConsuming::class,
-        MessageConsumed::class,
+        MessageQueueing::class,
+        MessageQueued::class,
     ]);
 });
 
@@ -453,7 +453,7 @@ test('reports a store exception during completion retention and isolates reporte
         ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
     $message = Message::make('order.created', []);
 
-    foreach ([MessageConsuming::class, MessageConsumed::class, MessageConsumptionFailed::class] as $eventClass) {
+    foreach ([MessageQueueing::class, MessageQueued::class, MessageQueueingFailed::class] as $eventClass) {
         Event::listen($eventClass, static function (object $event) use (&$events): void {
             $events[] = $event;
         });
@@ -467,8 +467,8 @@ test('reports a store exception during completion retention and isolates reporte
     expect($reported[0])->toBeInstanceOf(ConsumerException::class);
     expect($reported[0]->getPrevious())->toBe($storeFailure);
     expect(array_map(static fn (object $event): string => $event::class, $events))->toBe([
-        MessageConsuming::class,
-        MessageConsumed::class,
+        MessageQueueing::class,
+        MessageQueued::class,
     ]);
 });
 
@@ -711,7 +711,7 @@ test('suppresses a redelivery when a completed handoff leaves its attempt lock b
     $handoff->push($subscription, $message, $queue);
     Cache::lock(queueHandoffKey($message, $subscription->name()).':attempt', 60)->get();
 
-    foreach ([MessageConsuming::class, MessageConsumed::class, MessageConsumptionFailed::class] as $eventClass) {
+    foreach ([MessageQueueing::class, MessageQueued::class, MessageQueueingFailed::class] as $eventClass) {
         Event::listen($eventClass, static function (object $event) use (&$events): void {
             $events[] = $event;
         });
@@ -777,7 +777,7 @@ test('completes a handoff when releasing the attempt lock throws', function (): 
     $queue = app(QueueFactory::class)->connection('database');
     $handoff = app(QueueHandoff::class);
 
-    foreach ([MessageConsuming::class, MessageConsumed::class, MessageConsumptionFailed::class] as $eventClass) {
+    foreach ([MessageQueueing::class, MessageQueued::class, MessageQueueingFailed::class] as $eventClass) {
         Event::listen($eventClass, static function (object $event) use (&$events): void {
             $events[] = $event;
         });
@@ -790,8 +790,8 @@ test('completes a handoff when releasing the attempt lock throws', function (): 
     // --- Assert ---
     expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
     expect(array_map(static fn (object $event): string => $event::class, $events))->toBe([
-        MessageConsuming::class,
-        MessageConsumed::class,
+        MessageQueueing::class,
+        MessageQueued::class,
     ]);
 });
 
@@ -989,7 +989,7 @@ test('accepts an already active completion lock owned by spoolrail when retainin
     expect(DB::connection('testing')->table('jobs')->count())->toBe(1);
 });
 
-test('retains the completion lock before dispatching MessageConsumed', function (): void {
+test('retains the completion lock before dispatching MessageQueued', function (): void {
     // --- Arrange ---
     $subscription = (new SubscriptionRegistry)
         ->subscribe('orders', 'warehouse-order-processing', RecordingMessageHandler::class);
@@ -998,7 +998,7 @@ test('retains the completion lock before dispatching MessageConsumed', function 
     $completionKey = queueHandoffKey($message, $subscription->name()).':completed';
     $completionOwnedDuringEvent = null;
 
-    Event::listen(MessageConsumed::class, static function () use ($completionKey, &$completionOwnedDuringEvent): void {
+    Event::listen(MessageQueued::class, static function () use ($completionKey, &$completionOwnedDuringEvent): void {
         $completionOwnedDuringEvent = Cache::lock($completionKey, 60, 'spoolrail:completed')->isOwnedByCurrentProcess();
     });
 
