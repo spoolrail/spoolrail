@@ -17,7 +17,7 @@ test('encodes the exact wire envelope', function (): void {
         ],
         'metadata' => ['gift_message' => null],
         'paid' => false,
-    ])->withPublishedAt(CarbonImmutable::parse('2026-07-15 14:23:08.417000 UTC'));
+    ])->withPublishedAt(CarbonImmutable::parse('2026-07-15 14:23:08.417123 UTC'));
     $message = $message->withTransport(new TransportContext(
         driver: 'array',
         connectionName: 'array',
@@ -36,7 +36,7 @@ test('encodes the exact wire envelope', function (): void {
             'metadata' => ['gift_message' => null],
             'paid' => false,
         ],
-        'published_at' => '2026-07-15T14:23:08.417Z',
+        'published_at' => '2026-07-15T14:23:08.417123Z',
     ], JSON_THROW_ON_ERROR);
 
     // --- Act ---
@@ -68,7 +68,7 @@ test('decodes only supported fields from a wire envelope', function (): void {
             ],
             'paid' => true,
         ],
-        'published_at' => '2026-07-15T14:23:08.417Z',
+        'published_at' => '2026-07-15T14:23:08.417123Z',
         'future_field' => ['ignored' => true],
     ], JSON_THROW_ON_ERROR);
 
@@ -85,7 +85,7 @@ test('decodes only supported fields from a wire envelope', function (): void {
         'paid' => true,
     ]);
     expect($message->publishedAt?->timezoneName)->toBe('UTC');
-    expect($message->publishedAt?->format('Y-m-d\TH:i:s.v\Z'))->toBe('2026-07-15T14:23:08.417Z');
+    expect($message->publishedAt?->format('Y-m-d\TH:i:s.u\Z'))->toBe('2026-07-15T14:23:08.417123Z');
     expect($message->transport)->toBeNull();
 });
 
@@ -157,7 +157,7 @@ test('rejects payloads that are not arrays', function (): void {
         );
 });
 
-test('normalizes explicitly zoned publication timestamps without losing precision', function (string $timestamp, string $utc): void {
+test('normalizes explicitly zoned publication timestamps to UTC microseconds', function (string $timestamp, string $utc): void {
     // --- Arrange ---
     $json = createMessageEnvelopeJson(['published_at' => $timestamp]);
 
@@ -170,6 +170,9 @@ test('normalizes explicitly zoned publication timestamps without losing precisio
     'whole seconds' => ['2026-07-15T14:23:08Z', '2026-07-15T14:23:08.000000+00:00'],
     'short fraction' => ['2026-07-15T14:23:08.4Z', '2026-07-15T14:23:08.400000+00:00'],
     'microseconds' => ['2026-07-15T14:23:08.417123Z', '2026-07-15T14:23:08.417123+00:00'],
+    'seven fractional digits' => ['2026-07-15T14:23:08.4171234Z', '2026-07-15T14:23:08.417123+00:00'],
+    'nanoseconds without rounding' => ['2026-07-15T23:59:59.999999999Z', '2026-07-15T23:59:59.999999+00:00'],
+    'nanoseconds with offset' => ['2026-07-15T17:23:08.417123999+03:00', '2026-07-15T14:23:08.417123+00:00'],
     'negative offset' => ['2026-07-15T09:23:08-05:00', '2026-07-15T14:23:08.000000+00:00'],
     'fractional-hour offset' => ['2026-07-15T19:53:08.417+05:30', '2026-07-15T14:23:08.417000+00:00'],
 ]);
@@ -185,7 +188,8 @@ test('rejects invalid publication timestamps', function (string $timestamp): voi
     'overflowing offset minutes' => '2026-07-15T14:23:08+03:60',
     'overflowing offset hours' => '2026-07-15T14:23:08+24:00',
     'null byte' => "2026-07-15T14:23:08\0Z",
-    'excess precision' => '2026-07-15T14:23:08.4171234Z',
+    'empty fraction' => '2026-07-15T14:23:08.Z',
+    'non-digit fraction' => '2026-07-15T14:23:08.417123aZ',
 ]);
 
 /**

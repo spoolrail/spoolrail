@@ -13,7 +13,7 @@ use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 
 class MessageEnvelope
 {
-    private const string TIMESTAMP_FORMAT = 'Y-m-d\TH:i:s.v\Z';
+    private const string TIMESTAMP_FORMAT = 'Y-m-d\TH:i:s.u\Z';
 
     public function encode(Message $message): string
     {
@@ -128,17 +128,18 @@ class MessageEnvelope
             throw InvalidMessageException::invalidTimestamp();
         }
 
+        // PHP's u format rejects more than 6 fractional digits, so truncate finer precision (e.g. nanoseconds) first.
+        $timestamp = preg_replace('/(\.\d{6})\d+/', '$1', $timestamp, 1) ?? $timestamp;
+
         /*
          * Publish one canonical format, but accept equivalent representations on receipt
          * so future timestamp format changes need not require consumers to be deployed first.
          */
         $formats = [
+            self::TIMESTAMP_FORMAT, // 2026-07-15T14:23:08.417123Z
             'Y-m-d\TH:i:s\Z', // 2026-07-15T14:23:08Z
-            self::TIMESTAMP_FORMAT, // 2026-07-15T14:23:08.417Z
-            'Y-m-d\TH:i:s.u\Z', // 2026-07-15T14:23:08.417123Z
-            'Y-m-d\TH:i:sP', // 2026-07-15T17:23:08+03:00
-            'Y-m-d\TH:i:s.vP', // 2026-07-15T17:23:08.417+03:00
             'Y-m-d\TH:i:s.uP', // 2026-07-15T17:23:08.417123+03:00
+            'Y-m-d\TH:i:sP', // 2026-07-15T17:23:08+03:00
         ];
 
         foreach ($formats as $format) {

@@ -46,7 +46,7 @@ test('stages a normalized publication without resolving the broker driver', func
 
     expect($published->id)->toBe($message->id);
     expect($published->publishedAt?->format('Y-m-d H:i:s.u e'))
-        ->toBe('2026-08-06 10:11:12.345000 UTC');
+        ->toBe('2026-08-06 10:11:12.345999 UTC');
     expect($message->publishedAt)->toBeNull();
     expect($row->connection)->toBe('events');
     expect($row->topic)->toBe('orders');
@@ -55,7 +55,7 @@ test('stages a normalized publication without resolving the broker driver', func
         'id' => $published->id,
         'type' => 'order.created',
         'payload' => ['order_id' => 42],
-        'published_at' => '2026-08-06T10:11:12.345Z',
+        'published_at' => '2026-08-06T10:11:12.345999Z',
     ]);
     expect($storedHeaders)->toBe(['correlation-id' => 'order-42']);
     expect($publication->message)->toBe($storedMessage);

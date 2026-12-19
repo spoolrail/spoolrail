@@ -31,7 +31,7 @@ test('records logical publications before outbox handling', function (): void {
     // --- Assert ---
     expect($published)->not->toBe($message)
         ->and($published->publishedAt?->format('Y-m-d H:i:s.u e'))
-        ->toBe('2026-08-21 12:34:56.789000 UTC');
+        ->toBe('2026-08-21 12:34:56.789999 UTC');
     Spoolrail::assertPublished(
         'orders',
         'order.created',
