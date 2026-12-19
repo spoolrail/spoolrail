@@ -283,6 +283,66 @@ test('keeps JSON array deliveries retryable with an object error unless discarde
     expect(RecordingMessageHandler::$messages[0]->payload['reference'])->toBe('warehouse-tail');
 });
 
+test('keeps non-object payload deliveries retryable unless discarded by policy', function (): void {
+    // --- Arrange ---
+    Log::spy();
+    $body = '{"id":"01890a5d-ac96-774b-bcd0-48f622f3e798","type":"order.created","payload":[],"published_at":"2026-07-15T14:23:08.417Z"}';
+    $driver = new RuntimeDriver;
+    $driver->batches = [
+        'warehouse-orders' => [[
+            new Delivery($body, 'warehouse-array-payload', transportMessageId: 'array-payload-1'),
+            runtimeDelivery('warehouse-tail'),
+        ]],
+        'billing-orders' => [[
+            new Delivery($body, 'billing-array-payload'),
+            runtimeDelivery('billing-tail'),
+        ]],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    $decisions = [];
+    Spoolrail::discardInvalidMessagesWhen(static function (array $envelope, TransportContext $transport) use (&$decisions): bool {
+        $decisions[] = [$envelope, $transport->subscription];
+
+        return $transport->subscription === 'warehouse-orders';
+    });
+
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(JobProcessed::class, $consumer->stop(...));
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders']);
+
+    // --- Assert ---
+    Log::shouldNotHaveReceived('error');
+    expect($driver->acknowledged)->toBe(['warehouse-array-payload', 'warehouse-tail']);
+    expect($driver->released)->toBe(['billing-array-payload', 'billing-tail']);
+    expect($decisions)->toBe([
+        [[
+            'id' => '01890a5d-ac96-774b-bcd0-48f622f3e798',
+            'type' => 'order.created',
+            'payload' => [],
+            'published_at' => '2026-07-15T14:23:08.417Z',
+        ], 'warehouse-orders'],
+        [[
+            'id' => '01890a5d-ac96-774b-bcd0-48f622f3e798',
+            'type' => 'order.created',
+            'payload' => [],
+            'published_at' => '2026-07-15T14:23:08.417Z',
+        ], 'billing-orders'],
+    ]);
+    expect($this->consumerFailures)->toHaveCount(1);
+    expect($this->consumerFailures[0]->getPrevious())
+        ->toBeInstanceOf(InvalidMessageException::class)
+        ->and($this->consumerFailures[0]->getPrevious()?->getMessage())
+        ->toBe('The message envelope must contain a JSON object payload.');
+    expect(RecordingMessageHandler::$messages)->toHaveCount(1);
+    expect(RecordingMessageHandler::$messages[0]->payload['reference'])->toBe('warehouse-tail');
+});
+
 test('reports automatic discards independently for each subscription', function (): void {
     // --- Arrange ---
     $driver = new RuntimeDriver;

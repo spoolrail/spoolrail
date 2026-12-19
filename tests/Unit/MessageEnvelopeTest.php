@@ -15,6 +15,7 @@ test('encodes the exact wire envelope', function (): void {
         'items' => [
             ['sku' => 'ABC', 'quantity' => 2],
         ],
+        'tags' => [],
         'metadata' => ['gift_message' => null],
         'paid' => false,
     ])->withPublishedAt(CarbonImmutable::parse('2026-07-15 14:23:08.417123 UTC'));
@@ -33,6 +34,7 @@ test('encodes the exact wire envelope', function (): void {
             'items' => [
                 ['sku' => 'ABC', 'quantity' => 2],
             ],
+            'tags' => [],
             'metadata' => ['gift_message' => null],
             'paid' => false,
         ],
@@ -44,6 +46,37 @@ test('encodes the exact wire envelope', function (): void {
 
     // --- Assert ---
     expect($json)->toBe($expected);
+});
+
+test('encodes an empty payload as a JSON object and decodes it back to an empty array', function (): void {
+    // --- Arrange ---
+    $envelope = new MessageEnvelope;
+    $message = Message::make('order.created', [])
+        ->withPublishedAt(CarbonImmutable::parse('2026-07-15 14:23:08.417123 UTC'));
+
+    // --- Act ---
+    $json = $envelope->encode($message);
+    $decoded = $envelope->decode($json);
+
+    // --- Assert ---
+    expect($json)->toBe(
+        '{"id":"'.$message->id.'","type":"order.created","payload":{},"published_at":"2026-07-15T14:23:08.417123Z"}',
+    );
+    expect($decoded->payload)->toBe([]);
+});
+
+test('preserves numeric-key JSON object payloads when decoded and re-encoded', function (): void {
+    // --- Arrange ---
+    $envelope = new MessageEnvelope;
+    $json = '{"id":"01890a5d-ac96-774b-bcd0-48f622f3e798","type":"order.created","payload":{"0":"first"},"published_at":"2026-07-15T14:23:08.417123Z"}';
+
+    // --- Act ---
+    $decoded = $envelope->decode($json);
+    $reencoded = $envelope->encode($decoded);
+
+    // --- Assert ---
+    expect($decoded->payload)->toBe([0 => 'first']);
+    expect($reencoded)->toBe($json);
 });
 
 test('wraps JSON encoding failures into InvalidMessageException', function (): void {
@@ -146,16 +179,21 @@ test('rejects invalid message types', function (mixed $type): void {
     'over 255 UTF-8 bytes' => str_repeat('é', 128),
 ]);
 
-test('rejects payloads that are not arrays', function (): void {
+test('rejects payloads that are not JSON objects', function (mixed $payload): void {
     $envelope = new MessageEnvelope;
-    $json = createMessageEnvelopeJson(['payload' => 'not-an-array']);
+    $json = createMessageEnvelopeJson(['payload' => $payload]);
 
     expect(fn (): Message => $envelope->decode($json))
         ->toThrow(
             InvalidMessageException::class,
-            'The message envelope must contain an array payload.',
+            'The message envelope must contain a JSON object payload.',
         );
-});
+})->with([
+    'empty array' => [[]],
+    'list' => [['first', 'second']],
+    'string' => ['not-an-object'],
+    'null' => [null],
+]);
 
 test('normalizes explicitly zoned publication timestamps to UTC microseconds', function (string $timestamp, string $utc): void {
     // --- Arrange ---

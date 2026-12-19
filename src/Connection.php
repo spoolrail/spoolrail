@@ -95,6 +95,7 @@ class Connection
         ?Closure $shouldContinue = null,
     ): void {
         $message = $this->envelope->decode($body);
+        $body = $this->envelope->encode($message);
         $driver = $this->driver();
         $retries = $this->publisherRetrySetting('times', 2);
         $delayMilliseconds = $this->publisherRetrySetting('delay_milliseconds', 1000);
@@ -144,7 +145,7 @@ class Connection
             $publication = OutboxPublication::query()->create([
                 'connection' => $this->connectionName,
                 'topic' => $topic,
-                'message' => $this->envelope->toArray($message),
+                'message' => $body,
                 'headers' => $headers,
                 'ordering_key' => $orderingKey,
                 'last_error' => null,

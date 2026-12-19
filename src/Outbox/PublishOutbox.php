@@ -150,15 +150,11 @@ class PublishOutbox
         ?Closure $shouldContinue,
     ): bool {
         try {
-            if (! is_array($publication->message)) {
-                throw InvalidMessageException::mustBeObject();
-            }
-
             $headers = $this->storedHeaders($publication->headers);
 
             $this->connection($publication->connection)->publishStored(
                 $publication->topic,
-                json_encode($publication->message, JSON_THROW_ON_ERROR),
+                $publication->message,
                 $headers,
                 $publication->ordering_key,
                 fn (): bool => $this->canContinue($shouldContinue),
@@ -279,11 +275,13 @@ class PublishOutbox
 
     private function messageId(OutboxPublication $publication): ?string
     {
-        if (! is_array($publication->message)) {
+        $decoded = json_decode($publication->message, true);
+
+        if (! is_array($decoded)) {
             return null;
         }
 
-        $id = $publication->message['id'] ?? null;
+        $id = $decoded['id'] ?? null;
 
         return is_string($id) && $id !== '' ? $id : null;
     }

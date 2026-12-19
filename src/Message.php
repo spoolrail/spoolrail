@@ -32,6 +32,10 @@ readonly class Message
             throw InvalidMessageException::invalidType();
         }
 
+        if ($payload !== [] && array_is_list($payload)) {
+            throw InvalidMessageException::invalidPayload();
+        }
+
         return new self(
             id: Uuid::uuid7()->toString(),
             type: $type,
