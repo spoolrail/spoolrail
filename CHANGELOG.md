@@ -1,6 +1,35 @@
 # Changelog
 
-## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.9.0...HEAD)
+## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.10.0...HEAD)
+
+## [v0.10.0](https://github.com/spoolrail/spoolrail/compare/v0.9.0...v0.10.0) - 2026-12-20
+
+### Added
+
+- Support inline JSON and base64-encoded service-account credentials in `SPOOLRAIL_GOOGLE_CREDENTIALS` alongside file paths, validate service-account email and RSA private key format during setup, and classify pre-send authentication failures as not sent https://github.com/spoolrail/spoolrail/pull/56
+- **Breaking:** Coordinate concurrent `spoolrail:publish` runs with a self-renewing database lease in a new `outbox_locks` table, enforce a 10-second bounded shutdown timeout for outbox workers, and stop retrying publications on shutdown signals https://github.com/spoolrail/spoolrail/pull/57
+- Make outbox table names configurable via `spoolrail.outbox.table_names` (`publications` and `locks`) https://github.com/spoolrail/spoolrail/pull/63
+- Bind `spoolrail.consumer.processes` to the `SPOOLRAIL_CONSUMER_PROCESSES` environment variable
+
+### Changed
+
+- **Breaking:** Rename `MessageConsuming`, `MessageConsumed`, and `MessageConsumptionFailed` events to `MessageQueueing`, `MessageQueued`, and `MessageQueueingFailed` https://github.com/spoolrail/spoolrail/pull/72
+- **Breaking:** Require message payloads to be JSON objects, serializing empty PHP arrays as `{}` and rejecting non-empty list payloads in `Message::make()` and non-object top-level payloads on decode https://github.com/spoolrail/spoolrail/pull/71
+- **Breaking:** Settle native broker receipts directly in `Driver` and `CanBatchSettlement` after queue handoff instead of retaining message payloads and headers in memory https://github.com/spoolrail/spoolrail/pull/68
+- Move the host-scoped `spoolrail:terminate` signal from Laravel's default cache to a local file in `storage/framework`, eliminating per-second cache polling and the `cache.default` startup requirement https://github.com/spoolrail/spoolrail/pull/58
+- Default `spoolrail.outbox.database_connection` to `null` and let Laravel's migrator control the active `Schema` connection so `database.default`, `migrate --database`, and `migrate --pretend` work as expected https://github.com/spoolrail/spoolrail/pull/61
+- Run consumer startup preflight in a short-lived subprocess and resolve the rate limiter and in-process consumer lazily so unused SDKs and connections stay out of the long-lived supervisor process https://github.com/spoolrail/spoolrail/pull/67
+- Emit UTC microsecond timestamps for `published_at` in message envelopes and truncate incoming timestamps with more than 6 fractional digits to microseconds instead of rejecting them https://github.com/spoolrail/spoolrail/pull/70
+- Send `MessageSystemAttributeNames` instead of the deprecated `AttributeNames` parameter in AWS SQS receive requests
+
+### Fixed
+
+- Recycle idle RabbitMQ publisher connections at the heartbeat interval instead of twice the heartbeat interval and close open connections when a Laravel Octane worker stops https://github.com/spoolrail/spoolrail/pull/59
+- Initialize `SpoolrailManager` on Laravel Octane worker start so requests reuse broker connections and release connections immediately when a manager is discarded https://github.com/spoolrail/spoolrail/pull/60
+- Check the clock after outbox lease renewals and cap worker shutdown waits to the remaining lease time so workers cannot publish past lease expiry or takeover https://github.com/spoolrail/spoolrail/pull/62
+- Reject blank `--connection` values on `php artisan spoolrail` cleanly, keep JSON array deliveries retryable with an object-envelope error, and close `CanClose` drivers once when consumer execution unwinds on error https://github.com/spoolrail/spoolrail/pull/64
+- Point the `Spoolrail` facade at `SpoolrailManager::class` and subclass the manager and connection in `Spoolrail::fake()` so dependency-injected `SpoolrailManager` instances and manager methods work while faked https://github.com/spoolrail/spoolrail/pull/66
+- Close RabbitMQ sockets and channels on missed heartbeats and drain Guzzle's promise task queue when cancelling pending AWS and Google Pub/Sub consumer operations https://github.com/spoolrail/spoolrail/pull/69
 
 ## [v0.9.0](https://github.com/spoolrail/spoolrail/compare/v0.8.0...v0.9.0) - 2026-12-14
 
