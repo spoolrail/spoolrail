@@ -5,7 +5,7 @@ description: Use when implementing or testing brokered messaging with Spoolrail 
 
 # Spoolrail Messaging
 
-Verify APIs and behavior against the installed Spoolrail version rather than assuming them. Consult the [Spoolrail documentation](https://spoolrail.com) to configure and operate it.
+Verify APIs and behavior against the installed Spoolrail version rather than assuming them. Consult the [Spoolrail documentation](https://www.spoolrail.com) to configure and operate it.
 
 Publication mode carries delivery-guarantee semantics. Treat the application's configured mode as deliberate, not a default to change in passing.
 
