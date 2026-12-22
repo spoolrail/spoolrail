@@ -125,7 +125,7 @@ class TopologyException extends RuntimeException implements SpoolrailException
         $matchingSetting = var_export($actual, true);
 
         return new self(
-            "RabbitMQ queue [$queueName] is incompatible: single active consumer is [$actualState] while this connection requires [$expectedState]. RabbitMQ cannot change this after creation. Set [single_active_consumer] to $matchingSetting to keep the queue, or drain and delete it before synchronizing.",
+            "RabbitMQ queue [$queueName] is incompatible: single active consumer is [$actualState] while this connection requires [$expectedState]. RabbitMQ cannot change this after creation. Set [single_active_consumer] to $matchingSetting to keep the queue, or pause publishers while you drain, delete, and synchronize it.",
         );
     }
 
@@ -248,9 +248,10 @@ class TopologyException extends RuntimeException implements SpoolrailException
     ): self {
         $actualState = $actual ? 'enabled' : 'disabled';
         $expectedState = $expected ? 'enabled' : 'disabled';
+        $matchingSetting = var_export($actual, true);
 
         return new self(
-            "Google Pub/Sub subscription [$subscription] is incompatible with Spoolrail: message ordering is [$actualState] while this connection requires [$expectedState]; message ordering cannot be changed after creation; use a replacement subscription name, synchronize it, and drain the existing subscription before deleting it.",
+            "Google Pub/Sub subscription [$subscription] is incompatible with Spoolrail: message ordering is [$actualState] while this connection requires [$expectedState]. Google Pub/Sub cannot change this after creation. Set [message_ordering] to $matchingSetting to keep the subscription, or pause publishers while you drain, delete, and synchronize it.",
         );
     }
 }

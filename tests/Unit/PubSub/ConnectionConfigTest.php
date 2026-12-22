@@ -588,13 +588,13 @@ test('rejects service-account credentials with an invalid client email', functio
 
 test('rejects service-account credentials with an invalid private key and clears OpenSSL errors', function (mixed $privateKey): void {
     // --- Arrange ---
-    while (openssl_error_string() !== false) {
-    }
-
     $credential = [
         ...validPubSubServiceAccountCredential(),
         'private_key' => $privateKey,
     ];
+
+    while (openssl_error_string() !== false) {
+    }
 
     // --- Act & Assert ---
     expect(fn (): ConnectionConfig => new ConnectionConfig('pubsub', [
