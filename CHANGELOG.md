@@ -2,17 +2,6 @@
 
 ## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.10.0...HEAD)
 
-### Changed
-
-- **Breaking:** Limit each publication attempt to 10 seconds instead of 60 with a new `publish_timeout` connection setting for RabbitMQ, AWS SNS/SQS, and Google Pub/Sub, replacing `publisher_confirm_timeout` on RabbitMQ https://github.com/spoolrail/spoolrail/pull/78
-- **Breaking:** Dispatch `MessageStaged` after the surrounding database transaction commits, and not at all when it rolls back https://github.com/spoolrail/spoolrail/pull/79
-
-### Fixed
-
-- **Breaking:** Preserve RabbitMQ message order when several `php artisan spoolrail` commands consume the same connection by creating subscription queues with `x-single-active-consumer`, controlled by a new `single_active_consumer` connection setting that defaults to `true` https://github.com/spoolrail/spoolrail/pull/74
-- Recommend keeping the setting or recreating the subscription when `spoolrail:ensure-topology` reports a Google Pub/Sub `message_ordering` mismatch, instead of running a replacement subscription alongside it https://github.com/spoolrail/spoolrail/pull/75
-- Report unusable results from the `Spoolrail::transformHeadersUsing()` callback to Laravel's exception handler instead of silently publishing without its headers, and name the offending key in invalid header key errors https://github.com/spoolrail/spoolrail/pull/77
-
 ## [v0.10.0](https://github.com/spoolrail/spoolrail/compare/v0.9.0...v0.10.0) - 2026-12-20
 
 ### Added
