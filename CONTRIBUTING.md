@@ -74,7 +74,7 @@ composer update -W \
     pestphp/pest-plugin-laravel:^4.0
 ```
 
-The Pest 5 upgrade is deferred until after Laravel 12 support is dropped due to [pestphp/pest#1772](https://github.com/pestphp/pest/pull/1772).
+Pest 5 [does not support Laravel 12](https://github.com/pestphp/pest/pull/1772). Keep tests compatible with both Pest versions until Laravel 12 support is dropped.
 
 ## Claude Setup (Optional)
 
