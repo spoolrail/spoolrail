@@ -3,9 +3,9 @@
 declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
-use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Schema;
 use Spoolrail\Spoolrail\Connection;
 use Spoolrail\Spoolrail\Contracts\Driver;
@@ -227,52 +227,140 @@ test('replaces the transformer for an already resolved connection', function ():
     ]);
 });
 
-test('discards throwing non-array and non-portable transformer candidates as a whole', function (): void {
+test('reports a throwing transformer and publishes the original headers', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.outbox.enabled', false);
     config()->set('spoolrail.connections.events', ['driver' => 'recording']);
 
-    $publishedHeaders = [];
+    $failure = new RuntimeException('Transformer failed.');
+    $exceptions = Exceptions::fake();
     $driver = Mockery::mock(Driver::class);
     $driver->expects('publish')
-        ->times(3)
-        ->andReturnUsing(static function (string $topic, string $body, array $headers) use (&$publishedHeaders): void {
-            $publishedHeaders[] = $headers;
+        ->once()
+        ->with('orders', Mockery::type('string'), ['correlation-id' => 'order-42'], null);
+
+    Spoolrail::extend('recording', static fn (): Driver => $driver);
+    Spoolrail::transformHeadersUsing(static fn (array $headers): never => throw $failure);
+
+    // --- Act ---
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+        ['correlation-id' => 'order-42'],
+    );
+
+    // --- Assert ---
+    expect($exceptions->reported())->toBe([$failure]);
+});
+
+test('reports a non-array transformer result and publishes the original headers', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.enabled', false);
+    config()->set('spoolrail.connections.events', ['driver' => 'recording']);
+
+    $exceptions = Exceptions::fake();
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')
+        ->once()
+        ->with('orders', Mockery::type('string'), ['correlation-id' => 'order-42'], null);
+
+    Spoolrail::extend('recording', static fn (): Driver => $driver);
+    Spoolrail::transformHeadersUsing(static fn (array $headers): string => 'secret-tenant');
+
+    // --- Act ---
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+        ['correlation-id' => 'order-42'],
+    );
+
+    // --- Assert ---
+    expect($exceptions->reported())->toHaveCount(1);
+    expect($exceptions->reported()[0])->toBeInstanceOf(InvalidMessageException::class);
+    expect($exceptions->reported()[0]->getMessage())->toBe(
+        'Headers from the transformHeadersUsing() callback were not applied. The callback must return an array, but returned string.',
+    );
+});
+
+test('reports an invalid transformer header once across retries and publishes only the original headers', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.outbox.enabled', false);
+    config()->set('spoolrail.publisher_retries', ['times' => 1, 'delay_milliseconds' => 0]);
+    config()->set('spoolrail.connections.events', ['driver' => 'recording']);
+
+    $exceptions = Exceptions::fake();
+    $attemptedHeaders = [];
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')
+        ->twice()
+        ->andReturnUsing(static function (string $topic, string $body, array $headers) use (&$attemptedHeaders): void {
+            $attemptedHeaders[] = $headers;
+
+            if (count($attemptedHeaders) === 1) {
+                throw PublicationException::notSent(new RuntimeException('Broker unavailable.'));
+            }
         });
 
     Spoolrail::extend('recording', static fn (): Driver => $driver);
-    $connection = Spoolrail::connection('events');
-    $message = Message::make('order.created', ['order_id' => 42]);
-    $original = ['correlation-id' => 'order-42'];
+    Spoolrail::transformHeadersUsing(
+        static fn (array $headers): array => [...$headers, 'traceparent' => 'trace', 'tenant-id' => null],
+    );
 
     // --- Act ---
-    Spoolrail::transformHeadersUsing(
-        static fn (array $headers): never => throw new RuntimeException('Transformer failed.'),
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+        ['correlation-id' => 'order-42'],
     );
-    $connection->publish('orders', $message, $original);
-
-    Spoolrail::transformHeadersUsing(static fn (array $headers): string => 'invalid');
-    $connection->publish('orders', $message, $original);
-
-    Spoolrail::transformHeadersUsing(
-        static fn (array $headers): array => [...$headers, 'Invalid-Header' => 'value'],
-    );
-    $connection->publish('orders', $message, $original);
 
     // --- Assert ---
-    expect($publishedHeaders)->toBe([$original, $original, $original]);
+    expect($attemptedHeaders)->toBe([
+        ['correlation-id' => 'order-42'],
+        ['correlation-id' => 'order-42'],
+    ]);
+    expect($exceptions->reported())->toHaveCount(1);
+    expect($exceptions->reported()[0])->toBeInstanceOf(InvalidMessageException::class);
+    expect($exceptions->reported()[0]->getMessage())->toBe(
+        'Headers from the transformHeadersUsing() callback were not applied. Message header [tenant-id] must have a string value.',
+    );
 });
 
-test('discards a transformer candidate that makes the complete publication oversized without reporting', function (): void {
+test('reports an invalid transformer header once when an outbox publication is staged and later published', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.connections.events', ['driver' => 'recording']);
+
+    $exceptions = Exceptions::fake();
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')
+        ->once()
+        ->with('orders', Mockery::type('string'), ['correlation-id' => 'order-42'], null);
+
+    Spoolrail::extend('recording', static fn (): Driver => $driver);
+    Spoolrail::transformHeadersUsing(
+        static fn (array $headers): array => [...$headers, 'tenant-id' => null],
+    );
+
+    // --- Act ---
+    Spoolrail::connection('events')->publish(
+        'orders',
+        Message::make('order.created', ['order_id' => 42]),
+        ['correlation-id' => 'order-42'],
+    );
+    $exitCode = $this->artisan('spoolrail:publish')->run();
+
+    // --- Assert ---
+    expect($exitCode)->toBe(0);
+    expect($exceptions->reported())->toHaveCount(1);
+    expect($exceptions->reported()[0]->getMessage())->toContain('Message header [tenant-id]');
+});
+
+test('reports transformer headers that make the publication oversized and publishes the original headers', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.outbox.enabled', false);
     config()->set('spoolrail.connections.events', ['driver' => 'recording']);
     CarbonImmutable::setTestNow('2026-08-31 12:00:00.000000 UTC');
 
-    $handler = Mockery::mock(ExceptionHandler::class);
-    $handler->shouldNotReceive('report');
-    app()->instance(ExceptionHandler::class, $handler);
-
+    $exceptions = Exceptions::fake();
     $envelope = new MessageEnvelope;
     $originalHeaders = ['traceparent' => 'trace'];
     $empty = Message::make('order.created', ['body' => '']);
@@ -297,6 +385,13 @@ test('discards a transformer candidate that makes the complete publication overs
 
     // --- Act ---
     Spoolrail::connection('events')->publish('orders', $message, $originalHeaders);
+
+    // --- Assert ---
+    expect($exceptions->reported())->toHaveCount(1);
+    expect($exceptions->reported()[0])->toBeInstanceOf(InvalidMessageException::class);
+    expect($exceptions->reported()[0]->getMessage())->toBe(
+        'Headers from the transformHeadersUsing() callback were not applied. Serialized message publication is 262172 bytes; Spoolrail accepts at most 262144 bytes.',
+    );
 });
 
 test('dispatches MessagePublicationFailed with driver ConfigurationException or InvalidMessageException unchanged', function (Throwable $failure): void {
