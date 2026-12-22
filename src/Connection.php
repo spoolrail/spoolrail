@@ -64,11 +64,7 @@ class Connection
 
         $stampedMessage = $message->withPublishedAt(CarbonImmutable::now('UTC'));
         $body = $this->envelope->encode($stampedMessage);
-        $publicationBytes = $this->publicationBytes($body, $headers);
-
-        if ($publicationBytes > self::MAX_PUBLICATION_BYTES) {
-            throw new MessageTooLargeException($publicationBytes, self::MAX_PUBLICATION_BYTES);
-        }
+        $this->ensurePublicationFits($body, $headers);
 
         if ($this->outboxEnabled()) {
             $this->publishToOutbox($topic, $stampedMessage, $body, $headers, $orderingKey);
@@ -328,16 +324,17 @@ class Connection
         }
 
         if (! is_array($candidate)) {
+            $this->reportException(InvalidMessageException::transformedHeadersMustBeArray($candidate));
+
             return $headers;
         }
 
         try {
             $candidate = $this->validatedHeaders($candidate);
-        } catch (InvalidMessageException) {
-            return $headers;
-        }
+            $this->ensurePublicationFits($body, $candidate);
+        } catch (InvalidMessageException $exception) {
+            $this->reportException(InvalidMessageException::invalidTransformedHeaders($exception));
 
-        if ($this->publicationBytes($body, $candidate) > self::MAX_PUBLICATION_BYTES) {
             return $headers;
         }
 
@@ -425,7 +422,7 @@ class Connection
             ! is_string($key)
             || preg_match('/\A[a-z][a-z0-9]*(?:-[a-z0-9]+)*\z/', $key) !== 1
         ) {
-            throw InvalidMessageException::invalidHeaderKey();
+            throw InvalidMessageException::invalidHeaderKey($key);
         }
 
         if (strlen($key) > self::MAX_HEADER_KEY_BYTES) {
@@ -466,7 +463,7 @@ class Connection
     /**
      * @param  array<string, string>  $headers
      */
-    private function publicationBytes(string $body, array $headers): int
+    private function ensurePublicationFits(string $body, array $headers): void
     {
         $bytes = strlen($body);
 
@@ -474,7 +471,9 @@ class Connection
             $bytes += strlen($key) + strlen($value) + self::AWS_STRING_DATA_TYPE_BYTES;
         }
 
-        return $bytes;
+        if ($bytes > self::MAX_PUBLICATION_BYTES) {
+            throw new MessageTooLargeException($bytes, self::MAX_PUBLICATION_BYTES);
+        }
     }
 
     /**

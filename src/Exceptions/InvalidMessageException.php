@@ -31,10 +31,10 @@ class InvalidMessageException extends InvalidArgumentException implements Spoolr
         return new self("A message publication may contain at most $limit headers.");
     }
 
-    public static function invalidHeaderKey(): self
+    public static function invalidHeaderKey(int|string $key): self
     {
         return new self(
-            'Message header keys must begin with a lowercase letter and contain only lowercase letters, digits, and single hyphens between non-empty segments.',
+            "Message header key [$key] must begin with a lowercase letter and contain only lowercase letters, digits, and single hyphens between non-empty segments.",
         );
     }
 
@@ -56,6 +56,23 @@ class InvalidMessageException extends InvalidArgumentException implements Spoolr
     public static function headerValueTooLong(string $key, int $limit = 1_024): self
     {
         return new self("Message header [$key] exceeds the $limit-byte value limit.");
+    }
+
+    public static function transformedHeadersMustBeArray(mixed $result): self
+    {
+        $type = get_debug_type($result);
+
+        return new self(
+            "Headers from the transformHeadersUsing() callback were not applied. The callback must return an array, but returned $type.",
+        );
+    }
+
+    public static function invalidTransformedHeaders(self $previous): self
+    {
+        return new self(
+            "Headers from the transformHeadersUsing() callback were not applied. {$previous->getMessage()}",
+            previous: $previous,
+        );
     }
 
     public static function invalidOrderingKey(): self

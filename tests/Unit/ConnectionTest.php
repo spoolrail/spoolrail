@@ -626,7 +626,7 @@ test('rejects header keys outside the portable grammar before driver I/O', funct
         $headers,
     ))->toThrow(
         InvalidMessageException::class,
-        'Message header keys must begin with a lowercase letter',
+        'Message header key ['.array_key_first($headers).'] must begin with a lowercase letter',
     );
 })->with([
     'integer key' => [[0 => 'value']],
