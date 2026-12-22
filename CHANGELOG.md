@@ -5,6 +5,7 @@
 ### Changed
 
 - **Breaking:** Limit each publication attempt to 10 seconds instead of 60 with a new `publish_timeout` connection setting for RabbitMQ, AWS SNS/SQS, and Google Pub/Sub, replacing `publisher_confirm_timeout` on RabbitMQ https://github.com/spoolrail/spoolrail/pull/78
+- **Breaking:** Dispatch `MessageStaged` after the surrounding database transaction commits, and not at all when it rolls back https://github.com/spoolrail/spoolrail/pull/79
 
 ### Fixed
 

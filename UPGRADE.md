@@ -18,6 +18,12 @@ In a published `config/spoolrail.php`, rename `publisher_confirm_timeout` to `pu
 
 Each publication attempt now waits up to 10 seconds for the broker instead of 60. To allow more time, set `publish_timeout` on the connection. On AWS, `request_timeout` no longer applies to publishing.
 
+#### `MessageStaged` fires after the transaction commits
+
+`MessageStaged` now fires once the surrounding database transaction commits, and not at all if it rolls back. If a listener saves data that must be part of that transaction, listen to `MessageStaging` instead. It has no `outboxId`, so use `$event->message->id` to identify the message.
+
+**What to search for:** `MessageStaged` across `app/` and `tests/`.
+
 #### RabbitMQ queues use a single active consumer by default
 
 New RabbitMQ queues are declared with `x-single-active-consumer`, so messages stay in order when old and new consumers overlap during a rolling deploy. RabbitMQ cannot add this argument to an existing queue, so `spoolrail:ensure-topology` fails for queues created by earlier versions until you choose one of these options:

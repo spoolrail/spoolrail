@@ -490,6 +490,65 @@ test('observes staging and later publication while transforming headers only bef
     expect(DB::table('outbox_publications')->count())->toBe(0);
 });
 
+test('announces a staged message after its transaction commits', function (): void {
+    $timeline = [];
+    Event::listen(MessageStaged::class, static function () use (&$timeline): void {
+        $timeline[] = 'staged';
+    });
+
+    DB::transaction(static function () use (&$timeline): void {
+        Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 42]));
+        $timeline[] = 'transaction finished';
+    });
+
+    expect($timeline)->toBe(['transaction finished', 'staged']);
+});
+
+test('does not announce a staged message when its transaction rolls back', function (): void {
+    // --- Arrange ---
+    $announced = false;
+    Event::listen(MessageStaged::class, static function () use (&$announced): void {
+        $announced = true;
+    });
+
+    // --- Act ---
+    $caught = null;
+
+    try {
+        DB::transaction(static function (): never {
+            Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 42]));
+
+            throw new RuntimeException('Payment declined.');
+        });
+    } catch (RuntimeException $exception) {
+        $caught = $exception;
+    }
+
+    // --- Assert ---
+    expect($caught?->getMessage())->toBe('Payment declined.');
+    expect(DB::table('outbox_publications')->count())->toBe(0);
+    expect($announced)->toBeFalse();
+});
+
+test('keeps a failing staged observer out of the committed transaction', function (): void {
+    $observed = false;
+    Event::listen(MessageStaged::class, static function () use (&$observed): never {
+        $observed = true;
+
+        throw new RuntimeException('Observer failed.');
+    });
+
+    $result = DB::transaction(static function (): string {
+        Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 42]));
+
+        return 'order saved';
+    });
+
+    expect($observed)->toBeTrue();
+    expect($result)->toBe('order saved');
+    expect(DB::table('outbox_publications')->count())->toBe(1);
+});
+
 test('reports one staging failure without allowing its observer to replace it', function (): void {
     // --- Arrange ---
     $events = [];

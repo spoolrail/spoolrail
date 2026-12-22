@@ -159,14 +159,14 @@ class Connection
             throw $exception;
         }
 
-        $this->dispatch(new MessageStaged(
+        $publication->getConnection()->afterCommit(fn () => $this->dispatch(new MessageStaged(
             $this->connectionName,
             $topic,
             $message,
             $headers,
             $orderingKey,
             $publication->id,
-        ));
+        )));
     }
 
     /**
