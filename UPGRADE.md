@@ -6,7 +6,17 @@ When upgrading across multiple versions, apply every version section strictly ne
 
 ## Unreleased
 
+### Breaking API changes
+
+#### Renamed RabbitMQ `publisher_confirm_timeout`
+
+In a published `config/spoolrail.php`, rename `publisher_confirm_timeout` to `publish_timeout` on every RabbitMQ connection. The old key is ignored without an error.
+
 ### Behavioral changes and deployment notes
+
+#### Publication attempts time out after 10 seconds
+
+Each publication attempt now waits up to 10 seconds for the broker instead of 60. To allow more time, set `publish_timeout` on the connection. On AWS, `request_timeout` no longer applies to publishing.
 
 #### RabbitMQ queues use a single active consumer by default
 

@@ -16,7 +16,7 @@ test('interprets the complete RabbitMQ connection configuration', function (): v
         'vhost' => 'orders/production',
         'ca_file' => __FILE__,
         'connection_timeout' => '7',
-        'publisher_confirm_timeout' => '17',
+        'publish_timeout' => '17',
         'heartbeat' => '0',
         'prefetch' => '65535',
         'single_active_consumer' => false,
@@ -39,7 +39,7 @@ test('interprets the complete RabbitMQ connection configuration', function (): v
     expect($config->caFile())->toBe(__FILE__);
     expect($config->connectionTimeout())->toBe(7);
     expect($config->heartbeat())->toBe(0);
-    expect($config->publisherConfirmTimeout())->toBe(17);
+    expect($config->publishTimeout())->toBe(17);
     expect($config->prefetch())->toBe(65_535);
     expect($config->singleActiveConsumer())->toBeFalse();
     expect($managementConfig->url)->toBe('https://rabbit.internal:15671/api');
@@ -63,7 +63,7 @@ test('applies RabbitMQ local defaults and keeps management TLS trust independent
     expect($config->virtualHost())->toBe('/');
     expect($config->connectionTimeout())->toBe(3);
     expect($config->heartbeat())->toBe(60);
-    expect($config->publisherConfirmTimeout())->toBe(60);
+    expect($config->publishTimeout())->toBe(10);
     expect($config->prefetch())->toBe(10);
     expect($config->singleActiveConsumer())->toBeTrue();
     expect($managementConfig->url)->toBe('http://127.0.0.1:15672');
@@ -139,7 +139,7 @@ test('rejects invalid AMQP settings eagerly', function (array $config, string $s
     'negative heartbeat' => [['heartbeat' => -1], 'heartbeat'],
     'heartbeat above maximum' => [['heartbeat' => 65_536], 'heartbeat'],
     'zero connection timeout' => [['connection_timeout' => 0], 'connection_timeout'],
-    'zero confirm timeout' => [['publisher_confirm_timeout' => 0], 'publisher_confirm_timeout'],
+    'zero publish timeout' => [['publish_timeout' => 0], 'publish_timeout'],
     'non-string username' => [['username' => 42], 'username'],
     'non-string ca_file' => [['ca_file' => ['cert.pem']], 'ca_file'],
 ]);

@@ -96,7 +96,9 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     ): void {
         try {
             $publication = $this->publication($body, $headers, $orderingKey);
-            $result = $this->publisher->topic(ResourceName::topic($topic))->publish($publication);
+            $result = $this->publisher->topic(ResourceName::topic($topic))->publish($publication, [
+                'timeoutMillis' => $this->config->publishTimeout() * 1_000,
+            ]);
         } catch (ConfigurationException|InvalidMessageException $exception) {
             throw $exception;
         } catch (DomainException|InvalidArgumentException $exception) {

@@ -100,7 +100,10 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         }
 
         try {
-            $this->sns->publish($request);
+            $this->sns->publish([
+                ...$request,
+                '@http' => ['timeout' => $this->config->publishTimeout()],
+            ]);
         } catch (ConfigurationException|InvalidMessageException $exception) {
             throw $exception;
         } catch (CredentialsException|InvalidArgumentException $exception) {

@@ -60,7 +60,7 @@ return [
             'vhost' => env('RABBITMQ_VHOST', '/'),
             'ca_file' => null,
             'connection_timeout' => 3,
-            'publisher_confirm_timeout' => 60,
+            'publish_timeout' => 10,
             'heartbeat' => 60,
             'prefetch' => 10,
             'single_active_consumer' => true,
@@ -85,6 +85,7 @@ return [
             'visibility_timeout' => 30,
             'connection_timeout' => 3,
             'request_timeout' => 60,
+            'publish_timeout' => 10,
         ],
 
         'pubsub' => [
@@ -97,6 +98,7 @@ return [
             'receive_batch_size' => 10,
             'acknowledgment_deadline' => 30,
             'connection_timeout' => 3,
+            'publish_timeout' => 10,
         ],
 
     ],

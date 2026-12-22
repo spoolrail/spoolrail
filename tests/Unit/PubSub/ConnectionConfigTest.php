@@ -79,6 +79,14 @@ test('defaults the Pub/Sub acknowledgment deadline to thirty seconds', function 
     expect($config->acknowledgmentDeadline())->toBe(30);
 });
 
+test('defaults the Pub/Sub publish timeout to ten seconds', function (): void {
+    $config = new ConnectionConfig('pubsub', [
+        'project_id' => 'spoolrail-production',
+    ]);
+
+    expect($config->publishTimeout())->toBe(10);
+});
+
 test('accepts ten minutes as the Pub/Sub acknowledgment deadline', function (): void {
     $config = new ConnectionConfig('pubsub', [
         'project_id' => 'spoolrail-production',
@@ -522,11 +530,13 @@ test('accepts canonical base-10 integer strings for Pub/Sub numeric settings', f
         'receive_batch_size' => '25',
         'acknowledgment_deadline' => '45',
         'connection_timeout' => '7',
+        'publish_timeout' => '15',
     ]);
 
     expect($config->receiveBatchSize())->toBe(25);
     expect($config->acknowledgmentDeadline())->toBe(45);
     expect($config->connectionTimeout())->toBe(7);
+    expect($config->publishTimeout())->toBe(15);
 });
 
 test('preserves the underlying cause when parsing or loading explicit credentials fails', function (string $contents, string $message): void {
@@ -668,6 +678,7 @@ test('rejects invalid connection settings', function (array $changes, string $me
     'non-canonical connection timeout' => [['connection_timeout' => ' 3 '], 'must be a positive integer'],
     'boolean connection timeout' => [['connection_timeout' => true], 'must be a positive integer'],
     'zero connection timeout' => [['connection_timeout' => 0], 'must be a positive integer'],
+    'zero publish timeout' => [['publish_timeout' => 0], 'must be a positive integer'],
     'missing credential file' => [['credentials' => '/missing/spoolrail-pubsub.json'], 'must identify a readable JSON file, contain a JSON object, or use a base64: prefix'],
 ]);
 

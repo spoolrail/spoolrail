@@ -13,6 +13,8 @@ use Google\Rpc\Code;
 use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Handler\CurlMultiHandler;
 use GuzzleHttp\Handler\MockHandler as GuzzleMockHandler;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Promise\RejectedPromise;
 use GuzzleHttp\Psr7\Response;
 use Psr\Http\Message\RequestInterface;
@@ -24,6 +26,29 @@ use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\PubSub\ConnectionConfig;
 use Spoolrail\Spoolrail\PubSub\Receipt;
 use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
+
+test('limits each Pub/Sub publication to the publish timeout', function (): void {
+    // --- Arrange ---
+    $timeout = null;
+    $httpHandler = static function (RequestInterface $request, array $options) use (&$timeout): PromiseInterface {
+        $timeout = $options['timeout'] ?? null;
+
+        return Create::promiseFor(new Response(200, [], '{"messageIds":["message-1"]}'));
+    };
+    $publisher = new PubSubClient([
+        'projectId' => 'spoolrail',
+        'transport' => 'rest',
+        'credentials' => new InsecureCredentialsWrapper,
+        'transportConfig' => ['rest' => ['httpHandler' => $httpHandler]],
+    ]);
+    $driver = pubSubDriver($publisher, publishTimeout: 15);
+
+    // --- Act ---
+    $driver->publish('orders', pubSubMessageBody(), []);
+
+    // --- Assert ---
+    expect($timeout)->toEqual(15);
+});
 
 test('reports an explicit Pub/Sub refusal as rejected', function (): void {
     // --- Arrange ---
@@ -1081,12 +1106,14 @@ function pubSubDriver(
     ?PubSubClient $publisher = null,
     ?GuzzleMockHandler $subscriberHandler = null,
     int $receiveBatchSize = 10,
+    int $publishTimeout = 10,
 ): PubSubDriver {
     config()->set('spoolrail.prefix', 'warehouse');
 
     $config = new ConnectionConfig('pubsub', [
         'project_id' => 'spoolrail',
         'receive_batch_size' => $receiveBatchSize,
+        'publish_timeout' => $publishTimeout,
     ]);
     $handler = $subscriberHandler ?? new GuzzleMockHandler;
     $options = $config->subscriberClientOptions($handler);

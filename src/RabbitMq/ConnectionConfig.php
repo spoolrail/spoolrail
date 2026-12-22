@@ -32,7 +32,7 @@ readonly class ConnectionConfig
         $this->caFile();
         $this->connectionTimeout();
         $this->heartbeat();
-        $this->publisherConfirmTimeout();
+        $this->publishTimeout();
         $this->prefetch();
         $this->singleActiveConsumer();
     }
@@ -112,9 +112,9 @@ readonly class ConnectionConfig
         return $this->integerInRange('heartbeat', 60, 0, 65_535);
     }
 
-    public function publisherConfirmTimeout(): int
+    public function publishTimeout(): int
     {
-        return $this->positiveInteger('publisher_confirm_timeout', 60);
+        return $this->positiveInteger('publish_timeout', 10);
     }
 
     public function prefetch(): int
