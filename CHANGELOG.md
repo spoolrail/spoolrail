@@ -5,6 +5,7 @@
 ### Fixed
 
 - **Breaking:** Preserve RabbitMQ message order when several `php artisan spoolrail` commands consume the same connection by creating subscription queues with `x-single-active-consumer`, controlled by a new `single_active_consumer` connection setting that defaults to `true` https://github.com/spoolrail/spoolrail/pull/74
+- Recommend keeping the setting or recreating the subscription when `spoolrail:ensure-topology` reports a Google Pub/Sub `message_ordering` mismatch, instead of running a replacement subscription alongside it
 
 ## [v0.10.0](https://github.com/spoolrail/spoolrail/compare/v0.9.0...v0.10.0) - 2026-12-20
 

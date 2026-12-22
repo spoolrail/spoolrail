@@ -183,7 +183,7 @@ test('fails immutable ordering preflight before creating or updating resources',
     expect($output)
         ->toContain('Spoolrail topology preflight failed.')
         ->toContain('[pubsub]')
-        ->toContain('use a replacement subscription name');
+        ->toContain('Set [message_ordering] to false to keep the subscription');
     expect($this->pubSubSubscription('warehouse-orders')->info()['enableExactlyOnceDelivery'] ?? false)
         ->toBeFalse();
     expect($this->pubSubTopic('returns')->exists())->toBeFalse();
