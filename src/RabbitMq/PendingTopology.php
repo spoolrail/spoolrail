@@ -10,7 +10,7 @@ class PendingTopology implements TopologyPlan
 {
     /**
      * @param  list<string>  $exchanges
-     * @param  list<array{name: string, arguments: array<string, int|string>}>  $queues
+     * @param  list<array{name: string, arguments: array<string, bool|int>}>  $queues
      * @param  list<array{exchange: string, queue: string}>  $bindings
      */
     public function __construct(

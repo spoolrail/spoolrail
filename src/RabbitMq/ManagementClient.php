@@ -178,7 +178,7 @@ class ManagementClient
     }
 
     /**
-     * @param  array<string, int|string>  $arguments
+     * @param  array<string, bool|int>  $arguments
      */
     public function declareQueue(string $queue, array $arguments): void
     {

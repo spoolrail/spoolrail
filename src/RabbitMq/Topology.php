@@ -228,7 +228,7 @@ class Topology implements CanManageTopology
     /**
      * @param  list<array<string, mixed>>  $policies
      * @param  list<array<string, mixed>>  $operatorPolicies
-     * @return array<string, int|string>
+     * @return array<string, bool|int>
      */
     private function queueDeclarationArguments(
         string $queueName,
@@ -236,8 +236,12 @@ class Topology implements CanManageTopology
         array $policies,
         array $operatorPolicies,
     ): array {
+        $arguments = $this->config->singleActiveConsumer()
+            ? ['x-single-active-consumer' => true]
+            : [];
+
         if ($defaultQueueType === 'classic') {
-            return [];
+            return $arguments;
         }
 
         $finiteLimit = $this->firstFiniteDeliveryLimit([
@@ -249,7 +253,7 @@ class Topology implements CanManageTopology
             throw TopologyException::rabbitMqQuorumQueueHasFiniteDeliveryLimit($queueName, $finiteLimit);
         }
 
-        return ['x-delivery-limit' => -1];
+        return [...$arguments, 'x-delivery-limit' => -1];
     }
 
     /**
@@ -286,6 +290,8 @@ class Topology implements CanManageTopology
             throw TopologyException::incompatibleRabbitMqQueueType($queueName);
         }
 
+        $this->ensureSingleActiveConsumerMatches($queueName, $queue);
+
         if ($type === 'quorum') {
             $this->ensureDeliveryLimitIsUnlimited(
                 $queueName,
@@ -293,6 +299,20 @@ class Topology implements CanManageTopology
                 $policies,
                 $operatorPolicies,
             );
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $queue
+     */
+    private function ensureSingleActiveConsumerMatches(string $queueName, array $queue): void
+    {
+        $arguments = $queue['arguments'] ?? [];
+        $actual = is_array($arguments) && ($arguments['x-single-active-consumer'] ?? false) === true;
+        $expected = $this->config->singleActiveConsumer();
+
+        if ($actual !== $expected) {
+            throw TopologyException::rabbitMqSingleActiveConsumerMismatch($queueName, $actual, $expected);
         }
     }
 

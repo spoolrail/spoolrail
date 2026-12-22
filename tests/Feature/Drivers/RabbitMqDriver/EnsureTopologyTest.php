@@ -3,9 +3,11 @@
 declare(strict_types=1);
 
 use Illuminate\Console\Command;
+use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Support\Facades\Event;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Message;
-use Spoolrail\Spoolrail\MessageEnvelope;
+use Spoolrail\Spoolrail\Subscriptions\SubscriptionConsumer;
 use Spoolrail\Spoolrail\Tests\Concerns\InteractsWithRabbitMq;
 use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
 use Spoolrail\Spoolrail\Topology\OwnershipPrefix;
@@ -85,6 +87,8 @@ test('creates a missing subscription with a management user that is not an admin
 
 test('accepts repeated synchronization without replacing an existing quorum queue', function (): void {
     // --- Arrange ---
+    config()->set('queue.default', 'sync');
+    RecordingMessageHandler::reset();
     $this->defaultToQuorumQueues();
 
     $queueName = app(OwnershipPrefix::class)->current().'--warehouse';
@@ -100,13 +104,33 @@ test('accepts repeated synchronization without replacing an existing quorum queu
     );
     $secondSync = $this->artisan('spoolrail:ensure-topology')->run();
 
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(JobProcessed::class, $consumer->stop(...));
+    $consumer->consume(['warehouse']);
+
     // --- Assert ---
     $queue = $this->rabbitMqQueue($queueName);
-    $body = $this->drainRabbitMqDeliveries($queueName, 1)[0]['payload'];
 
     expect($firstSync)->toBe(0);
     expect($secondSync)->toBe(0);
     expect($queue)->toMatchArray(['type' => 'quorum']);
     expect(data_get($queue, 'arguments.x-delivery-limit'))->toBe(-1);
-    expect((new MessageEnvelope)->decode($body))->toEqual($published);
+    expect(data_get($queue, 'arguments.x-single-active-consumer'))->toBeTrue();
+    expect(RecordingMessageHandler::$messages)->toHaveCount(1);
+    expect(RecordingMessageHandler::$messages[0]->id)->toBe($published->id);
+});
+
+test('creates an ordinary RabbitMQ queue when the connection opts out of single active consumer', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.connections.rabbitmq.single_active_consumer', false);
+    $queueName = app(OwnershipPrefix::class)->current().'--warehouse';
+    Spoolrail::subscribe('orders', 'warehouse', RecordingMessageHandler::class)
+        ->onConnection('rabbitmq');
+
+    // --- Act ---
+    $exitCode = $this->artisan('spoolrail:ensure-topology')->run();
+
+    // --- Assert ---
+    expect($exitCode)->toBe(0);
+    expect($this->rabbitMqQueue($queueName)['arguments'])->not->toHaveKey('x-single-active-consumer');
 });
