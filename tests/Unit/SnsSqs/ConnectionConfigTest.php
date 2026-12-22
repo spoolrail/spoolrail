@@ -14,6 +14,7 @@ test('uses AWS connection defaults with provider-chain credentials', function ()
     expect($config->fifo())->toBeTrue();
     expect($config->connectionTimeout())->toBe(3);
     expect($config->requestTimeout())->toBe(60);
+    expect($config->publishTimeout())->toBe(10);
     expect($config->credentials())->toBeNull();
     expect($config->clientOptions())->not->toHaveKey('credentials');
 });
@@ -102,12 +103,14 @@ test('accepts canonical base-10 integer strings for AWS numeric settings', funct
         'visibility_timeout' => '45',
         'connection_timeout' => '4',
         'request_timeout' => '25',
+        'publish_timeout' => '15',
     ]);
 
     expect($config->receiveBatchSize())->toBe(5);
     expect($config->visibilityTimeout())->toBe(45);
     expect($config->connectionTimeout())->toBe(4);
     expect($config->requestTimeout())->toBe(25);
+    expect($config->publishTimeout())->toBe(15);
 });
 
 test('rejects partial static credentials', function (array $credentials): void {
@@ -136,6 +139,7 @@ test('rejects invalid connection settings', function (array $changes, string $me
     'account ID' => [['account_id' => '1234'], 'must be a 12-digit AWS account ID'],
     'connection timeout' => [['connection_timeout' => 0], 'must be a positive integer'],
     'request timeout' => [['request_timeout' => -1], 'must be a positive integer'],
+    'publish timeout' => [['publish_timeout' => 0], 'must be a positive integer'],
     'non-canonical receive batch size' => [['receive_batch_size' => '+1'], 'must be an integer from 1 through 10'],
     'boolean receive batch size' => [['receive_batch_size' => true], 'must be an integer from 1 through 10'],
     'receive batch size below minimum' => [['receive_batch_size' => 0], 'must be an integer from 1 through 10'],

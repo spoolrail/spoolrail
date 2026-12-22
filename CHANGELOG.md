@@ -2,6 +2,10 @@
 
 ## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.10.0...HEAD)
 
+### Changed
+
+- **Breaking:** Limit each publication attempt to 10 seconds instead of 60 with a new `publish_timeout` connection setting for RabbitMQ, AWS SNS/SQS, and Google Pub/Sub, replacing `publisher_confirm_timeout` on RabbitMQ https://github.com/spoolrail/spoolrail/pull/78
+
 ### Fixed
 
 - **Breaking:** Preserve RabbitMQ message order when several `php artisan spoolrail` commands consume the same connection by creating subscription queues with `x-single-active-consumer`, controlled by a new `single_active_consumer` connection setting that defaults to `true` https://github.com/spoolrail/spoolrail/pull/74

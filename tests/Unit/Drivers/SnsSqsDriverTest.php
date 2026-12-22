@@ -87,6 +87,42 @@ test('forwards a standard fair-queue group only when one is supplied', function 
     expect($withoutKey)->not->toHaveKeys(['MessageGroupId', 'MessageDeduplicationId']);
 });
 
+test('limits SNS publications to the publish timeout and leaves SQS receives on the request timeout', function (): void {
+    // --- Arrange ---
+    config()->set('spoolrail.prefix', 'warehouse');
+    $config = new ConnectionConfig('snssqs', [
+        'region' => 'us-east-1',
+        'account_id' => '123456789012',
+        'connection_timeout' => 4,
+        'request_timeout' => 40,
+        'publish_timeout' => 15,
+    ]);
+    $snsHandler = new MockHandler([new Result]);
+    $sqsHandler = new MockHandler([
+        new Result(['QueueUrl' => 'https://sqs.us-east-1.amazonaws.com/123456789012/warehouse--orders.fifo']),
+        new Result,
+    ]);
+    $driver = new SnsSqsDriver(
+        $config,
+        new SnsClient([...$config->singleAttemptClientOptions(), ...snsSqsClientOptions($snsHandler)]),
+        new SqsClient([...$config->singleAttemptClientOptions(), ...snsSqsClientOptions($sqsHandler)]),
+        Mockery::mock(CanManageTopology::class),
+        app(OwnershipPrefix::class),
+        new CurlMultiHandler(['select_timeout' => 0.001]),
+        1,
+    );
+
+    // --- Act ---
+    $driver->publish('orders', snsSqsMessageBody(), []);
+    $driver->receive('orders', static function (): void {}, static fn (Throwable $exception) => throw $exception);
+    $driver->waitForConsumerIo();
+
+    // --- Assert ---
+    expect($snsHandler->getLastCommand()['@http'])->toMatchArray(['connect_timeout' => 4, 'timeout' => 15]);
+    expect($sqsHandler->getLastCommand()->getName())->toBe('ReceiveMessage');
+    expect($sqsHandler->getLastCommand()['@http'])->toMatchArray(['connect_timeout' => 4, 'timeout' => 40]);
+});
+
 test('reports a credential resolution failure as not sent', function (): void {
     // --- Arrange ---
     $failure = new CredentialsException('No AWS credentials are available.');

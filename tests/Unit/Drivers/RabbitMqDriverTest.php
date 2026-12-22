@@ -53,7 +53,7 @@ test('publishes a persistent message and waits for its confirmation', function (
             && $exchange === 'orders');
     $channel->expects('wait_for_pending_acks')->once()->with(17);
 
-    $driver = rabbitMqDriver($connector, publisherConfirmTimeout: 17);
+    $driver = rabbitMqDriver($connector, publishTimeout: 17);
 
     $driver->publish('orders', $body, $headers, 'order:42');
     $driver->close();
@@ -76,7 +76,7 @@ test('reports an unknown publication outcome when confirmation times out without
     $channel->allows('basic_publish');
     $channel->expects('wait_for_pending_acks')->once()->with(9)->andThrow($failure);
 
-    $driver = rabbitMqDriver($connector, publisherConfirmTimeout: 9);
+    $driver = rabbitMqDriver($connector, publishTimeout: 9);
 
     // --- Act ---
     $caught = null;
@@ -273,7 +273,7 @@ test('refreshes an idle publisher connection once idle time reaches the heartbea
             ->once()
             ->withArgs(static fn (AMQPMessage $message, string $exchange): bool => $message->getBody() === $body
                 && $exchange === 'orders');
-        $channel->expects('wait_for_pending_acks')->once()->with(60);
+        $channel->expects('wait_for_pending_acks')->once()->with(10);
     }
 
     $driver = rabbitMqDriver($connector);
@@ -297,7 +297,7 @@ test('reuses a publisher connection while idle time stays below the heartbeat', 
     $channel->expects('confirm_select')->once();
     $channel->expects('set_nack_handler')->once();
     $channel->expects('basic_publish')->twice();
-    $channel->expects('wait_for_pending_acks')->twice()->with(60);
+    $channel->expects('wait_for_pending_acks')->twice()->with(10);
 
     $driver = rabbitMqDriver($connector);
     $driver->publish('orders', rabbitMqMessageBody('first'), []);
@@ -1165,12 +1165,12 @@ test('completes pending receives as empty on an idle wait without re-subscribing
 
 function rabbitMqDriver(
     Connector $connector,
-    int $publisherConfirmTimeout = 60,
+    int $publishTimeout = 10,
     int $prefetch = 10,
     int $idleWaitMilliseconds = 100,
 ): RabbitMqDriver {
     $config = [
-        'publisher_confirm_timeout' => $publisherConfirmTimeout,
+        'publish_timeout' => $publishTimeout,
         'prefetch' => $prefetch,
     ];
 

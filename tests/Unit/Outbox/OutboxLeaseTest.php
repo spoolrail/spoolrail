@@ -212,38 +212,13 @@ test('reports remaining lease time with sub-second precision and zero once expir
     expect($remainingAfterRelease)->toBe(0.0);
 });
 
-test('derives lease ttl from the longest configured broker publish timeout', function (): void {
-    // --- Arrange ---
-    config()->set('spoolrail.connections', [
-        'rabbitmq' => [
-            'driver' => 'rabbitmq',
-            'connection_timeout' => 5,
-            'publisher_confirm_timeout' => 150,
-        ],
-        'snssqs' => [
-            'driver' => 'snssqs',
-            'connection_timeout' => 3,
-            'request_timeout' => 60,
-        ],
-        'pubsub' => [
-            'driver' => 'pubsub',
-            'connection_timeout' => 3,
-        ],
-    ]);
+test('derives lease ttl from the longest configured broker publish timeout', function (string $driver): void {
+    config()->set("spoolrail.connections.$driver.connection_timeout", 5);
+    config()->set("spoolrail.connections.$driver.publish_timeout", 150);
 
-    // --- Act ---
-    $rabbitMqTtl = new OutboxLeaseStore(app('config'))->ttlSeconds();
+    expect(app(OutboxLeaseStore::class)->ttlSeconds())->toBe(215);
+})->with(['rabbitmq', 'snssqs', 'pubsub']);
 
-    config()->set('spoolrail.connections.snssqs.request_timeout', 200);
-    $awsTtl = new OutboxLeaseStore(app('config'))->ttlSeconds();
-
-    config()->set('spoolrail.connections', [
-        'array' => ['driver' => 'array'],
-    ]);
-    $defaultTtl = new OutboxLeaseStore(app('config'))->ttlSeconds();
-
-    // --- Assert ---
-    expect($rabbitMqTtl)->toBe(215);
-    expect($awsTtl)->toBe(263);
-    expect($defaultTtl)->toBe(120);
+test('keeps a two-minute lease with the default publish timeouts', function (): void {
+    expect(app(OutboxLeaseStore::class)->ttlSeconds())->toBe(120);
 });

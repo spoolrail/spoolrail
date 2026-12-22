@@ -44,6 +44,7 @@ readonly class ConnectionConfig
         $this->receiveBatchSize();
         $this->acknowledgmentDeadline();
         $this->connectionTimeout();
+        $this->publishTimeout();
         $this->credentials = $this->resolveCredentials();
     }
 
@@ -105,6 +106,11 @@ readonly class ConnectionConfig
     public function connectionTimeout(): int
     {
         return $this->positiveInteger('connection_timeout', 3);
+    }
+
+    public function publishTimeout(): int
+    {
+        return $this->positiveInteger('publish_timeout', 10);
     }
 
     /**

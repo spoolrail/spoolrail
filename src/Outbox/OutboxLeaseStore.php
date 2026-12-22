@@ -18,9 +18,11 @@ class OutboxLeaseStore
 
     private const int TTL_MARGIN_SECONDS = 60;
 
+    private const int MINIMUM_ATTEMPT_SECONDS = 60;
+
     private const int DEFAULT_CONNECTION_TIMEOUT_SECONDS = 3;
 
-    private const int DEFAULT_PUBLISH_TIMEOUT_SECONDS = 60;
+    private const int DEFAULT_PUBLISH_TIMEOUT_SECONDS = 10;
 
     public function __construct(
         private Repository $config,
@@ -44,7 +46,7 @@ class OutboxLeaseStore
 
     public function ttlSeconds(): int
     {
-        $maxSingleAttempt = self::DEFAULT_PUBLISH_TIMEOUT_SECONDS;
+        $maxSingleAttempt = self::MINIMUM_ATTEMPT_SECONDS;
         $connections = $this->config->get('spoolrail.connections');
 
         if (is_array($connections)) {
@@ -138,7 +140,7 @@ class OutboxLeaseStore
         $driver = $connectionConfig['driver'] ?? null;
 
         if (! in_array($driver, ['rabbitmq', 'snssqs', 'pubsub'], true)) {
-            return self::DEFAULT_PUBLISH_TIMEOUT_SECONDS;
+            return self::MINIMUM_ATTEMPT_SECONDS;
         }
 
         $connectionTimeout = $this->positiveInt(
@@ -147,11 +149,11 @@ class OutboxLeaseStore
             self::DEFAULT_CONNECTION_TIMEOUT_SECONDS,
         );
 
-        $publishTimeout = match ($driver) {
-            'rabbitmq' => $this->positiveInt($connectionConfig, 'publisher_confirm_timeout', self::DEFAULT_PUBLISH_TIMEOUT_SECONDS),
-            'snssqs' => $this->positiveInt($connectionConfig, 'request_timeout', self::DEFAULT_PUBLISH_TIMEOUT_SECONDS),
-            'pubsub' => self::DEFAULT_PUBLISH_TIMEOUT_SECONDS,
-        };
+        $publishTimeout = $this->positiveInt(
+            $connectionConfig,
+            'publish_timeout',
+            self::DEFAULT_PUBLISH_TIMEOUT_SECONDS,
+        );
 
         return $connectionTimeout + $publishTimeout;
     }

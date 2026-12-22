@@ -125,7 +125,7 @@ class RabbitMqDriver implements CanClose, CanManageTopology, CanWaitForConsumerI
     ): void {
         try {
             $channel->basic_publish($message, $topic);
-            $channel->wait_for_pending_acks($this->config->publisherConfirmTimeout());
+            $channel->wait_for_pending_acks($this->config->publishTimeout());
         } catch (PublicationException $exception) {
             $this->discardPublisherConnection();
 

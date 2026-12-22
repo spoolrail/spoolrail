@@ -25,6 +25,7 @@ readonly class ConnectionConfig
         $this->visibilityTimeout();
         $this->connectionTimeout();
         $this->requestTimeout();
+        $this->publishTimeout();
     }
 
     public function region(): string
@@ -83,6 +84,11 @@ readonly class ConnectionConfig
     public function requestTimeout(): int
     {
         return $this->positiveInteger('request_timeout', 60);
+    }
+
+    public function publishTimeout(): int
+    {
+        return $this->positiveInteger('publish_timeout', 10);
     }
 
     public function receiveBatchSize(): int
