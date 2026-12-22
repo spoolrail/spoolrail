@@ -13,9 +13,10 @@ use Spoolrail\Spoolrail\Tests\Fixtures\RecordingMessageHandler;
 
 /**
  * @param  array<string, array{mixed, int}>  $responses
+ * @param  array<string, mixed>  $config
  * @return array{Topology, Factory}
  */
-function rabbitMqTopology(array $responses = []): array
+function rabbitMqTopology(array $responses = [], array $config = []): array
 {
     $responses = array_replace([
         'GET overview' => [['rabbitmq_version' => '4.3.2'], 200],
@@ -34,7 +35,7 @@ function rabbitMqTopology(array $responses = []): array
         return $http->response($body, $status);
     });
 
-    $connectionConfig = new ConnectionConfig('events', []);
+    $connectionConfig = new ConnectionConfig('events', $config);
 
     return [
         new Topology(
@@ -72,7 +73,7 @@ function compatibleQuorumTopologyResponses(array $arguments = []): array
             'durable' => true,
             'exclusive' => false,
             'auto_delete' => false,
-            'arguments' => $arguments,
+            'arguments' => ['x-single-active-consumer' => true, ...$arguments],
         ], 200],
         'GET queues/%2F/application-a--warehouse/bindings' => [[
             [
@@ -117,7 +118,7 @@ test('accepts compatible existing topology when the virtual host defaults new qu
             'durable' => true,
             'exclusive' => false,
             'auto_delete' => false,
-            'arguments' => [],
+            'arguments' => ['x-single-active-consumer' => true],
         ], 200],
         'GET queues/%2F/application-a--warehouse/bindings' => [[
             [
@@ -237,7 +238,7 @@ test('rejects an existing transient queue', function (): void {
             'durable' => false,
             'exclusive' => false,
             'auto_delete' => false,
-            'arguments' => [],
+            'arguments' => ['x-single-active-consumer' => true],
         ], 200],
     ]);
 
@@ -262,7 +263,7 @@ test('rejects an existing queue with an unsupported type', function (): void {
             'durable' => true,
             'exclusive' => false,
             'auto_delete' => false,
-            'arguments' => [],
+            'arguments' => ['x-single-active-consumer' => true],
         ], 200],
     ]);
 
@@ -287,7 +288,7 @@ test('rejects a wrong or additional queue binding', function (array $bindings): 
             'durable' => true,
             'exclusive' => false,
             'auto_delete' => false,
-            'arguments' => [],
+            'arguments' => ['x-single-active-consumer' => true],
         ], 200],
         'GET queues/%2F/application-a--warehouse/bindings' => [$bindings, 200],
     ]);
@@ -356,8 +357,51 @@ test('accepts compatible existing classic and unlimited quorum queues', function
         static fn (Request $request): bool => $request->method() !== 'GET',
     );
 })->with([
-    'classic' => ['classic', []],
-    'quorum with a declaration limit' => ['quorum', ['x-delivery-limit' => -1]],
+    'classic' => ['classic', ['x-single-active-consumer' => true]],
+    'quorum with a declaration limit' => ['quorum', ['x-single-active-consumer' => true, 'x-delivery-limit' => -1]],
+]);
+
+test('keeps an existing queue without single active consumer when the connection opts out', function (): void {
+    // --- Arrange ---
+    $responses = compatibleQuorumTopologyResponses();
+    $responses['GET queues/%2F/application-a--warehouse'][0]['arguments'] = ['x-delivery-limit' => -1];
+    [$topology, $http] = rabbitMqTopology($responses, ['single_active_consumer' => false]);
+
+    // --- Act ---
+    $topology->planSync([rabbitMqSubscription()], 'application-a')->apply();
+
+    // --- Assert ---
+    $http->assertNotSent(
+        static fn (Request $request): bool => $request->method() !== 'GET',
+    );
+});
+
+test('rejects an existing queue whose single active consumer mode differs from the connection', function (
+    array $arguments,
+    bool $singleActiveConsumer,
+    string $message,
+): void {
+    // --- Arrange ---
+    $responses = compatibleQuorumTopologyResponses();
+    $responses['GET queues/%2F/application-a--warehouse'][0]['arguments'] = $arguments;
+    [$topology] = rabbitMqTopology($responses, ['single_active_consumer' => $singleActiveConsumer]);
+
+    // --- Act ---
+    $action = fn () => $topology->planSync([rabbitMqSubscription()], 'application-a');
+
+    // --- Assert ---
+    expect($action)->toThrow(TopologyException::class, $message);
+})->with([
+    'required but absent' => [
+        ['x-delivery-limit' => -1],
+        true,
+        'single active consumer is [disabled] while this connection requires [enabled]',
+    ],
+    'present but opted out' => [
+        ['x-delivery-limit' => -1, 'x-single-active-consumer' => true],
+        false,
+        'single active consumer is [enabled] while this connection requires [disabled]',
+    ],
 ]);
 
 test('accepts an existing quorum queue with an unlimited regular policy', function (): void {
@@ -602,7 +646,7 @@ test('creates a missing binding for an otherwise compatible existing queue', fun
             'durable' => true,
             'exclusive' => false,
             'auto_delete' => false,
-            'arguments' => [],
+            'arguments' => ['x-single-active-consumer' => true],
         ], 200],
         'GET queues/%2F/application-a--warehouse/bindings' => [[], 200],
     ]);

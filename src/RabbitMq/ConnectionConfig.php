@@ -34,6 +34,7 @@ readonly class ConnectionConfig
         $this->heartbeat();
         $this->publisherConfirmTimeout();
         $this->prefetch();
+        $this->singleActiveConsumer();
     }
 
     public function scheme(): string
@@ -119,6 +120,17 @@ readonly class ConnectionConfig
     public function prefetch(): int
     {
         return $this->integerInRange('prefetch', 10, 1, 65_535);
+    }
+
+    public function singleActiveConsumer(): bool
+    {
+        $singleActiveConsumer = $this->config['single_active_consumer'] ?? true;
+
+        if (! is_bool($singleActiveConsumer)) {
+            $this->reject('single_active_consumer', 'must be a boolean');
+        }
+
+        return $singleActiveConsumer;
     }
 
     public function management(): ManagementConfig

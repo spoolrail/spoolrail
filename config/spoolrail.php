@@ -63,6 +63,7 @@ return [
             'publisher_confirm_timeout' => 60,
             'heartbeat' => 60,
             'prefetch' => 10,
+            'single_active_consumer' => true,
             'management' => [
                 'url' => env('RABBITMQ_MANAGEMENT_URL', 'http://127.0.0.1:15672'),
                 'username' => env('RABBITMQ_MANAGEMENT_USERNAME', env('RABBITMQ_USERNAME', 'guest')),

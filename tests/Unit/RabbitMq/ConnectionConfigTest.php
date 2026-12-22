@@ -19,6 +19,7 @@ test('interprets the complete RabbitMQ connection configuration', function (): v
         'publisher_confirm_timeout' => '17',
         'heartbeat' => '0',
         'prefetch' => '65535',
+        'single_active_consumer' => false,
         'management' => [
             'url' => 'https://rabbit.internal:15671/api/',
             'username' => 'topology',
@@ -40,6 +41,7 @@ test('interprets the complete RabbitMQ connection configuration', function (): v
     expect($config->heartbeat())->toBe(0);
     expect($config->publisherConfirmTimeout())->toBe(17);
     expect($config->prefetch())->toBe(65_535);
+    expect($config->singleActiveConsumer())->toBeFalse();
     expect($managementConfig->url)->toBe('https://rabbit.internal:15671/api');
     expect($managementConfig->username)->toBe('topology');
     expect($managementConfig->password)->toBe('secret');
@@ -63,6 +65,7 @@ test('applies RabbitMQ local defaults and keeps management TLS trust independent
     expect($config->heartbeat())->toBe(60);
     expect($config->publisherConfirmTimeout())->toBe(60);
     expect($config->prefetch())->toBe(10);
+    expect($config->singleActiveConsumer())->toBeTrue();
     expect($managementConfig->url)->toBe('http://127.0.0.1:15672');
     expect($managementConfig->username)->toBe('guest');
     expect($managementConfig->password)->toBe('guest');

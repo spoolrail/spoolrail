@@ -118,6 +118,17 @@ class TopologyException extends RuntimeException implements SpoolrailException
         return new self("RabbitMQ queue [$queueName] is incompatible: queue type must be classic or quorum.");
     }
 
+    public static function rabbitMqSingleActiveConsumerMismatch(string $queueName, bool $actual, bool $expected): self
+    {
+        $actualState = $actual ? 'enabled' : 'disabled';
+        $expectedState = $expected ? 'enabled' : 'disabled';
+        $matchingSetting = var_export($actual, true);
+
+        return new self(
+            "RabbitMQ queue [$queueName] is incompatible: single active consumer is [$actualState] while this connection requires [$expectedState]. RabbitMQ cannot change this after creation. Set [single_active_consumer] to $matchingSetting to keep the queue, or drain and delete it before synchronizing.",
+        );
+    }
+
     public static function rabbitMqQuorumQueueHasFiniteDeliveryLimit(string $queueName, int $deliveryLimit): self
     {
         return new self(

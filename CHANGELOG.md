@@ -2,6 +2,10 @@
 
 ## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.10.0...HEAD)
 
+### Fixed
+
+- **Breaking:** Preserve RabbitMQ message order when several `php artisan spoolrail` commands consume the same connection by creating subscription queues with `x-single-active-consumer`, controlled by a new `single_active_consumer` connection setting that defaults to `true`
+
 ## [v0.10.0](https://github.com/spoolrail/spoolrail/compare/v0.9.0...v0.10.0) - 2026-12-20
 
 ### Added

@@ -9,12 +9,16 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use PhpAmqpLib\Exception\AMQPBasicCancelException;
 use PhpAmqpLib\Exception\AMQPProtocolChannelException;
+use Spoolrail\Spoolrail\Delivery;
+use Spoolrail\Spoolrail\Drivers\RabbitMqDriver;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Facades\Spoolrail;
 use Spoolrail\Spoolrail\Jobs\HandleMessageJob;
 use Spoolrail\Spoolrail\Message;
+use Spoolrail\Spoolrail\MessageEnvelope;
 use Spoolrail\Spoolrail\RabbitMq\ResourceName;
+use Spoolrail\Spoolrail\SpoolrailManager;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionConsumer;
 use Spoolrail\Spoolrail\Tests\Concerns\InteractsWithDatabaseQueue;
 use Spoolrail\Spoolrail\Tests\Concerns\InteractsWithRabbitMq;
@@ -285,6 +289,60 @@ test('preserves strict message order after a handoff failure under default prefe
         $billingHandled,
     ))->toBe([false, false, false]);
 });
+
+test('keeps a second RabbitMQ consumer on standby until the active consumer disconnects', function (string $queueType): void {
+    // --- Arrange ---
+    config()->set('spoolrail.connections.rabbitmq.prefetch', 1);
+
+    if ($queueType === 'quorum') {
+        $this->defaultToQuorumQueues();
+    }
+
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('rabbitmq');
+    $this->artisan('spoolrail:ensure-topology')->run();
+
+    foreach (['first', 'second'] as $reference) {
+        Spoolrail::connection('rabbitmq')->publish(
+            'orders',
+            Message::make('order.created', ['reference' => $reference]),
+        );
+    }
+
+    $receive = static function (RabbitMqDriver $driver): array {
+        $received = null;
+        $driver->receive(
+            'warehouse-orders',
+            static function (array $deliveries) use (&$received): void {
+                $received = $deliveries;
+            },
+            static fn (Throwable $exception) => throw $exception,
+        );
+
+        while ($received === null) {
+            $driver->waitForConsumerIo();
+        }
+
+        return array_map(
+            static fn (Delivery $delivery): mixed => (new MessageEnvelope)->decode($delivery->body)->payload['reference'],
+            $received,
+        );
+    };
+    $activeConsumer = app()->build(SpoolrailManager::class)->connection('rabbitmq')->consumerDriver();
+    $standbyConsumer = app()->build(SpoolrailManager::class)->connection('rabbitmq')->consumerDriver();
+
+    // --- Act ---
+    $receivedByActive = $receive($activeConsumer);
+    $receivedByStandby = $receive($standbyConsumer);
+    $activeConsumer->close();
+    $receivedAfterTakeover = $receive($standbyConsumer);
+    $standbyConsumer->close();
+
+    // --- Assert ---
+    expect($receivedByActive)->toBe(['first']);
+    expect($receivedByStandby)->toBe([]);
+    expect($receivedAfterTakeover)->toBe(['first']);
+})->with(['classic', 'quorum']);
 
 test('preserves strict message order on quorum queues after a handoff failure under default prefetch', function (): void {
     // --- Arrange ---

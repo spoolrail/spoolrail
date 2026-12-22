@@ -6,6 +6,15 @@ When upgrading across multiple versions, apply every version section strictly ne
 
 ## Unreleased
 
+### Behavioral changes and deployment notes
+
+#### RabbitMQ queues use a single active consumer by default
+
+New RabbitMQ queues are declared with `x-single-active-consumer`, so messages stay in order when old and new consumers overlap during a rolling deploy. RabbitMQ cannot add this argument to an existing queue, so `spoolrail:ensure-topology` fails for queues created by earlier versions until you choose one of these options:
+
+- **Keep the queues.** Set `'single_active_consumer' => false` on the RabbitMQ connection in `config/spoolrail.php`. Behavior stays the same as before.
+- **Recreate the queues.** Pause publishers, let consumers drain the queues, then stop the consumers and delete the queues. Run `spoolrail:ensure-topology` and start the consumers before resuming publishers, because RabbitMQ drops messages published while a queue is missing.
+
 ## v0.10.0
 
 ### Breaking API changes
