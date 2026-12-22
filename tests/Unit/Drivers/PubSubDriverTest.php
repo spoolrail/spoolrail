@@ -14,6 +14,7 @@ use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Handler\CurlMultiHandler;
 use GuzzleHttp\Handler\MockHandler as GuzzleMockHandler;
 use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\Promise;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Promise\RejectedPromise;
 use GuzzleHttp\Psr7\Response;
@@ -965,6 +966,37 @@ test('releases a batch of Pub/Sub deliveries in one modifyAckDeadline request', 
             'subscription' => 'projects/spoolrail/subscriptions/warehouse--warehouse-orders',
             'ackIds' => ['ack-id', 'ack-id-2', 'ack-id-3'],
         ]);
+});
+
+test('releases Pub/Sub messages that an open receive returns while the driver closes', function (): void {
+    // --- Arrange ---
+    $openReceive = new Promise;
+    $requests = [];
+    $handler = new GuzzleMockHandler([
+        static fn (): Promise => $openReceive,
+        static function (RequestInterface $request) use (&$requests): Response {
+            $requests[] = $request;
+
+            return new Response(200, ['Content-Type' => 'application/json'], '{}');
+        },
+    ]);
+    $driver = pubSubDriver(subscriberHandler: $handler);
+    $receivedCalls = 0;
+    $driver->receive('warehouse-orders', function () use (&$receivedCalls): void {
+        $receivedCalls++;
+    }, static function (): void {});
+    $driver->waitForConsumerIo();
+
+    // --- Act ---
+    $openReceive->resolve(pubSubPullResponse(1));
+    $driver->close();
+
+    // --- Assert ---
+    expect($receivedCalls)->toBe(0);
+    expect($requests)->toHaveCount(1);
+    expect((string) $requests[0]->getUri())->toContain(':modifyAckDeadline');
+    expect(json_decode((string) $requests[0]->getBody(), true, flags: JSON_THROW_ON_ERROR)['ackIds'])
+        ->toBe(['ack-id']);
 });
 
 test('chunks batched releases within the Pub/Sub request byte budget and reports failures once', function (): void {

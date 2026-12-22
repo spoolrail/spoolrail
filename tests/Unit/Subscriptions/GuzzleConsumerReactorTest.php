@@ -47,6 +47,24 @@ test('cancels every pending consumer operation during shutdown without invoking 
     expect($failures)->toBe([]);
 });
 
+test('stops waiting for a pending operation that outlasts the shutdown limit', function (): void {
+    // --- Arrange ---
+    $completed = false;
+    $reactor = new GuzzleConsumerReactor(new CurlMultiHandler(['select_timeout' => 0.001]), 1);
+    $reactor->track(new Promise, function () use (&$completed): void {
+        $completed = true;
+    }, static function (): void {});
+
+    // --- Act ---
+    $startedAt = hrtime(true);
+    $reactor->awaitPending();
+    $elapsedSeconds = (hrtime(true) - $startedAt) / 1_000_000_000;
+
+    // --- Assert ---
+    expect($completed)->toBeFalse();
+    expect($elapsedSeconds)->toBeGreaterThanOrEqual(1.0)->toBeLessThan(2.0);
+});
+
 test('suppresses queued completion callbacks after pending operations are cancelled', function (): void {
     // --- Arrange ---
     $completed = false;

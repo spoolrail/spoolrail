@@ -510,6 +510,71 @@ test('resolves SQS queue URLs asynchronously without blocking sibling receives',
     ]);
 });
 
+test('releases SQS messages that an open receive returns while the driver closes', function (): void {
+    // --- Arrange ---
+    $sqsHandler = new MockHandler([
+        new Result(['QueueUrl' => 'http://localhost:4566/123456789012/warehouse--warehouse-orders.fifo']),
+        new Result(['Messages' => []]),
+        new Result(['Messages' => [sqsDelivery('A-42', 'late-handle')]]),
+        new Result,
+    ]);
+    $driver = snsSqsDriver(new MockHandler, $sqsHandler);
+    $receivedCalls = 0;
+    $driver->receive('warehouse-orders', static function (): void {}, static function (): void {});
+    $driver->waitForConsumerIo();
+    $driver->receive('warehouse-orders', function () use (&$receivedCalls): void {
+        $receivedCalls++;
+    }, static function (): void {});
+
+    // --- Act ---
+    $driver->close();
+
+    // --- Assert ---
+    $release = $sqsHandler->getLastCommand();
+    expect($receivedCalls)->toBe(0);
+    expect($release->getName())->toBe('ChangeMessageVisibilityBatch');
+    expect($release->get('Entries'))->toBe([
+        ['Id' => '0', 'ReceiptHandle' => 'late-handle', 'VisibilityTimeout' => 0],
+    ]);
+});
+
+test('does not start a receive or invoke callbacks when a queue URL lookup settles while the driver closes', function (): void {
+    // --- Arrange ---
+    $commands = [];
+    $sqsHandler = new MockHandler([
+        static function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command->getName();
+
+            return new Result(['QueueUrl' => 'http://localhost:4566/123456789012/warehouse--warehouse-orders.fifo']);
+        },
+        static function (CommandInterface $command) use (&$commands): Result {
+            $commands[] = $command->getName();
+
+            return new Result(['Messages' => []]);
+        },
+    ]);
+    $driver = snsSqsDriver(new MockHandler, $sqsHandler);
+    $receivedCalls = 0;
+    $failure = null;
+    $driver->receive(
+        'warehouse-orders',
+        function () use (&$receivedCalls): void {
+            $receivedCalls++;
+        },
+        function (Throwable $exception) use (&$failure): void {
+            $failure = $exception;
+        },
+    );
+
+    // --- Act ---
+    $driver->close();
+
+    // --- Assert ---
+    expect($commands)->toBe(['GetQueueUrl']);
+    expect($receivedCalls)->toBe(0);
+    expect($failure)->toBeNull();
+});
+
 test('cancels an in-flight SQS queue URL lookup on close without invoking callbacks or starting a receive', function (): void {
     // --- Arrange ---
     [$server, $address] = snsSqsLoopbackServer();
@@ -1494,7 +1559,7 @@ function snsSqsLoopbackDriver(string $address): SnsSqsDriver
         'region' => 'us-east-1',
         'account_id' => '123456789012',
         'endpoint' => "http://$address",
-        'request_timeout' => 1,
+        'request_timeout' => 3,
     ]);
     $httpHandler = new CurlMultiHandler(['select_timeout' => 0.005]);
     $sqs = new SqsClient([

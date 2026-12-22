@@ -67,6 +67,8 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
     private GuzzleConsumerReactor $consumerReactor;
 
+    private bool $closing = false;
+
     public function __construct(
         private ConnectionConfig $config,
         private SnsClient $sns,
@@ -159,6 +161,16 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
                     $deliveries = $this->deliveries($queueUrl, $result->get('Messages'));
                 } catch (Throwable $exception) {
                     $fail($exception);
+
+                    return;
+                }
+
+                if ($this->closing && $deliveries !== []) {
+                    $this->releaseBatch(
+                        array_column($deliveries, 'receipt'),
+                        static function (): void {},
+                        static function (): void {},
+                    );
 
                     return;
                 }
@@ -310,8 +322,11 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
     public function close(): void
     {
+        $this->closing = true;
+        $this->consumerReactor->awaitPending();
         $this->consumerReactor->cancelPending();
         $this->settlementRetries = [];
+        $this->closing = false;
     }
 
     /**
@@ -452,6 +467,10 @@ class SnsSqsDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
         $this->consumerReactor->track(
             $promise,
             function (ResultInterface $result) use ($subscription, $resolved, $fail): void {
+                if ($this->closing) {
+                    return;
+                }
+
                 $queueUrl = $result->get('QueueUrl');
 
                 if (! is_string($queueUrl) || $queueUrl === '') {
