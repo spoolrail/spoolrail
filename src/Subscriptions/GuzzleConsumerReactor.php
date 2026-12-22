@@ -19,6 +19,8 @@ class GuzzleConsumerReactor
 
     private const int SPIN_BACKOFF_MICROSECONDS = 10_000;
 
+    private const int SHUTDOWN_WAIT_NANOSECONDS = 1_000_000_000;
+
     /** @var array<int, PromiseInterface> */
     private array $pending = [];
 
@@ -113,6 +115,17 @@ class GuzzleConsumerReactor
 
         if ($sleepMicroseconds > 0) {
             usleep($sleepMicroseconds);
+        }
+    }
+
+    public function awaitPending(): void
+    {
+        // A broker can still assign messages to a receive we cancel, and they stay hidden until redelivery.
+        // Give open receives a moment to finish, but do not let a quiet subscription hold up shutdown.
+        $deadline = hrtime(true) + self::SHUTDOWN_WAIT_NANOSECONDS;
+
+        while ($this->pending !== [] && hrtime(true) < $deadline) {
+            $this->wait();
         }
     }
 

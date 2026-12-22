@@ -70,6 +70,8 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
     private GuzzleConsumerReactor $consumerReactor;
 
+    private bool $closing = false;
+
     public function __construct(
         private ConnectionConfig $config,
         private PubSubClient $publisher,
@@ -143,6 +145,16 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
                     );
                 } catch (Throwable $exception) {
                     $fail($exception);
+
+                    return;
+                }
+
+                if ($this->closing && $deliveries !== []) {
+                    $this->releaseBatch(
+                        array_column($deliveries, 'receipt'),
+                        static function (): void {},
+                        static function (): void {},
+                    );
 
                     return;
                 }
@@ -308,8 +320,11 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
 
     public function close(): void
     {
+        $this->closing = true;
+        $this->consumerReactor->awaitPending();
         $this->consumerReactor->cancelPending();
         $this->acknowledgmentRetries = [];
+        $this->closing = false;
 
         try {
             $this->subscriber->close();
