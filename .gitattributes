@@ -6,8 +6,6 @@
 # Do NOT remove unless you want all dev files to be distributed to end users.
 /.agents              export-ignore
 /.github              export-ignore
-/.vscode              export-ignore
-/.zed                 export-ignore
 /tests                export-ignore
 /.editorconfig        export-ignore
 /.env.external.example export-ignore

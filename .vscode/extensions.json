@@ -1,7 +1,0 @@
-{
-    "recommendations": [
-        "esbenp.prettier-vscode",
-        "laravel.vscode-laravel",
-        "editorconfig.editorconfig"
-    ]
-}

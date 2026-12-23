@@ -1,5 +1,11 @@
 # Contributing
 
+## Pull Requests
+
+Pull requests for bug fixes and [documentation](https://github.com/spoolrail/docs) are welcome. Bug fixes should include a test that fails without the fix.
+
+For anything else, open an issue describing your use case first. Unsolicited feature pull requests will usually be closed.
+
 ## Setup
 
 ```bash
@@ -26,7 +32,9 @@ docker compose down
 
 ## External Tests
 
-See the [External test guide](tests/External/README.md) for account setup, configuration, execution, and cleanup.
+`composer test` runs the AWS and Google Pub/Sub drivers against local emulators. External tests run them against the real services, which requires cloud credentials and may incur charges.
+
+See the [External test guide](tests/External/README.md) for setup and usage.
 
 ## Git Hooks
 
@@ -84,29 +92,3 @@ Agent guidance should be stored in `AGENTS.md` and `.agents/skills`. Claude Code
 mkdir -p .claude
 ln -s ../.agents/skills .claude/skills
 ```
-
-## Editor Setup (Optional)
-
-### VSCode
-
-VSCode automatically loads the shared configuration from `.vscode/` and suggests the recommended extensions for installation.
-
-The config does not prescribe a PHP language server, so install whichever extension you prefer.
-
-### Zed
-
-Zed automatically loads the shared settings from `.zed/settings.json`. Please also install [EditorConfig](https://zed.dev/extensions/editorconfig).
-
-The config does not prescribe a PHP language server, so [configure whichever extension you prefer](https://zed.dev/docs/languages/php).
-
-### PhpStorm
-
-Configure for consistent formatting:
-
-- `Settings | Editor | Code Style`: ensure "Enable EditorConfig support" is checked.
-- `Settings | PHP | Quality Tools | Laravel Pint`: set "Path to pint.json" to `pint.json` and select "defined in pint.json" as the ruleset
-- `Settings | PHP | Quality Tools`: set Laravel Pint as external formatter
-- `Settings | Tools | Actions on Save`: enable reformat on save
-- `Settings | Languages & Frameworks | JavaScript | Prettier`: use automatic config, enable "Run on save", and prefer Prettier config. Include `md` in Prettier file extensions.
-
-When opening the project from higher-level directory, configure Laravel Pint to use this repository's `vendor/bin/pint` and `pint.json`. PhpStorm applies these settings project-wide, so sibling PHP projects cannot use different Pint rules.
