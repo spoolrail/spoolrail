@@ -15,6 +15,7 @@ use Spoolrail\Spoolrail\Jobs\HandleMessageJob;
 use Spoolrail\Spoolrail\Jobs\HandlerQueuePolicy;
 use Spoolrail\Spoolrail\Message;
 use Spoolrail\Spoolrail\Support\ConfigValue;
+use Spoolrail\Spoolrail\Support\LifecycleEvents;
 use Spoolrail\Spoolrail\Support\ThrottledReporter;
 use Throwable;
 
@@ -26,7 +27,6 @@ class QueueHandoff
         private HandlerQueuePolicy $handlerQueuePolicy,
         private HandoffLockStore $locks,
         private Config $config,
-        private ConsumerConfig $consumerConfig,
         private ThrottledReporter $reporter,
     ) {}
 
@@ -51,18 +51,18 @@ class QueueHandoff
         }
 
         try {
-            $this->dispatch(new MessageQueueing($message));
+            LifecycleEvents::dispatch(new MessageQueueing($message));
 
             try {
                 $this->pushJob($subscription, $message, $queue);
             } catch (Throwable $exception) {
-                $this->dispatch(new MessageQueueingFailed($message, $exception));
+                LifecycleEvents::dispatch(new MessageQueueingFailed($message, $exception));
 
                 throw $exception;
             }
 
             $this->complete($lock, $subscription, $message);
-            $this->dispatch(new MessageQueued($message));
+            LifecycleEvents::dispatch(new MessageQueued($message));
 
             return HandoffOutcome::Queued;
         } finally {
@@ -85,25 +85,20 @@ class QueueHandoff
 
     private function complete(HandoffLock $lock, Subscription $subscription, Message $message): void
     {
+        $failure = null;
+
         try {
             if ($lock->complete()) {
                 return;
             }
-
-            $this->reportCompletionFailure(
-                $subscription->name(),
-                ConsumerException::couldNotRetainCompletionLock($subscription->name(), $message->id),
-            );
         } catch (Throwable $exception) {
-            $this->reportCompletionFailure(
-                $subscription->name(),
-                ConsumerException::couldNotRetainCompletionLock(
-                    $subscription->name(),
-                    $message->id,
-                    $exception,
-                ),
-            );
+            $failure = $exception;
         }
+
+        $this->reporter->report(
+            ConsumerException::couldNotRetainCompletionLock($subscription->name(), $message->id, $failure),
+            per: $subscription->name(),
+        );
     }
 
     private function release(HandoffLock $lock): void
@@ -115,23 +110,6 @@ class QueueHandoff
         }
     }
 
-    private function reportCompletionFailure(string $subscription, ConsumerException $exception): void
-    {
-        try {
-            $cooldown = $this->consumerConfig->exceptionCooldown();
-        } catch (Throwable) {
-            $cooldown = 0;
-        }
-
-        $rootCauseClass = ThrottledReporter::rootCauseClass($exception);
-
-        $this->reporter->reportException(
-            "spoolrail:consumer:handoff-completion:$subscription:$rootCauseClass",
-            $cooldown,
-            $exception,
-        );
-    }
-
     private function pushJob(Subscription $subscription, Message $message, Queue $queue): void
     {
         $job = new HandleMessageJob($message);
@@ -139,15 +117,6 @@ class QueueHandoff
         $this->handlerQueuePolicy->apply($subscription->handlerClass(), $job);
 
         $queue->push($job, '', $subscription->queueName());
-    }
-
-    private function dispatch(object $event): void
-    {
-        try {
-            event($event);
-        } catch (Throwable) {
-            // Observers must not enter queue handoff control flow.
-        }
     }
 
     private function handoffKey(Subscription $subscription, Message $message): string

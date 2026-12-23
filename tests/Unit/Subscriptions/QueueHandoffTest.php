@@ -23,6 +23,7 @@ use Illuminate\Redis\Connections\PhpRedisConnection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Exceptions;
 use Spoolrail\Spoolrail\Events\MessageQueued;
 use Spoolrail\Spoolrail\Events\MessageQueueing;
 use Spoolrail\Spoolrail\Events\MessageQueueingFailed;
@@ -196,8 +197,9 @@ test('allows the same message to be handed off after Laravel Queue rejects it', 
     expect($caught)->toBe($failure);
 });
 
-test('observes a queue push after suppression checks and contains successful observers', function (): void {
+test('observes a queue push after suppression checks and reports its failing observers', function (): void {
     // --- Arrange ---
+    $exceptions = Exceptions::fake();
     $timeline = [];
     $observed = [];
     $queue = Mockery::mock(Queue::class);
@@ -247,6 +249,10 @@ test('observes a queue push after suppression checks and contains successful obs
     expect($observed[0]->message)->toBe($message);
     expect($observed[0]->message->transport)->toBe($transport);
     expect($observed[1]->message)->toBe($message);
+    expect(array_map(static fn (Throwable $exception): string => $exception->getMessage(), $exceptions->reported()))->toBe([
+        'Before observer failed.',
+        'Terminal observer failed.',
+    ]);
 });
 
 test('reports a queue push failure without allowing its observer to replace it', function (): void {
@@ -474,7 +480,7 @@ test('reports a store exception during completion retention and isolates reporte
 
 test('throttles completion lock retention failures across distinct messages for the same subscription and cause', function (): void {
     // --- Arrange ---
-    config()->set('spoolrail.consumer.exception_cooldown', 60);
+    config()->set('spoolrail.exception_cooldown', 60);
 
     $store = Mockery::mock(ArrayStore::class)->makePartial();
     $store->shouldReceive('lock')->andReturnUsing(

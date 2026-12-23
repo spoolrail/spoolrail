@@ -153,13 +153,12 @@ test('reports one publication failure without allowing its observer to replace i
     expect($events[1]->exception)->toBe($failure);
 });
 
-test('contains before and terminal observers without changing a successful publication', function (): void {
+test('reports failing before and terminal observers without changing a successful publication', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.outbox.enabled', false);
     config()->set('spoolrail.connections.events', ['driver' => 'successful']);
 
-    $publishingObserved = false;
-    $publishedObserved = false;
+    $exceptions = Exceptions::fake();
     $driver = Mockery::mock(Driver::class);
     $driver->expects('publish')
         ->once()
@@ -167,14 +166,10 @@ test('contains before and terminal observers without changing a successful publi
 
     Spoolrail::extend('successful', static fn (): Driver => $driver);
 
-    Event::listen(MessagePublishing::class, static function () use (&$publishingObserved): never {
-        $publishingObserved = true;
-
+    Event::listen(MessagePublishing::class, static function (): never {
         throw new RuntimeException('Before observer failed.');
     });
-    Event::listen(MessagePublished::class, static function () use (&$publishedObserved): never {
-        $publishedObserved = true;
-
+    Event::listen(MessagePublished::class, static function (): never {
         throw new RuntimeException('Terminal observer failed.');
     });
 
@@ -187,8 +182,79 @@ test('contains before and terminal observers without changing a successful publi
 
     // --- Assert ---
     expect($published->publishedAt)->not->toBeNull();
-    expect($publishingObserved)->toBeTrue();
-    expect($publishedObserved)->toBeTrue();
+    expect(array_map(static fn (Throwable $exception): string => $exception->getMessage(), $exceptions->reported()))->toBe([
+        'Before observer failed.',
+        'Terminal observer failed.',
+    ]);
+});
+
+test('reports a repeatedly failing observer again only after the exception cooldown', function (): void {
+    config()->set('spoolrail.exception_cooldown', 60);
+    $exceptions = Exceptions::fake();
+    Event::listen(MessageStaging::class, static fn (): never => throw new RuntimeException('Observer failed.'));
+
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 1]));
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 2]));
+    $exceptions->assertReportedCount(1);
+
+    $this->travel(61)->seconds();
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 3]));
+    $exceptions->assertReportedCount(2);
+});
+
+test('throttles observer failures by where their exceptions are created rather than by message', function (): void {
+    $exceptions = Exceptions::fake();
+    $failures = [
+        InvalidMessageException::headerValueMustBeString('tenant-id'),
+        InvalidMessageException::headerValueMustBeString('region'),
+        InvalidMessageException::invalidOrderingKey(),
+    ];
+    Event::listen(MessageStaging::class, static function () use (&$failures): never {
+        throw array_shift($failures);
+    });
+
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 1]));
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 2]));
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 3]));
+
+    expect(array_map(static fn (Throwable $exception): string => $exception->getMessage(), $exceptions->reported()))->toBe([
+        'Message header [tenant-id] must have a string value.',
+        'The ordering key must contain between 1 and 128 printable ASCII characters without spaces.',
+    ]);
+});
+
+test('reports every observer failure when the exception cooldown is zero', function (): void {
+    config()->set('spoolrail.exception_cooldown', 0);
+    $exceptions = Exceptions::fake();
+    Event::listen(MessageStaging::class, static fn (): never => throw new RuntimeException('Observer failed.'));
+
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 1]));
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 2]));
+
+    $exceptions->assertReportedCount(2);
+});
+
+test('reports a failing observer only after the surrounding transaction commits', function (): void {
+    $exceptions = Exceptions::fake();
+    Event::listen(MessageStaging::class, static fn (): never => throw new RuntimeException('Observer failed.'));
+
+    DB::transaction(static function () use ($exceptions): void {
+        Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 42]));
+        $exceptions->assertNothingReported();
+    });
+
+    $exceptions->assertReportedCount(1);
+});
+
+test('publishes without reporting a failing observer when the cache is unavailable', function (): void {
+    config()->set('cache.default', 'database');
+    $exceptions = Exceptions::fake();
+    Event::listen(MessageStaging::class, static fn (): never => throw new RuntimeException('Observer failed.'));
+
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 42]));
+
+    expect(DB::table('outbox_publications')->count())->toBe(1);
+    $exceptions->assertNothingReported();
 });
 
 test('replaces the transformer for an already resolved connection', function (): void {
@@ -251,6 +317,20 @@ test('reports a throwing transformer and publishes the original headers', functi
 
     // --- Assert ---
     expect($exceptions->reported())->toBe([$failure]);
+});
+
+test('reports a repeatedly failing transformer once after the surrounding transaction commits', function (): void {
+    $exceptions = Exceptions::fake();
+    Spoolrail::transformHeadersUsing(static fn (array $headers): never => throw new RuntimeException('Transformer failed.'));
+
+    DB::transaction(static function () use ($exceptions): void {
+        Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 1]));
+        Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 2]));
+        $exceptions->assertNothingReported();
+    });
+
+    $exceptions->assertReportedCount(1);
+    expect(DB::table('outbox_publications')->count())->toBe(2);
 });
 
 test('reports a non-array transformer result and publishes the original headers', function (): void {

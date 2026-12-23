@@ -9,7 +9,6 @@ use Illuminate\Contracts\Debug\ExceptionHandler;
 use Spoolrail\Spoolrail\Console\Concerns\RendersSpoolrailErrors;
 use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\ConsumerException;
-use Spoolrail\Spoolrail\Subscriptions\ConsumerConfig;
 use Spoolrail\Spoolrail\Subscriptions\ConsumerProcess;
 use Spoolrail\Spoolrail\Subscriptions\SubscriptionConsumer;
 use Spoolrail\Spoolrail\Support\ThrottledReporter;
@@ -27,7 +26,6 @@ class ConsumeCommand extends Command
 
     public function handle(
         SubscriptionConsumer $consumer,
-        ConsumerConfig $config,
         ThrottledReporter $reporter,
         ExceptionHandler $exceptions,
     ): int {
@@ -60,19 +58,9 @@ class ConsumeCommand extends Command
             $consumerException = ConsumerException::consumerProcessFailed($subscriptionNames, $cause);
         }
 
-        try {
-            $cooldown = $config->exceptionCooldown();
-        } catch (Throwable) {
-            $cooldown = 0;
-        }
-
-        $subscriptionsHash = hash('xxh128', implode(',', $subscriptionNames));
-        $rootCauseClass = ThrottledReporter::rootCauseClass($exception);
-
-        $reporter->reportException(
-            "spoolrail:consumer:process:$subscriptionsHash:$rootCauseClass",
-            $cooldown,
+        $reporter->report(
             $consumerException,
+            per: implode(',', $subscriptionNames),
         );
 
         return ConsumerProcess::REPORTED_FAILURE_EXIT_CODE;

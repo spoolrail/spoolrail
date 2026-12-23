@@ -33,7 +33,7 @@ uses(RecordsConsumerFailures::class);
 
 beforeEach(function (): void {
     config()->set('spoolrail.connections.property_runtime', ['driver' => 'property_runtime']);
-    config()->set('spoolrail.consumer.exception_cooldown', 0);
+    config()->set('spoolrail.exception_cooldown', 0);
     config()->set('spoolrail.handoff_idempotency.expiry', 600);
     RecordingMessageHandler::reset();
 });

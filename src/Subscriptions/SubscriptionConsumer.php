@@ -126,7 +126,6 @@ class SubscriptionConsumer
      */
     private function resolve(array $subscriptionNames): array
     {
-        $this->config->exceptionCooldown();
         $defaultConnection = $this->manager->defaultConnectionName();
         $connectionName = null;
         $lanes = [];
@@ -537,19 +536,17 @@ class SubscriptionConsumer
         array $discard,
     ): void {
         $subscription = $lane->subscription->name();
-        $key = "spoolrail:consumer:discard:$subscription:".hash('sha256', $discard['reason']);
 
-        $this->reporter->run(
-            $key,
-            $this->config->exceptionCooldown(),
-            static function () use ($subscription, $discard): void {
-                Log::error('Spoolrail discarded an invalid message classified as non-retryable.', [
-                    'subscription' => $subscription,
-                    'transport_message_id' => $discard['transport_message_id'],
-                    'body_fingerprint' => $discard['body_fingerprint'],
-                    'reason' => $discard['reason'],
-                ]);
-            },
+        $this->reporter->log(
+            'error',
+            'Spoolrail discarded an invalid message classified as non-retryable.',
+            [
+                'subscription' => $subscription,
+                'transport_message_id' => $discard['transport_message_id'],
+                'body_fingerprint' => $discard['body_fingerprint'],
+                'reason' => $discard['reason'],
+            ],
+            per: "$subscription:{$discard['reason']}",
         );
     }
 
@@ -558,27 +555,24 @@ class SubscriptionConsumer
     {
         $subscription = $lane->subscription->name();
 
-        $this->reporter->run(
-            "spoolrail:consumer:handoff-in-progress:$subscription",
-            $this->config->exceptionCooldown(),
-            static function () use ($subscription, $delivery): void {
-                Log::warning('Spoolrail deferred a message because its Queue handoff is already in progress.', [
-                    'subscription' => $subscription,
-                    'transport_message_id' => $delivery->transportMessageId,
-                ]);
-            },
+        $this->reporter->log(
+            'warning',
+            'Spoolrail deferred a message because its Queue handoff is already in progress.',
+            [
+                'subscription' => $subscription,
+                'transport_message_id' => $delivery->transportMessageId,
+            ],
+            per: $subscription,
         );
     }
 
     private function report(SubscriptionLane $lane, Throwable $exception): void
     {
         $subscription = $lane->subscription->name();
-        $rootCauseClass = ThrottledReporter::rootCauseClass($exception);
 
-        $this->reporter->reportException(
-            "spoolrail:consumer:subscription:$subscription:$rootCauseClass",
-            $this->config->exceptionCooldown(),
+        $this->reporter->report(
             ConsumerException::subscriptionFailed($subscription, $exception),
+            per: $subscription,
         );
     }
 

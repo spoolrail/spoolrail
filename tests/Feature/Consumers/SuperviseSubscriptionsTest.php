@@ -155,7 +155,7 @@ test('reports and rejects a connection without active subscriptions', function (
 
 test('reports and renders startup configuration errors before process supervision', function (): void {
     // --- Arrange ---
-    config()->set('spoolrail.consumer.exception_cooldown', -1);
+    config()->set('spoolrail.consumer.idle_wait_milliseconds', 0);
     config()->set('spoolrail.connections.events', ['driver' => 'recording']);
 
     Spoolrail::subscribe('orders', 'event-orders', RecordingMessageHandler::class)
@@ -183,7 +183,7 @@ test('reports and renders startup configuration errors before process supervisio
 
     // --- Act / Assert ---
     $this->artisan('spoolrail event-orders')
-        ->expectsOutputToContain('Spoolrail consumer setting [exception_cooldown] must be a non-negative integer.')
+        ->expectsOutputToContain('Spoolrail consumer setting [idle_wait_milliseconds] must be a positive integer.')
         ->assertFailed();
 
     expect($reported)->toBeInstanceOf(ConfigurationException::class);
