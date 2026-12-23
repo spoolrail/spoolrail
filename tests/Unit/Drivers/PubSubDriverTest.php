@@ -713,7 +713,7 @@ test('chunks batched acknowledgments to stay within the Pub/Sub request byte bud
         ->toBe([$ackThree]);
 });
 
-test('retries only transiently failed ack IDs from an exactly-once partial failure and settles absent IDs', function (): void {
+test('retries only transiently failed ack IDs and settles absent IDs when Pub/Sub still enforces exactly-once after the setting is disabled', function (): void {
     // --- Arrange ---
     $requests = [];
     $handler = new GuzzleMockHandler([
@@ -731,7 +731,7 @@ test('retries only transiently failed ack IDs from an exactly-once partial failu
             return new Response(200, ['Content-Type' => 'application/json'], '{}');
         },
     ]);
-    $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10);
+    $driver = clockedPubSubDriver(subscriberHandler: $handler, acknowledgmentDeadline: 10, exactlyOnce: false);
     $driver->now = 100.0;
     $deliveries = [];
     $driver->receive('warehouse-orders', function (array $received) use (&$deliveries): void {

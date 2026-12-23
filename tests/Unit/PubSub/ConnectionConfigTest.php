@@ -54,12 +54,20 @@ test('leaves authentication to ADC with Pub/Sub default scopes when credentials 
     expect($singleAttemptOptions)->not->toHaveKey('credentials');
 });
 
-test('defaults the Pub/Sub receive batch size to ten', function (): void {
+test('leaves Pub/Sub exactly-once delivery disabled by default', function (): void {
     $config = new ConnectionConfig('pubsub', [
         'project_id' => 'spoolrail-production',
     ]);
 
-    expect($config->receiveBatchSize())->toBe(10);
+    expect($config->exactlyOnce())->toBeFalse();
+});
+
+test('defaults the Pub/Sub receive batch size to twenty-five', function (): void {
+    $config = new ConnectionConfig('pubsub', [
+        'project_id' => 'spoolrail-production',
+    ]);
+
+    expect($config->receiveBatchSize())->toBe(25);
 });
 
 test('accepts one thousand as the Pub/Sub receive batch size', function (): void {
@@ -527,13 +535,13 @@ test('rejects an explicit credential instead of falling back to ADC', function (
 test('accepts canonical base-10 integer strings for Pub/Sub numeric settings', function (): void {
     $config = new ConnectionConfig('pubsub', [
         'project_id' => 'spoolrail-production',
-        'receive_batch_size' => '25',
+        'receive_batch_size' => '50',
         'acknowledgment_deadline' => '45',
         'connection_timeout' => '7',
         'publish_timeout' => '15',
     ]);
 
-    expect($config->receiveBatchSize())->toBe(25);
+    expect($config->receiveBatchSize())->toBe(50);
     expect($config->acknowledgmentDeadline())->toBe(45);
     expect($config->connectionTimeout())->toBe(7);
     expect($config->publishTimeout())->toBe(15);
