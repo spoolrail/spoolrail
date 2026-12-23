@@ -1,6 +1,29 @@
 # Changelog
 
-## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.10.0...HEAD)
+## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.11.0...HEAD)
+
+## [v0.11.0](https://github.com/spoolrail/spoolrail/compare/v0.10.0...v0.11.0) - 2026-12-23
+
+### Added
+
+- Add `UPGRADE.md` and a bundled `upgrading-spoolrail` Laravel Boost skill https://github.com/spoolrail/spoolrail/pull/73
+- Report exceptions thrown by listeners of Spoolrail events through Laravel's exception handler instead of discarding them https://github.com/spoolrail/spoolrail/pull/82
+
+### Changed
+
+- **Breaking:** Create RabbitMQ subscription queues with `x-single-active-consumer` so messages stay in order when consumers overlap, such as during a rolling deploy, controlled by a new `single_active_consumer` connection setting https://github.com/spoolrail/spoolrail/pull/74
+- Limit each publication attempt to 10 seconds instead of 60 with a new `publish_timeout` connection setting for RabbitMQ, AWS SNS/SQS, and Google Pub/Sub, replacing `publisher_confirm_timeout` on RabbitMQ https://github.com/spoolrail/spoolrail/pull/78
+- Dispatch `MessageStaged` after the surrounding database transaction commits, and not at all when it rolls back https://github.com/spoolrail/spoolrail/pull/79
+- Replace `consumer.exception_cooldown` and `outbox.exception_cooldown` with one top-level `exception_cooldown` setting that defaults to 60 seconds instead of 300 https://github.com/spoolrail/spoolrail/pull/82
+- Disable Google Pub/Sub `exactly_once` by default, because combining it with message ordering limited delivery to one or two messages per second for each ordering key https://github.com/spoolrail/spoolrail/pull/81
+- Increase the default Google Pub/Sub `receive_batch_size` from 10 to 25 https://github.com/spoolrail/spoolrail/pull/81
+
+### Fixed
+
+- Stop delaying messages by about 30 seconds when AWS SNS/SQS and Google Pub/Sub consumers restart by giving open receives up to two seconds to finish and releasing any messages they return https://github.com/spoolrail/spoolrail/pull/80 https://github.com/spoolrail/spoolrail/pull/81
+- Prevent one rejected Google Pub/Sub acknowledgment from failing its whole batch when the subscription still enforces exactly-once delivery after `exactly_once` is turned off https://github.com/spoolrail/spoolrail/pull/81
+- Report unusable results from the `Spoolrail::transformHeadersUsing()` callback to Laravel's exception handler instead of silently publishing without its headers, and name the offending key in invalid header key errors https://github.com/spoolrail/spoolrail/pull/77
+- Recommend keeping the setting or recreating the subscription when `spoolrail:ensure-topology` reports a Google Pub/Sub `message_ordering` mismatch, instead of running a replacement subscription alongside it https://github.com/spoolrail/spoolrail/pull/75
 
 ## [v0.10.0](https://github.com/spoolrail/spoolrail/compare/v0.9.0...v0.10.0) - 2026-12-20
 

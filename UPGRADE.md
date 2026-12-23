@@ -6,7 +6,9 @@ When upgrading across multiple versions, apply every version section strictly ne
 
 ## Unreleased
 
-### Breaking API changes
+## v0.11.0
+
+### Configuration changes
 
 #### Renamed RabbitMQ `publisher_confirm_timeout`
 
