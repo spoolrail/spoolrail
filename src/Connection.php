@@ -343,7 +343,7 @@ class Connection
 
     private function reportHeaderFailure(Throwable $exception): void
     {
-        app(ThrottledReporter::class)->reportAfterCommit($exception, per: 'transformHeadersUsing');
+        app(ThrottledReporter::class)->reportAfterTransaction($exception, per: 'transformHeadersUsing');
     }
 
     private function asPublicationException(Throwable $failure): PublicationException

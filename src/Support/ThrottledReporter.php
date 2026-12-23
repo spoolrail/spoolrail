@@ -6,7 +6,6 @@ namespace Spoolrail\Spoolrail\Support;
 
 use Closure;
 use Illuminate\Contracts\Debug\ExceptionHandler;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
 use Throwable;
@@ -40,11 +39,24 @@ class ThrottledReporter
     /**
      * For failures in application callbacks, which can run inside the application's transaction.
      */
-    public function reportAfterCommit(Throwable $exception, string $per): void
+    public function reportAfterTransaction(Throwable $exception, string $per): void
     {
+        $report = fn () => $this->report($exception, $per, reportWhenCacheFails: false);
+
         // Throttling writes to the cache. With a database cache, doing that inside an
         // open transaction can block other publishers or deadlock the transaction.
-        DB::afterCommit(fn () => $this->report($exception, $per, reportWhenCacheFails: false));
+        $outermostTransaction = app()->bound('db.transactions')
+            ? app('db.transactions')->callbackApplicableTransactions()->first()
+            : null;
+
+        if ($outermostTransaction === null) {
+            $report();
+
+            return;
+        }
+
+        $outermostTransaction->addCallback($report);
+        $outermostTransaction->addCallbackForRollback($report);
     }
 
     /**
