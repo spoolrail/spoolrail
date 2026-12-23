@@ -47,7 +47,7 @@ test('renders a concise error when outbox dispatch returns failure', function ()
 });
 
 test('reports and renders spoolrail startup errors from outbox dispatch', function (): void {
-    $failure = ConfigurationException::invalidOutboxExceptionCooldown();
+    $failure = ConfigurationException::invalidOutboxConcurrency();
     $dispatcher = Mockery::mock(OutboxDispatcher::class);
     $dispatcher->expects('__invoke')->once()->andThrow($failure);
     app()->instance(OutboxDispatcher::class, $dispatcher);
@@ -57,6 +57,6 @@ test('reports and renders spoolrail startup errors from outbox dispatch', functi
     app()->instance(ExceptionHandler::class, $exceptions);
 
     $this->artisan('spoolrail:publish')
-        ->expectsOutputToContain('Spoolrail outbox exception cooldown must be a non-negative integer.')
+        ->expectsOutputToContain('Spoolrail outbox concurrency must be a positive integer.')
         ->assertFailed();
 });

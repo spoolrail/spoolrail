@@ -6,8 +6,6 @@ namespace Spoolrail\Spoolrail;
 
 use Carbon\CarbonImmutable;
 use Closure;
-use Illuminate\Container\Container;
-use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Sleep;
 use Spoolrail\Spoolrail\Contracts\CanClose;
 use Spoolrail\Spoolrail\Contracts\CanManageTopology;
@@ -25,6 +23,8 @@ use Spoolrail\Spoolrail\Exceptions\MessageTooLargeException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
 use Spoolrail\Spoolrail\Outbox\OutboxPublication;
 use Spoolrail\Spoolrail\Support\ConfigValue;
+use Spoolrail\Spoolrail\Support\LifecycleEvents;
+use Spoolrail\Spoolrail\Support\ThrottledReporter;
 use Spoolrail\Spoolrail\Topology\LogicalName;
 use Throwable;
 
@@ -96,7 +96,7 @@ class Connection
         $retries = $this->publisherRetrySetting('times', 2);
         $delayMilliseconds = $this->publisherRetrySetting('delay_milliseconds', 1000);
 
-        $this->dispatch(new MessagePublishing(
+        LifecycleEvents::dispatch(new MessagePublishing(
             $this->connectionName,
             $topic,
             $message,
@@ -127,7 +127,7 @@ class Connection
         array $headers,
         ?string $orderingKey,
     ): void {
-        $this->dispatch(new MessageStaging(
+        LifecycleEvents::dispatch(new MessageStaging(
             $this->connectionName,
             $topic,
             $message,
@@ -147,7 +147,7 @@ class Connection
                 'last_error' => null,
             ]);
         } catch (Throwable $exception) {
-            $this->dispatch(new MessageStagingFailed(
+            LifecycleEvents::dispatch(new MessageStagingFailed(
                 $this->connectionName,
                 $topic,
                 $message,
@@ -159,7 +159,7 @@ class Connection
             throw $exception;
         }
 
-        $publication->getConnection()->afterCommit(fn () => $this->dispatch(new MessageStaged(
+        $publication->getConnection()->afterCommit(fn () => LifecycleEvents::dispatch(new MessageStaged(
             $this->connectionName,
             $topic,
             $message,
@@ -183,7 +183,7 @@ class Connection
         $retries = $this->publisherRetrySetting('times', 2);
         $delayMilliseconds = $this->publisherRetrySetting('delay_milliseconds', 1000);
 
-        $this->dispatch(new MessagePublishing(
+        LifecycleEvents::dispatch(new MessagePublishing(
             $this->connectionName,
             $topic,
             $message,
@@ -237,7 +237,7 @@ class Connection
                 $failure = $this->asPublicationException($failure);
             }
 
-            $this->dispatch(new MessagePublicationFailed(
+            LifecycleEvents::dispatch(new MessagePublicationFailed(
                 $this->connectionName,
                 $topic,
                 $message,
@@ -249,7 +249,7 @@ class Connection
             throw $failure;
         }
 
-        $this->dispatch(new MessagePublished(
+        LifecycleEvents::dispatch(new MessagePublished(
             $this->connectionName,
             $topic,
             $message,
@@ -318,13 +318,13 @@ class Connection
         try {
             $candidate = ($this->transformHeadersCallback)($headers);
         } catch (Throwable $exception) {
-            $this->reportException($exception);
+            $this->reportHeaderFailure($exception);
 
             return $headers;
         }
 
         if (! is_array($candidate)) {
-            $this->reportException(InvalidMessageException::transformedHeadersMustBeArray($candidate));
+            $this->reportHeaderFailure(InvalidMessageException::transformedHeadersMustBeArray($candidate));
 
             return $headers;
         }
@@ -333,7 +333,7 @@ class Connection
             $candidate = $this->validatedHeaders($candidate);
             $this->ensurePublicationFits($body, $candidate);
         } catch (InvalidMessageException $exception) {
-            $this->reportException(InvalidMessageException::invalidTransformedHeaders($exception));
+            $this->reportHeaderFailure(InvalidMessageException::invalidTransformedHeaders($exception));
 
             return $headers;
         }
@@ -341,26 +341,9 @@ class Connection
         return $candidate;
     }
 
-    private function reportException(Throwable $exception): void
+    private function reportHeaderFailure(Throwable $exception): void
     {
-        try {
-            $container = Container::getInstance();
-
-            if ($container->bound(ExceptionHandler::class)) {
-                $container->make(ExceptionHandler::class)->report($exception);
-            }
-        } catch (Throwable) {
-            // Reporting failures must not interrupt publication.
-        }
-    }
-
-    private function dispatch(object $event): void
-    {
-        try {
-            event($event);
-        } catch (Throwable) {
-            // Observers must not enter publication control flow.
-        }
+        app(ThrottledReporter::class)->reportAfterCommit($exception, per: 'transformHeadersUsing');
     }
 
     private function asPublicationException(Throwable $failure): PublicationException

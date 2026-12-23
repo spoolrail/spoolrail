@@ -27,7 +27,6 @@ test('stops without starting children when preflight fails with a reported error
     $config = Mockery::mock(ConsumerConfig::class);
     $config->expects('processes')->once()->andReturn(1);
     $config->expects('idleWaitMilliseconds')->once()->andReturn(100);
-    $config->expects('exceptionCooldown')->once()->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->shouldNotReceive('current');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -36,7 +35,7 @@ test('stops without starting children when preflight fails with a reported error
         $start,
         $termination,
         $config,
-        new ThrottledReporter(app(), $exceptions),
+        new ThrottledReporter($exceptions),
     );
 
     // --- Act ---
@@ -63,7 +62,6 @@ test('reports an abnormal preflight process exit without starting children', fun
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(1);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
-    $config->allows('exceptionCooldown')->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->shouldNotReceive('current');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -72,7 +70,7 @@ test('reports an abnormal preflight process exit without starting children', fun
         $start,
         $termination,
         $config,
-        new ThrottledReporter(app(), $exceptions),
+        new ThrottledReporter($exceptions),
     );
 
     // --- Act ---
@@ -111,7 +109,6 @@ test('stops an active preflight process cleanly when signaled before supervision
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(1);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
-    $config->allows('exceptionCooldown')->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->shouldNotReceive('current');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -153,7 +150,6 @@ test('assigns subscriptions evenly to the configured number of static children',
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(3);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
-    $config->allows('exceptionCooldown')->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->expects('current')->twice()->andReturn('before', 'after');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -193,7 +189,6 @@ test('starts no empty children when process capacity exceeds subscriptions', fun
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(5);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
-    $config->allows('exceptionCooldown')->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->expects('current')->twice()->andReturn('before', 'after');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -247,7 +242,6 @@ test('restarts a failed group with the same assignment while its sibling stays r
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(2);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
-    $config->allows('exceptionCooldown')->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->expects('current')->times(3)->andReturn('before', 'before', 'after');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -305,7 +299,6 @@ test('kills unresponsive groups after one shared shutdown deadline', function ()
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(2);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
-    $config->allows('exceptionCooldown')->andReturn(300);
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->expects('current')->twice()->andReturn('before', 'after');
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -336,8 +329,8 @@ test('kills unresponsive groups after one shared shutdown deadline', function ()
     expect($killedAt['warehouse-orders'] - $signaledAt['warehouse-orders'])->toBe(10.0);
 });
 
-test('rejects invalid consumer settings without starting children', function (string $setting, mixed $value, string $requirement): void {
-    config()->set("spoolrail.consumer.$setting", $value);
+test('rejects invalid consumer settings without starting children', function (string $setting): void {
+    config()->set("spoolrail.consumer.$setting", 0);
     $start = Mockery::mock(StartConsumerProcess::class);
     $start->allows('ensureSupported');
     $start->shouldNotReceive('preflight');
@@ -349,7 +342,7 @@ test('rejects invalid consumer settings without starting children', function (st
         $start,
         $termination,
         app(ConsumerConfig::class),
-        new ThrottledReporter(app(), $exceptions),
+        new ThrottledReporter($exceptions),
     );
 
     expect(fn (): bool => $supervisor->supervise(
@@ -357,12 +350,11 @@ test('rejects invalid consumer settings without starting children', function (st
         static function (): void {},
     ))->toThrow(
         ConfigurationException::class,
-        "consumer setting [$setting] $requirement",
+        "consumer setting [$setting] must be a positive integer",
     );
 })->with([
-    'process count' => ['processes', 0, 'must be a positive integer'],
-    'idle wait' => ['idle_wait_milliseconds', 0, 'must be a positive integer'],
-    'exception cooldown' => ['exception_cooldown', -1, 'must be a non-negative integer'],
+    'process count' => 'processes',
+    'idle wait' => 'idle_wait_milliseconds',
 ]);
 
 test('throttles repeated termination signal read failures during supervision', function (): void {
@@ -380,7 +372,6 @@ test('throttles repeated termination signal read failures during supervision', f
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(1);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
-    $config->allows('exceptionCooldown')->andReturn(60);
 
     $calls = 0;
     $termination = Mockery::mock(TerminationSignal::class);
@@ -432,7 +423,6 @@ test('ignores a missing termination signal after booting with an earlier generat
     $config = Mockery::mock(ConsumerConfig::class);
     $config->allows('processes')->andReturn(1);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
-    $config->allows('exceptionCooldown')->andReturn(300);
 
     $termination = Mockery::mock(TerminationSignal::class);
     $termination->expects('current')
@@ -577,7 +567,7 @@ function controlledConsumerSupervisor(
         $start,
         $termination,
         $config,
-        new ThrottledReporter(app(), $exceptions),
+        new ThrottledReporter($exceptions),
     );
 }
 

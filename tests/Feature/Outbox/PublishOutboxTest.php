@@ -11,7 +11,6 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Sleep;
 use Spoolrail\Spoolrail\Contracts\Driver;
 use Spoolrail\Spoolrail\Enums\PublicationOutcome;
-use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Exceptions\OutboxException;
 use Spoolrail\Spoolrail\Exceptions\PublicationException;
@@ -857,9 +856,9 @@ test('logs recovery after deleting a previously failed row', function (): void {
     expect($secondExitCode)->toBe(0);
 });
 
-test('disables exception throttling when outbox exception cooldown is zero', function (): void {
+test('disables exception throttling when the exception cooldown is zero', function (): void {
     // --- Arrange ---
-    config()->set('spoolrail.outbox.exception_cooldown', 0);
+    config()->set('spoolrail.exception_cooldown', 0);
     config()->set('spoolrail.connections.events', ['driver' => 'failing']);
 
     $driver = Mockery::mock(Driver::class);
@@ -885,18 +884,6 @@ test('disables exception throttling when outbox exception cooldown is zero', fun
     // --- Assert ---
     expect($firstExitCode)->toBe(1);
     expect($secondExitCode)->toBe(1);
-});
-
-test('rejects invalid outbox exception cooldown in PublishOutbox', function (): void {
-    // --- Arrange ---
-    config()->set('spoolrail.outbox.exception_cooldown', -1);
-
-    // --- Act / Assert ---
-    expect(fn () => app(PublishOutbox::class)(new OutboxAssignment(1, [1])))
-        ->toThrow(
-            ConfigurationException::class,
-            'Spoolrail outbox exception cooldown must be a non-negative integer.',
-        );
 });
 
 test('skips a lane head that disappears before reloading without advancing the lane', function (): void {

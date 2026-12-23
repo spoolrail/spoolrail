@@ -84,7 +84,7 @@ test('returns successfully after graceful grouped runtime shutdown', function ()
 
 test('throttles repeated child process failures with the same root cause across restarts', function (): void {
     // --- Arrange ---
-    config()->set('spoolrail.consumer.exception_cooldown', 60);
+    config()->set('spoolrail.exception_cooldown', 60);
 
     $consumer = Mockery::mock(SubscriptionConsumer::class);
     $consumer->expects('consume')

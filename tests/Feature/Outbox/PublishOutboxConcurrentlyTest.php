@@ -639,19 +639,6 @@ test('rejects invalid concurrency before discovering lanes or starting workers',
         );
 });
 
-test('rejects invalid exception cooldown before checking for pending rows', function (): void {
-    // --- Arrange ---
-    config()->set('spoolrail.outbox.exception_cooldown', -1);
-    Schema::drop('outbox_publications');
-
-    // --- Act / Assert ---
-    expect(fn () => app(OutboxDispatcher::class)(static function (): void {}))
-        ->toThrow(
-            ConfigurationException::class,
-            'Spoolrail outbox exception cooldown must be a non-negative integer.',
-        );
-});
-
 function stageOutboxLane(string $connection, string $topic, int $size): int
 {
     config()->set("spoolrail.connections.$connection", ['driver' => 'array']);

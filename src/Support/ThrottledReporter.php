@@ -5,79 +5,87 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Support;
 
 use Closure;
-use Illuminate\Cache\RateLimiter;
-use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Debug\ExceptionHandler;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
 use Throwable;
 
 class ThrottledReporter
 {
-    public function __construct(
-        private Container $container,
-        private ExceptionHandler $exceptions,
-    ) {}
+    public function __construct(private ExceptionHandler $exceptions) {}
 
-    public function reportException(
-        string $key,
-        int $cooldown,
+    /**
+     * Reports a root cause once per subject and cooldown. Exceptions created at the same
+     * place are the same root cause, whatever their messages say.
+     */
+    public function report(
         Throwable $exception,
-    ): bool {
-        return $this->run(
-            $key,
-            $cooldown,
+        int|string $per,
+        bool $reportWhenCacheFails = true,
+    ): void {
+        $rootCause = $exception;
+
+        while ($rootCause->getPrevious() instanceof Throwable) {
+            $rootCause = $rootCause->getPrevious();
+        }
+
+        $this->throttle(
+            $rootCause::class."|{$rootCause->getFile()}:{$rootCause->getLine()}|$per",
             fn () => $this->exceptions->report($exception),
+            $reportWhenCacheFails,
         );
     }
 
     /**
-     * @param  Closure(): void  $report
+     * For failures in application callbacks, which can run inside the application's transaction.
      */
-    public function run(
-        string $key,
-        int $cooldown,
-        Closure $report,
-    ): bool {
-        if (! $this->shouldReport($key, $cooldown)) {
-            return false;
+    public function reportAfterCommit(Throwable $exception, string $per): void
+    {
+        // Throttling writes to the cache. With a database cache, doing that inside an
+        // open transaction can block other publishers or deadlock the transaction.
+        DB::afterCommit(fn () => $this->report($exception, $per, reportWhenCacheFails: false));
+    }
+
+    /**
+     * @param  'error'|'warning'  $level
+     * @param  array<string, mixed>  $context
+     */
+    public function log(string $level, string $message, array $context, string $per): void
+    {
+        $this->throttle("$message|$per", static fn () => Log::{$level}($message, $context));
+    }
+
+    private function throttle(string $key, Closure $report, bool $reportWhenCacheFails = true): void
+    {
+        if (! $this->shouldReport($key, $reportWhenCacheFails)) {
+            return;
         }
 
         try {
             $report();
         } catch (Throwable) {
-            // Reporting failures must not interrupt runtime loops.
+            // Reporting failures must not interrupt the work being reported on.
         }
-
-        return true;
     }
 
-    public static function rootCauseClass(?Throwable $exception): string
+    private function shouldReport(string $key, bool $reportWhenCacheFails): bool
     {
-        if (! $exception instanceof Throwable) {
-            return 'none';
-        }
+        $cooldown = ConfigValue::parseInt(config('spoolrail.exception_cooldown')) ?? 60;
 
-        while ($exception->getPrevious() instanceof Throwable) {
-            $exception = $exception->getPrevious();
-        }
-
-        return $exception::class;
-    }
-
-    private function shouldReport(string $key, int $cooldown): bool
-    {
         if ($cooldown <= 0) {
             return true;
         }
 
         try {
-            return $this->container->make(RateLimiter::class)->attempt(
-                $key,
+            return RateLimiter::attempt(
+                'spoolrail:error:'.hash('xxh128', $key),
                 1,
                 static fn (): bool => true,
                 $cooldown,
             ) !== false;
         } catch (Throwable) {
-            return true;
+            return $reportWhenCacheFails;
         }
     }
 }

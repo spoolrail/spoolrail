@@ -38,7 +38,6 @@ class OutboxDispatcher
     public function __invoke(Closure $writeOutput): bool
     {
         $concurrencyLimit = $this->concurrencyLimit();
-        $this->validateExceptionCooldown();
 
         if ($this->stopSignal !== null || OutboxPublication::highestId() === null) {
             return true;
@@ -295,17 +294,6 @@ class OutboxDispatcher
         }
 
         return $concurrency;
-    }
-
-    private function validateExceptionCooldown(): void
-    {
-        $cooldown = ConfigValue::parseInt(
-            $this->config->get('spoolrail.outbox.exception_cooldown', 300),
-        );
-
-        if ($cooldown === null || $cooldown < 0) {
-            throw ConfigurationException::invalidOutboxExceptionCooldown();
-        }
     }
 
     private function report(Throwable $exception): void

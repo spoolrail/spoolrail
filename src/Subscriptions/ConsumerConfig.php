@@ -22,22 +22,6 @@ class ConsumerConfig
         return $this->positiveInteger('idle_wait_milliseconds', 100);
     }
 
-    public function exceptionCooldown(): int
-    {
-        $value = ConfigValue::parseInt(
-            $this->config->get('spoolrail.consumer.exception_cooldown', 300),
-        );
-
-        if ($value === null || $value < 0) {
-            throw ConfigurationException::invalidConsumerSetting(
-                'exception_cooldown',
-                'must be a non-negative integer',
-            );
-        }
-
-        return $value;
-    }
-
     private function positiveInteger(string $setting, int $default): int
     {
         $value = ConfigValue::parseInt(

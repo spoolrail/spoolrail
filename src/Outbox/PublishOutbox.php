@@ -5,15 +5,12 @@ declare(strict_types=1);
 namespace Spoolrail\Spoolrail\Outbox;
 
 use Closure;
-use Illuminate\Contracts\Config\Repository;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Spoolrail\Spoolrail\Connection;
-use Spoolrail\Spoolrail\Exceptions\ConfigurationException;
 use Spoolrail\Spoolrail\Exceptions\InvalidMessageException;
 use Spoolrail\Spoolrail\Exceptions\OutboxException;
 use Spoolrail\Spoolrail\SpoolrailManager;
-use Spoolrail\Spoolrail\Support\ConfigValue;
 use Spoolrail\Spoolrail\Support\ThrottledReporter;
 use Throwable;
 
@@ -29,7 +26,6 @@ class PublishOutbox
     public function __construct(
         private SpoolrailManager $spoolrail,
         private ThrottledReporter $reporter,
-        private Repository $config,
     ) {}
 
     /**
@@ -37,22 +33,6 @@ class PublishOutbox
      */
     public function __invoke(OutboxAssignment $assignment, ?Closure $shouldContinue = null): bool
     {
-        return $this->publishAssignedLanes($assignment, $this->exceptionCooldown(), $shouldContinue);
-    }
-
-    public function stop(): void
-    {
-        $this->shouldStop = true;
-    }
-
-    /**
-     * @param  (Closure(): bool)|null  $shouldContinue
-     */
-    private function publishAssignedLanes(
-        OutboxAssignment $assignment,
-        int $cooldown,
-        ?Closure $shouldContinue,
-    ): bool {
         if (! $this->canContinue($shouldContinue)) {
             return true;
         }
@@ -76,7 +56,7 @@ class PublishOutbox
                 continue;
             }
 
-            if (! $this->publish($publication, $cooldown, $shouldContinue)) {
+            if (! $this->publish($publication, $shouldContinue)) {
                 $failed = true;
 
                 continue;
@@ -94,6 +74,11 @@ class PublishOutbox
         }
 
         return ! $failed;
+    }
+
+    public function stop(): void
+    {
+        $this->shouldStop = true;
     }
 
     /**
@@ -146,7 +131,6 @@ class PublishOutbox
      */
     private function publish(
         OutboxPublication $publication,
-        int $cooldown,
         ?Closure $shouldContinue,
     ): bool {
         try {
@@ -161,7 +145,7 @@ class PublishOutbox
             );
         } catch (Throwable $exception) {
             $this->recordFailure($publication, $exception);
-            $this->report($publication, $exception, $cooldown);
+            $this->report($publication, $exception);
 
             return false;
         }
@@ -169,7 +153,7 @@ class PublishOutbox
         try {
             $publication->delete();
         } catch (Throwable $exception) {
-            $this->reportDeletionFailure($publication, $exception, $cooldown);
+            $this->reportDeletionFailure($publication, $exception);
 
             return false;
         }
@@ -240,11 +224,8 @@ class PublishOutbox
     private function report(
         OutboxPublication $publication,
         Throwable $failure,
-        int $cooldown,
     ): void {
-        $this->reporter->reportException(
-            "spoolrail:outbox:$publication->id",
-            $cooldown,
+        $this->reporter->report(
             OutboxException::publicationFailed(
                 outboxId: $publication->id,
                 connectionName: $publication->connection,
@@ -252,17 +233,15 @@ class PublishOutbox
                 previous: $failure,
                 messageId: $this->messageId($publication),
             ),
+            per: $publication->id,
         );
     }
 
     private function reportDeletionFailure(
         OutboxPublication $publication,
         Throwable $failure,
-        int $cooldown,
     ): void {
-        $this->reporter->reportException(
-            "spoolrail:outbox:delete:$publication->id",
-            $cooldown,
+        $this->reporter->report(
             OutboxException::deletionFailed(
                 outboxId: $publication->id,
                 connectionName: $publication->connection,
@@ -270,6 +249,7 @@ class PublishOutbox
                 previous: $failure,
                 messageId: $this->messageId($publication),
             ),
+            per: $publication->id,
         );
     }
 
@@ -284,19 +264,6 @@ class PublishOutbox
         $id = $decoded['id'] ?? null;
 
         return is_string($id) && $id !== '' ? $id : null;
-    }
-
-    private function exceptionCooldown(): int
-    {
-        $cooldown = ConfigValue::parseInt(
-            $this->config->get('spoolrail.outbox.exception_cooldown', 300),
-        );
-
-        if ($cooldown === null || $cooldown < 0) {
-            throw ConfigurationException::invalidOutboxExceptionCooldown();
-        }
-
-        return $cooldown;
     }
 
     private function logRecovery(OutboxPublication $publication): void

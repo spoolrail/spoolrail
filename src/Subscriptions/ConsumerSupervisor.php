@@ -78,7 +78,6 @@ class ConsumerSupervisor
         $this->startProcess->ensureSupported();
         $processCount = $this->config->processes();
         $this->config->idleWaitMilliseconds();
-        $this->config->exceptionCooldown();
 
         return $processCount;
     }
@@ -107,7 +106,7 @@ class ConsumerSupervisor
             return true;
         }
 
-        $this->reportUnreportedFailure('preflight', $process);
+        $this->reportUnreportedFailure($process);
 
         return false;
     }
@@ -121,11 +120,9 @@ class ConsumerSupervisor
         try {
             return $this->startProcess->preflight($subscriptionNames, $writeOutput);
         } catch (Throwable $exception) {
-            $this->report(
-                'preflight',
-                hash('xxh128', implode(',', $subscriptionNames)),
-                ThrottledReporter::rootCauseClass($exception),
+            $this->reporter->report(
                 ConsumerException::consumerProcessCouldNotStart($subscriptionNames, $exception),
+                per: implode(',', $subscriptionNames),
             );
 
             return null;
@@ -174,14 +171,9 @@ class ConsumerSupervisor
         try {
             $process = ($this->startProcess)($consumer->subscriptionNames, $writeOutput);
         } catch (Throwable $exception) {
-            $this->report(
-                'start',
-                hash('xxh128', implode(',', $consumer->subscriptionNames)),
-                ThrottledReporter::rootCauseClass($exception),
-                ConsumerException::consumerProcessCouldNotStart(
-                    $consumer->subscriptionNames,
-                    $exception,
-                ),
+            $this->reporter->report(
+                ConsumerException::consumerProcessCouldNotStart($consumer->subscriptionNames, $exception),
+                per: implode(',', $consumer->subscriptionNames),
             );
             $consumer->markAsFailed($this->now());
 
@@ -211,11 +203,11 @@ class ConsumerSupervisor
             return;
         }
 
-        $this->reportUnreportedFailure('exit', $process);
+        $this->reportUnreportedFailure($process);
         $consumer->markAsFailed($this->now());
     }
 
-    private function reportUnreportedFailure(string $category, ConsumerProcess $process): void
+    private function reportUnreportedFailure(ConsumerProcess $process): void
     {
         $exception = $process->unreportedFailure();
 
@@ -223,11 +215,9 @@ class ConsumerSupervisor
             return;
         }
 
-        $this->report(
-            $category,
-            hash('xxh128', implode(',', $process->subscriptionNames)),
-            hash('xxh128', $exception->getMessage()),
+        $this->reporter->report(
             $exception,
+            per: $exception->getMessage(),
         );
     }
 
@@ -236,13 +226,11 @@ class ConsumerSupervisor
         try {
             $current = $this->terminationSignal->current();
         } catch (Throwable $exception) {
-            $this->report(
-                'termination',
-                'signal',
-                ThrottledReporter::rootCauseClass($exception),
+            $this->reporter->report(
                 $exception instanceof ConsumerException
                     ? $exception
                     : ConsumerException::terminationSignalCouldNotBeRead($exception),
+                per: 'termination signal',
             );
 
             return;
@@ -353,19 +341,6 @@ class ConsumerSupervisor
         } catch (Throwable) {
             // Shutdown must continue to the forced cleanup deadline.
         }
-    }
-
-    private function report(
-        string $category,
-        string $scopeKey,
-        string $causeKey,
-        ConsumerException $exception,
-    ): void {
-        $this->reporter->reportException(
-            "spoolrail:consumer:supervisor:$category:$scopeKey:$causeKey",
-            $this->config->exceptionCooldown(),
-            $exception,
-        );
     }
 
     protected function now(): float

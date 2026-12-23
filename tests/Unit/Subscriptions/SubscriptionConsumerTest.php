@@ -374,7 +374,7 @@ test('reports automatic discards independently for each subscription', function 
 test('reports automatic discards again after the configured cooldown', function (): void {
     // --- Arrange ---
     $this->freezeTime();
-    config()->set('spoolrail.consumer.exception_cooldown', 10);
+    config()->set('spoolrail.exception_cooldown', 10);
     $driver = new RuntimeDriver;
     $driver->batches['warehouse-orders'] = [[
         new Delivery('{broken', 'first', transportMessageId: 'first'),
@@ -411,7 +411,7 @@ test('reports automatic discards again after the configured cooldown', function 
 
 test('reports every automatic discard when the cooldown is disabled', function (): void {
     // --- Arrange ---
-    config()->set('spoolrail.consumer.exception_cooldown', 0);
+    config()->set('spoolrail.exception_cooldown', 0);
     $driver = new RuntimeDriver;
     $driver->batches['warehouse-orders'] = [[
         new Delivery('{broken', 'first'),
@@ -950,16 +950,16 @@ test('defers an in-progress handoff without acknowledging or reporting an except
     Log::shouldHaveReceived('warning')->once();
 });
 
-test('throttles repeated subscription failures by root cause class', function (): void {
+test('reports different invalid messages in one subscription while throttling repeats of the same problem', function (): void {
     // --- Arrange ---
-    config()->set('spoolrail.consumer.exception_cooldown', 60);
+    config()->set('spoolrail.exception_cooldown', 60);
     $driver = new RuntimeDriver;
-    $driver->receiveFailures['warehouse-orders'] = [
-        new RuntimeException('First failure.'),
-        new RuntimeException('Second failure.'),
-        new InvalidArgumentException('Different root cause.'),
+    $driver->batches['warehouse-orders'] = [
+        [new Delivery('{"id":"first-invalid-id"}', 'invalid-id')],
+        [new Delivery('{"id":"second-invalid-id"}', 'another-invalid-id')],
+        [new Delivery('{"id":"01890a5d-ac96-774b-bcd0-48f622f3e798","type":"order.created","payload":{},"published_at":"yesterday"}', 'invalid-timestamp')],
+        [runtimeDelivery('warehouse-recovered')],
     ];
-    $driver->batches['warehouse-orders'] = [[runtimeDelivery('warehouse-recovered')]];
     registerRuntimeDriver($driver);
     Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
         ->onConnection('runtime');
@@ -971,12 +971,17 @@ test('throttles repeated subscription failures by root cause class', function ()
     $consumer->consume(['warehouse-orders']);
 
     // --- Assert ---
-    expect($this->consumerFailures)->toHaveCount(2);
-    expect($this->consumerFailures[0]->getPrevious())->toBeInstanceOf(RuntimeException::class);
-    expect($this->consumerFailures[1]->getPrevious())->toBeInstanceOf(InvalidArgumentException::class);
+    expect($driver->released)->toBe(['invalid-id', 'another-invalid-id', 'invalid-timestamp']);
+    expect(array_map(
+        static fn (Throwable $failure): ?string => $failure->getPrevious()?->getMessage(),
+        $this->consumerFailures,
+    ))->toBe([
+        InvalidMessageException::invalidId()->getMessage(),
+        InvalidMessageException::invalidTimestamp()->getMessage(),
+    ]);
 });
 
-test('rejects mixed connections and invalid exception cooldown during resolution', function (): void {
+test('rejects mixed connections during resolution', function (): void {
     config()->set('spoolrail.connections.other', ['driver' => 'array']);
     Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
         ->onConnection('runtime');
@@ -987,11 +992,6 @@ test('rejects mixed connections and invalid exception cooldown during resolution
         ->toThrow(ConfigurationException::class, 'A consumer process cannot mix Spoolrail connections.');
     expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume(['warehouse-orders', 'billing-orders']))
         ->toThrow(ConfigurationException::class, 'A consumer process cannot mix Spoolrail connections.');
-
-    config()->set('spoolrail.consumer.exception_cooldown', -1);
-
-    expect(fn () => app(SubscriptionConsumer::class)->ensureCanConsume(['warehouse-orders']))
-        ->toThrow(ConfigurationException::class, 'consumer setting [exception_cooldown] must be a non-negative integer');
 });
 
 test('releases a batch returned after shutdown while draining prior work', function (): void {

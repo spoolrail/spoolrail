@@ -204,11 +204,6 @@ class ConfigurationException extends InvalidArgumentException implements Spoolra
         return new self('Spoolrail outbox concurrency must be a positive integer.');
     }
 
-    public static function invalidOutboxExceptionCooldown(): self
-    {
-        return new self('Spoolrail outbox exception cooldown must be a non-negative integer.');
-    }
-
     public static function unsupportedOutboxRuntime(string $reason): self
     {
         return new self("Spoolrail cannot run concurrent outbox workers because $reason");
@@ -219,11 +214,9 @@ class ConfigurationException extends InvalidArgumentException implements Spoolra
         return new self("Spoolrail publisher retry setting [$setting] must be a non-negative integer.");
     }
 
-    public static function invalidConsumerSetting(
-        string $setting,
-        string $requirement = 'must be a positive integer',
-    ): self {
-        return new self("Spoolrail consumer setting [$setting] $requirement.");
+    public static function invalidConsumerSetting(string $setting): self
+    {
+        return new self("Spoolrail consumer setting [$setting] must be a positive integer.");
     }
 
     public static function missingConsumerSubscriptions(): self

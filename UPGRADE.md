@@ -12,6 +12,10 @@ When upgrading across multiple versions, apply every version section strictly ne
 
 In a published `config/spoolrail.php`, rename `publisher_confirm_timeout` to `publish_timeout` on every RabbitMQ connection. The old key is ignored without an error.
 
+#### One `exception_cooldown` setting
+
+A top-level `exception_cooldown` in `config/spoolrail.php` replaces `consumer.exception_cooldown` and `outbox.exception_cooldown`. Remove both old keys, which are now ignored without an error. The default is now `60` seconds instead of `300`.
+
 ### Behavioral changes and deployment notes
 
 #### Publication attempts time out after 10 seconds
