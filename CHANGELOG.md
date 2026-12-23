@@ -1,6 +1,17 @@
 # Changelog
 
-## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.11.0...HEAD)
+## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.11.1...HEAD)
+
+## [v0.11.1](https://github.com/spoolrail/spoolrail/compare/v0.11.0...v0.11.1) - 2026-12-23
+
+### Changed
+
+- Require Laravel 12.10+ for its transaction rollback callbacks https://github.com/spoolrail/spoolrail/pull/83
+
+### Fixed
+
+- Report listener and header callback failures when the surrounding transaction rolls back https://github.com/spoolrail/spoolrail/pull/83
+- Stop those failures from interrupting publishing and queue handoff in applications without a database https://github.com/spoolrail/spoolrail/pull/83
 
 ## [v0.11.0](https://github.com/spoolrail/spoolrail/compare/v0.10.0...v0.11.0) - 2026-12-23
 
