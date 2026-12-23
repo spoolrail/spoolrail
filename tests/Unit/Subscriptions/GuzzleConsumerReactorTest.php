@@ -62,7 +62,7 @@ test('stops waiting for a pending operation that outlasts the shutdown limit', f
 
     // --- Assert ---
     expect($completed)->toBeFalse();
-    expect($elapsedSeconds)->toBeGreaterThanOrEqual(1.0)->toBeLessThan(2.0);
+    expect($elapsedSeconds)->toBeGreaterThanOrEqual(2.0)->toBeLessThan(3.0);
 });
 
 test('suppresses queued completion callbacks after pending operations are cancelled', function (): void {

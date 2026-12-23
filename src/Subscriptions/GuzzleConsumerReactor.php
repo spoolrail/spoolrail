@@ -19,7 +19,7 @@ class GuzzleConsumerReactor
 
     private const int SPIN_BACKOFF_MICROSECONDS = 10_000;
 
-    private const int SHUTDOWN_WAIT_NANOSECONDS = 1_000_000_000;
+    private const int SHUTDOWN_WAIT_NANOSECONDS = 2_000_000_000;
 
     /** @var array<int, PromiseInterface> */
     private array $pending = [];

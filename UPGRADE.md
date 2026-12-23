@@ -31,6 +31,10 @@ New RabbitMQ queues are declared with `x-single-active-consumer`, so messages st
 - **Keep the queues.** Set `'single_active_consumer' => false` on the RabbitMQ connection in `config/spoolrail.php`. Behavior stays the same as before.
 - **Recreate the queues.** Pause publishers, let consumers drain the queues, then stop the consumers and delete the queues. Run `spoolrail:ensure-topology` and start the consumers before resuming publishers, because RabbitMQ drops messages published while a queue is missing.
 
+#### Google Pub/Sub exactly-once delivery is disabled by default
+
+Spoolrail still skips duplicates itself. `exactly_once` now defaults to `false`, because combining it with message ordering limited delivery to one or two messages per second for each ordering key. If your published `config/spoolrail.php` contains `'exactly_once' => true`, change it to `false`. Then run `php artisan spoolrail:ensure-topology` to update existing subscriptions.
+
 ## v0.10.0
 
 ### Breaking API changes

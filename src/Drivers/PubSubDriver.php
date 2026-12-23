@@ -648,8 +648,7 @@ class PubSubDriver implements CanBatchSettlement, CanClose, CanManageTopology, C
     private function exactlyOnceAckIdFailureMetadata(Throwable $exception): ?array
     {
         if (
-            ! $this->config->exactlyOnce()
-            || ! $exception instanceof ApiException
+            ! $exception instanceof ApiException
             || $exception->getCode() !== Code::INVALID_ARGUMENT
             || $exception->getReason() !== self::EXACTLY_ONCE_ACKID_FAILURE
         ) {

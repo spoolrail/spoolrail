@@ -78,12 +78,12 @@ readonly class ConnectionConfig
 
     public function exactlyOnce(): bool
     {
-        return $this->boolean('exactly_once', true);
+        return $this->boolean('exactly_once', false);
     }
 
     public function receiveBatchSize(): int
     {
-        $value = ConfigValue::parseInt($this->config['receive_batch_size'] ?? 10);
+        $value = ConfigValue::parseInt($this->config['receive_batch_size'] ?? 25);
 
         if ($value === null || $value < 1 || $value > 1_000) {
             $this->reject('receive_batch_size', 'must be an integer from 1 through 1000');
