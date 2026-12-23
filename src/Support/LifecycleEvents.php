@@ -16,7 +16,7 @@ class LifecycleEvents
         try {
             event($event);
         } catch (Throwable $exception) {
-            app(ThrottledReporter::class)->reportAfterCommit($exception, per: $event::class);
+            app(ThrottledReporter::class)->reportAfterTransaction($exception, per: $event::class);
         }
     }
 }

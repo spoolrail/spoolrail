@@ -246,6 +246,56 @@ test('reports a failing observer only after the surrounding transaction commits'
     $exceptions->assertReportedCount(1);
 });
 
+test('reports a failing observer when the surrounding transaction rolls back', function (): void {
+    $exceptions = Exceptions::fake();
+    Event::listen(MessageStaging::class, static fn (): never => throw new RuntimeException('Observer failed.'));
+
+    DB::beginTransaction();
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 42]));
+    $exceptions->assertNothingReported();
+    DB::rollBack();
+
+    $exceptions->assertReportedCount(1);
+});
+
+test('reports a failing observer only after the outermost transaction finishes when a nested one rolls back', function (): void {
+    $exceptions = Exceptions::fake();
+    Event::listen(MessageStaging::class, static fn (): never => throw new RuntimeException('Observer failed.'));
+
+    DB::beginTransaction();
+    DB::beginTransaction();
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 42]));
+    DB::rollBack();
+    $exceptions->assertNothingReported();
+    DB::commit();
+
+    $exceptions->assertReportedCount(1);
+});
+
+test('reports a failing observer without interrupting publication when no default database connection is configured', function (): void {
+    config()->set('spoolrail.outbox.enabled', false);
+    config()->set('database.default');
+    $exceptions = Exceptions::fake();
+    $failure = new RuntimeException('Observer failed.');
+    Event::listen(MessagePublished::class, static fn (): never => throw $failure);
+
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 42]));
+
+    expect($exceptions->reported())->toBe([$failure]);
+});
+
+test('reports a failing observer without interrupting publication when the database service provider is not registered', function (): void {
+    config()->set('spoolrail.outbox.enabled', false);
+    app()->offsetUnset('db.transactions');
+    $exceptions = Exceptions::fake();
+    $failure = new RuntimeException('Observer failed.');
+    Event::listen(MessagePublished::class, static fn (): never => throw $failure);
+
+    Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 42]));
+
+    expect($exceptions->reported())->toBe([$failure]);
+});
+
 test('publishes without reporting a failing observer when the cache is unavailable', function (): void {
     config()->set('cache.default', 'database');
     $exceptions = Exceptions::fake();
