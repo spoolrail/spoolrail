@@ -114,7 +114,7 @@ test('limits SNS publications to the publish timeout and leaves SQS receives on 
 
     // --- Act ---
     $driver->publish('orders', snsSqsMessageBody(), []);
-    $driver->receive('orders', static function (): void {}, static fn (Throwable $exception) => throw $exception);
+    $driver->receive('orders', static function (): void {}, static fn (Throwable $exception): never => throw $exception);
     $driver->waitForConsumerIo();
 
     // --- Assert ---

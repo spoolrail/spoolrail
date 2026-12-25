@@ -316,7 +316,7 @@ test('keeps a second RabbitMQ consumer on standby until the active consumer disc
             static function (array $deliveries) use (&$received): void {
                 $received = $deliveries;
             },
-            static fn (Throwable $exception) => throw $exception,
+            static fn (Throwable $exception): never => throw $exception,
         );
 
         while ($received === null) {

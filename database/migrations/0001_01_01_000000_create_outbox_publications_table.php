@@ -21,7 +21,8 @@ return new class extends Migration
             $table->id();
             $table->string('connection');
             $table->string('topic', 251);
-            $table->json('message');
+            // Stored as text because JSON columns and casts can alter the encoded message.
+            $table->longText('message');
             $table->json('headers');
             $table->string('ordering_key', 128)->nullable();
             $table->string('last_error', 500)->nullable();
