@@ -1,6 +1,21 @@
 # Changelog
 
-## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.11.1...HEAD)
+## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.12.0...HEAD)
+
+## [v0.12.0](https://github.com/spoolrail/spoolrail/compare/v0.11.1...v0.12.0) - 2026-12-26
+
+### Added
+
+- Support registering multiple `Spoolrail::discardInvalidMessagesWhen()` callbacks, discarding an invalid message as soon as any callback returns `true` instead of overwriting earlier callbacks https://github.com/spoolrail/spoolrail/pull/85
+
+### Changed
+
+- Store outbox messages as `longText` instead of `json` and publish them verbatim so nested empty objects and numeric-keyed objects reach the broker unchanged https://github.com/spoolrail/spoolrail/pull/84
+- Reject emoji and disallowed control characters in message header values upfront so headers stay portable https://github.com/spoolrail/spoolrail/pull/86
+
+### Fixed
+
+- Look up AWS SQS queues directly via `GetQueueUrl` instead of `ListQueues` during `spoolrail:ensure-topology` so eventual consistency does not miss existing queues or bypass FIFO/standard conflict checks https://github.com/spoolrail/spoolrail/pull/86
 
 ## [v0.11.1](https://github.com/spoolrail/spoolrail/compare/v0.11.0...v0.11.1) - 2026-12-23
 

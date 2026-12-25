@@ -6,6 +6,8 @@ When upgrading across multiple versions, apply every version section strictly ne
 
 ## Unreleased
 
+## v0.12.0
+
 ### Behavioral changes and deployment notes
 
 #### Outbox messages are stored as text
