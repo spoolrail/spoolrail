@@ -14,9 +14,17 @@ trait InteractsWithExternalServices
 
     protected string $externalResourceStem;
 
+    protected string $externalRunId;
+
     protected string $externalSubscription;
 
     protected string $externalTopic;
+
+    /** @var list<string> */
+    protected array $externalTopics = [];
+
+    /** @var list<string> */
+    protected array $externalSubscriptions = [];
 
     protected function setUpExternalTestEnvironment(): void
     {
@@ -31,14 +39,33 @@ trait InteractsWithExternalServices
 
         Dotenv::createUnsafeMutable($path, '.env.external')->load();
 
-        $runId = bin2hex(random_bytes(4));
+        $this->externalRunId = bin2hex(random_bytes(4));
+        $this->externalTopics = [];
+        $this->externalSubscriptions = [];
 
         $this->externalPrefix = 'spoolrail-tests';
         $this->externalResourceStem = "$this->externalPrefix--";
-        $this->externalTopic = "{$this->externalResourceStem}$runId-events";
-        $this->externalSubscription = "consumer-$runId";
+        $this->externalTopic = $this->externalTopicName('events');
+        $this->externalSubscription = "consumer-$this->externalRunId";
+        $this->externalSubscriptions[] = $this->externalSubscription;
 
         config()->set('spoolrail.prefix', $this->externalPrefix);
+    }
+
+    protected function externalTopicName(string $suffix): string
+    {
+        $topic = "{$this->externalResourceStem}{$this->externalRunId}-$suffix";
+        $this->externalTopics[] = $topic;
+
+        return $topic;
+    }
+
+    protected function externalSubscriptionName(string $suffix): string
+    {
+        $subscription = "consumer-{$this->externalRunId}-$suffix";
+        $this->externalSubscriptions[] = $subscription;
+
+        return $subscription;
     }
 
     /**

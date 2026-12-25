@@ -50,7 +50,9 @@ class InvalidMessageException extends InvalidArgumentException implements Spoolr
 
     public static function invalidHeaderValue(string $key): self
     {
-        return new self("Message header [$key] must have a non-empty valid UTF-8 value.");
+        return new self(
+            "Message header [$key] must be a non-empty string using only portable UTF-8 characters (no emoji or control characters).",
+        );
     }
 
     public static function headerValueTooLong(string $key, int $limit = 1_024): self

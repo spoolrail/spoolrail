@@ -163,11 +163,10 @@ class Topology implements CanManageTopology
      */
     private function buildPlan(array $subscriptions, string $ownershipPrefix): PendingTopology
     {
-        $queueUrls = $this->ownedQueueUrls($ownershipPrefix);
         $plan = new PendingTopology($this->sns, $this->sqs);
 
         foreach ($subscriptions as $subscription) {
-            $this->planSubscription($plan, $subscription, $ownershipPrefix, $queueUrls);
+            $this->planSubscription($plan, $subscription, $ownershipPrefix);
         }
 
         if ($plan->createsResources()) {
@@ -177,14 +176,10 @@ class Topology implements CanManageTopology
         return $plan;
     }
 
-    /**
-     * @param  array<string, string>  $queueUrls
-     */
     private function planSubscription(
         PendingTopology $plan,
         Subscription $subscription,
         string $ownershipPrefix,
-        array $queueUrls,
     ): void {
         $topicName = ResourceName::topic($subscription->topic(), $this->config->fifo());
         $topicArn = ResourceName::topicArn($this->config, $subscription->topic());
@@ -200,21 +195,17 @@ class Topology implements CanManageTopology
         );
         $queueArn = ResourceName::queueArn($this->config, $queueName);
 
-        $this->ensureOtherQueueTypeIsAbsent($queueUrls, $queueName, $otherQueueName);
+        $this->ensureOtherQueueTypeIsAbsent($queueName, $otherQueueName);
         $this->planTopic($plan, $topicName, $topicArn);
-        $this->planQueue($plan, $queueUrls[$queueName] ?? null, $queueName, $queueArn, $topicArn);
+        $this->planQueue($plan, $queueName, $queueArn, $topicArn);
         $this->planRoute($plan, $topicArn, $queueName, $queueArn);
     }
 
-    /**
-     * @param  array<string, string>  $queueUrls
-     */
     private function ensureOtherQueueTypeIsAbsent(
-        array $queueUrls,
         string $expectedQueueName,
         string $otherQueueName,
     ): void {
-        if (isset($queueUrls[$otherQueueName])) {
+        if ($this->findQueueUrl($otherQueueName) !== null) {
             throw TopologyException::conflictingSqsQueueType($otherQueueName, $expectedQueueName);
         }
     }
@@ -243,12 +234,14 @@ class Topology implements CanManageTopology
 
     private function planQueue(
         PendingTopology $plan,
-        ?string $queueUrl,
         string $queueName,
         string $queueArn,
         string $topicArn,
     ): void {
-        if ($queueUrl === null) {
+        $queueUrl = $this->findQueueUrl($queueName);
+        $attributes = $queueUrl !== null ? $this->findQueueAttributes($queueUrl) : null;
+
+        if ($queueUrl === null || $attributes === null) {
             $policy = $this->queuePolicy->withRoute($queueName, null, $queueArn, $topicArn);
 
             $plan->addQueue(
@@ -262,7 +255,6 @@ class Topology implements CanManageTopology
             return;
         }
 
-        $attributes = $this->queueAttributes($queueUrl);
         $this->ensureQueueArnMatches($queueName, $queueArn, $attributes);
         $this->ensureQueueIsCompatible($queueName, $attributes);
         $updates = [];
@@ -420,17 +412,6 @@ class Topology implements CanManageTopology
     /**
      * @return array<string, string>
      */
-    private function queueAttributes(string $queueUrl): array
-    {
-        return $this->stringMap($this->sqs->getQueueAttributes([
-            'QueueUrl' => $queueUrl,
-            'AttributeNames' => ['All'],
-        ])->get('Attributes'));
-    }
-
-    /**
-     * @return array<string, string>
-     */
     private function ownedQueueUrls(string $ownershipPrefix): array
     {
         $owned = [];
@@ -472,7 +453,10 @@ class Topology implements CanManageTopology
     private function findQueueAttributes(string $queueUrl): ?array
     {
         try {
-            return $this->queueAttributes($queueUrl);
+            $attributes = $this->sqs->getQueueAttributes([
+                'QueueUrl' => $queueUrl,
+                'AttributeNames' => ['All'],
+            ])->get('Attributes');
         } catch (AwsException $exception) {
             if ($this->isNonExistentQueue($exception)) {
                 return null;
@@ -480,6 +464,8 @@ class Topology implements CanManageTopology
 
             throw $exception;
         }
+
+        return $this->stringMap($attributes);
     }
 
     private function findQueueUrl(string $queueName): ?string
