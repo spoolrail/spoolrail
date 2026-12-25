@@ -6,6 +6,18 @@ When upgrading across multiple versions, apply every version section strictly ne
 
 ## Unreleased
 
+### Behavioral changes and deployment notes
+
+#### Outbox messages are stored as text
+
+If you use the outbox, add this migration when you update the package:
+
+```php
+Schema::table('outbox_publications', function (Blueprint $table): void {
+    $table->longText('message')->change();
+});
+```
+
 ## v0.11.0
 
 ### Configuration changes

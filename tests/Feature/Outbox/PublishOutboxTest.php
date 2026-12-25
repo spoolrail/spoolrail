@@ -103,7 +103,7 @@ test('publishes committed rows and removes them after broker acceptance', functi
     expect(DB::table('outbox_publications')->count())->toBe(0);
 });
 
-test('preserves empty object payloads and compacts stored JSON when dispatching from the outbox', function (): void {
+test('publishes the staged message body unchanged', function (): void {
     // --- Arrange ---
     config()->set('spoolrail.connections.events', ['driver' => 'recording']);
     CarbonImmutable::setTestNow('2026-08-06 10:11:12.345000 UTC');
@@ -112,28 +112,21 @@ test('preserves empty object payloads and compacts stored JSON when dispatching 
     $driver = Mockery::mock(Driver::class);
     $driver->allows('consume');
     $driver->shouldReceive('publish')
-        ->twice()
+        ->once()
         ->andReturnUsing(function (string $topic, string $body) use (&$bodies): void {
             $bodies[] = $body;
         });
     Spoolrail::extend('recording', static fn (): Driver => $driver);
 
-    $empty = Spoolrail::connection('events')->publish(
+    $message = Spoolrail::connection('events')->publish(
         'orders',
-        Message::make('order.created', []),
+        Message::make('order.created', [
+            'metadata' => new stdClass,
+            'quantities' => (object) ['0' => 2],
+            'tags' => [],
+        ]),
     );
     $stagedBody = (string) DB::table('outbox_publications')->sole()->message;
-
-    DB::table('outbox_publications')->insert([
-        'connection' => 'events',
-        'topic' => 'orders',
-        'message' => '{"id": "01890a5d-ac96-774b-bcd0-48f622f3e798", "type": "order.updated", "payload": {}, "published_at": "2026-08-06T10:11:12.345000Z"}',
-        'headers' => '[]',
-        'ordering_key' => null,
-        'last_error' => null,
-        'created_at' => now(),
-        'updated_at' => now(),
-    ]);
 
     // --- Act ---
     $exitCode = $this->artisan('spoolrail:publish')->run();
@@ -141,12 +134,9 @@ test('preserves empty object payloads and compacts stored JSON when dispatching 
     // --- Assert ---
     expect($exitCode)->toBe(0);
     expect($stagedBody)->toBe(
-        '{"id":"'.$empty->id.'","type":"order.created","payload":{},"published_at":"2026-08-06T10:11:12.345000Z"}',
+        '{"id":"'.$message->id.'","type":"order.created","payload":{"metadata":{},"quantities":{"0":2},"tags":[]},"published_at":"2026-08-06T10:11:12.345000Z"}',
     );
-    expect($bodies)->toBe([
-        '{"id":"'.$empty->id.'","type":"order.created","payload":{},"published_at":"2026-08-06T10:11:12.345000Z"}',
-        '{"id":"01890a5d-ac96-774b-bcd0-48f622f3e798","type":"order.updated","payload":{},"published_at":"2026-08-06T10:11:12.345000Z"}',
-    ]);
+    expect($bodies)->toBe([$stagedBody]);
     expect(DB::table('outbox_publications')->count())->toBe(0);
 });
 

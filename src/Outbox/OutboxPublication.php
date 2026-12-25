@@ -75,7 +75,6 @@ class OutboxPublication extends Model
     protected function casts(): array
     {
         return [
-            // Keep `message` as raw wire JSON because Eloquent's json cast turns {} into PHP [], which hurts interoperability.
             'headers' => 'json',
             'head_id' => 'integer',
             'backlog_size' => 'integer',
