@@ -57,8 +57,8 @@ class SpoolrailManager
 
     private HeaderTransformer $headerTransformer;
 
-    /** @var (Closure(array<array-key, mixed>, TransportContext): bool)|null */
-    private ?Closure $discardInvalidMessagesCallback = null;
+    /** @var list<Closure(array<array-key, mixed>, TransportContext): bool> */
+    private array $discardInvalidMessagesCallbacks = [];
 
     public function __construct(
         private Application $app,
@@ -93,7 +93,7 @@ class SpoolrailManager
     /** @param Closure(array<array-key, mixed>, TransportContext): bool $callback */
     public function discardInvalidMessagesWhen(Closure $callback): void
     {
-        $this->discardInvalidMessagesCallback = $callback;
+        $this->discardInvalidMessagesCallbacks[] = $callback;
     }
 
     /**
@@ -103,8 +103,10 @@ class SpoolrailManager
      */
     public function shouldDiscardInvalidMessage(array $envelope, TransportContext $transport): bool
     {
-        return $this->discardInvalidMessagesCallback instanceof Closure
-            && ($this->discardInvalidMessagesCallback)($envelope, $transport) === true;
+        return array_any(
+            $this->discardInvalidMessagesCallbacks,
+            static fn (Closure $callback): bool => $callback($envelope, $transport) === true,
+        );
     }
 
     public function forgetConnection(?string $name = null): void
