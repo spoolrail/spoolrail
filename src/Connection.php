@@ -420,7 +420,7 @@ class Connection
             throw InvalidMessageException::headerValueMustBeString($key);
         }
 
-        if (preg_match('/./su', $value) !== 1) {
+        if (preg_match('/\A[\x09\x0A\x0D\x{0020}-\x{D7FF}\x{E000}-\x{FFFD}]+\z/u', $value) !== 1) {
             throw InvalidMessageException::invalidHeaderValue($key);
         }
 

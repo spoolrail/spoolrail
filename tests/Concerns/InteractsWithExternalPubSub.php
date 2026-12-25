@@ -6,6 +6,7 @@ namespace Spoolrail\Spoolrail\Tests\Concerns;
 
 use Google\Cloud\PubSub\PubSubClient;
 use Google\Cloud\PubSub\Subscription;
+use Google\Cloud\PubSub\Topic;
 use Illuminate\Support\Str;
 use RuntimeException;
 use Spoolrail\Spoolrail\PubSub\ConnectionConfig;
@@ -17,7 +18,7 @@ trait InteractsWithExternalPubSub
 {
     use InteractsWithExternalServices;
 
-    private PubSubClient $externalPubSub;
+    protected PubSubClient $externalPubSub;
 
     protected function setUpInteractsWithExternalPubSub(): void
     {
@@ -41,10 +42,20 @@ trait InteractsWithExternalPubSub
         $this->deleteExternalPubSubResources();
     }
 
-    protected function externalPubSubSubscription(): Subscription
+    protected function externalPubSubTopic(?string $topic = null): Topic
+    {
+        return $this->externalPubSub->topic(
+            ResourceName::topic($topic ?? $this->externalTopic),
+        );
+    }
+
+    protected function externalPubSubSubscription(?string $subscription = null): Subscription
     {
         return $this->externalPubSub->subscription(
-            ResourceName::subscription($this->externalPrefix, $this->externalSubscription),
+            ResourceName::subscription(
+                $this->externalPrefix,
+                $subscription ?? $this->externalSubscription,
+            ),
         );
     }
 
@@ -59,7 +70,7 @@ trait InteractsWithExternalPubSub
             'credentials' => $this->requiredExternalEnvironment('SPOOLRAIL_GOOGLE_CREDENTIALS'),
             'endpoint' => $this->externalPubSubEndpoint(),
             'message_ordering' => true,
-            'exactly_once' => true,
+            'exactly_once' => false,
         ];
     }
 

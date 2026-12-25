@@ -44,7 +44,8 @@ test('plans before creating high-throughput FIFO resources and a raw fanout rout
         },
     );
     $sqsHandler = new MockHandler([
-        new Result(['QueueUrls' => []]),
+        sqsMissingQueueException(),
+        sqsMissingQueueException(),
         function ($command) use (&$sqsCommands): Result {
             $sqsCommands[] = [$command->getName(), $command->toArray()];
 
@@ -70,7 +71,7 @@ test('plans before creating high-throughput FIFO resources and a raw fanout rout
     // --- Assert ---
     expect($commandsBeforeApply)->toBe([
         'GetTopicAttributes',
-        'ListQueues',
+        'GetQueueUrl',
         'GetCallerIdentity',
     ]);
     expect($snsCommands[0][0])->toBe('CreateTopic');
@@ -144,7 +145,10 @@ test('plans one shared topic with independent queues for multiple subscriptions'
         },
     );
     $sqsHandler = new MockHandler([
-        new Result(['QueueUrls' => []]),
+        sqsMissingQueueException(),
+        sqsMissingQueueException(),
+        sqsMissingQueueException(),
+        sqsMissingQueueException(),
         function ($command) use (&$sqsCommands): Result {
             $sqsCommands[] = [$command->getName(), $command->toArray()];
 
@@ -217,7 +221,8 @@ test('adds a raw route to existing resources without replacing unrelated queue p
         new Result(['SubscriptionArn' => 'arn:aws:sns:subscription']),
     ]);
     $sqsHandler = new MockHandler([
-        new Result(['QueueUrls' => [$queueUrl]]),
+        sqsMissingQueueException(),
+        new Result(['QueueUrl' => $queueUrl]),
         new Result(['Attributes' => [
             'QueueArn' => $queueArn,
             'FifoQueue' => 'true',
@@ -262,6 +267,69 @@ test('adds a raw route to existing resources without replacing unrelated queue p
     ]);
 });
 
+test('treats a stale queue URL whose GetQueueAttributes reports a missing queue as absent and plans creation', function (): void {
+    // --- Arrange ---
+    $queueUrl = 'http://localhost:4566/123456789012/application-a--warehouse.fifo';
+    $sqsCommands = [];
+    $snsCommands = [];
+    $snsHandler = new MockHandler([
+        new Result(['Attributes' => [
+            'FifoTopic' => 'true',
+            'FifoThroughputScope' => 'MessageGroup',
+        ]]),
+        new Result(['Subscriptions' => []]),
+        function ($command) use (&$snsCommands): Result {
+            $snsCommands[] = [$command->getName(), $command->toArray()];
+
+            return new Result(['SubscriptionArn' => 'arn:aws:sns:subscription']);
+        },
+    ]);
+    $sqsHandler = new MockHandler([
+        function ($command) use (&$sqsCommands): never {
+            $sqsCommands[] = [$command->getName(), $command->toArray()];
+
+            throw sqsMissingQueueException();
+        },
+        function ($command) use (&$sqsCommands, $queueUrl): Result {
+            $sqsCommands[] = [$command->getName(), $command->toArray()];
+
+            return new Result(['QueueUrl' => $queueUrl]);
+        },
+        function ($command) use (&$sqsCommands): never {
+            $sqsCommands[] = [$command->getName(), $command->toArray()];
+
+            throw sqsMissingQueueException('GetQueueAttributes');
+        },
+        function ($command) use (&$sqsCommands, $queueUrl): Result {
+            $sqsCommands[] = [$command->getName(), $command->toArray()];
+
+            return new Result(['QueueUrl' => $queueUrl]);
+        },
+    ]);
+    $stsHandler = new MockHandler([
+        new Result(['Account' => '123456789012']),
+    ]);
+    $topology = snsSqsTopology(
+        new SnsClient(snsSqsTopologyClientOptions($snsHandler)),
+        $sqsHandler,
+        $stsHandler,
+    );
+
+    // --- Act ---
+    $topology->planSync([snsSqsSubscription()], 'application-a')->apply();
+
+    // --- Assert ---
+    expect(array_column($sqsCommands, 0))->toBe([
+        'GetQueueUrl',
+        'GetQueueUrl',
+        'GetQueueAttributes',
+        'CreateQueue',
+    ]);
+    expect($sqsCommands[3][1]['QueueName'])->toBe('application-a--warehouse.fifo');
+    expect($stsHandler->getLastCommand()->getName())->toBe('GetCallerIdentity');
+    expect(array_column($snsCommands, 0))->toBe(['Subscribe']);
+});
+
 test('rejects an existing SNS route without raw message delivery', function (): void {
     // --- Arrange ---
     $topicArn = 'arn:aws:sns:us-east-1:123456789012:orders.fifo';
@@ -291,7 +359,8 @@ test('rejects an existing SNS route without raw message delivery', function (): 
         new Result(['Attributes' => ['RawMessageDelivery' => 'false']]),
     ]);
     $sqsHandler = new MockHandler([
-        new Result(['QueueUrls' => [$queueUrl]]),
+        sqsMissingQueueException(),
+        new Result(['QueueUrl' => $queueUrl]),
         new Result(['Attributes' => [
             'QueueArn' => $queueArn,
             'FifoQueue' => 'true',
@@ -327,7 +396,7 @@ test('rejects normal-throughput FIFO topics without mutating them', function ():
         ]]),
     ]);
     $sqsHandler = new MockHandler([
-        new Result(['QueueUrls' => []]),
+        sqsMissingQueueException(),
     ]);
     $topology = snsSqsTopology(
         new SnsClient(snsSqsTopologyClientOptions($snsHandler)),
@@ -341,7 +410,7 @@ test('rejects normal-throughput FIFO topics without mutating them', function ():
     // --- Assert ---
     expect($action)->toThrow(TopologyException::class, 'FifoThroughputScope');
     expect($snsHandler->getLastCommand()->getName())->toBe('GetTopicAttributes');
-    expect($sqsHandler->getLastCommand()->getName())->toBe('ListQueues');
+    expect($sqsHandler->getLastCommand()->getName())->toBe('GetQueueUrl');
 });
 
 test('rejects normal-throughput FIFO queues without mutating them', function (): void {
@@ -355,7 +424,8 @@ test('rejects normal-throughput FIFO queues without mutating them', function ():
         new Result(['Subscriptions' => []]),
     ]);
     $sqsHandler = new MockHandler([
-        new Result(['QueueUrls' => [$queueUrl]]),
+        sqsMissingQueueException(),
+        new Result(['QueueUrl' => $queueUrl]),
         new Result(['Attributes' => [
             'QueueArn' => 'arn:aws:sqs:us-east-1:123456789012:application-a--warehouse.fifo',
             'FifoQueue' => 'true',
@@ -388,7 +458,8 @@ test('refuses to create resources with credentials from the wrong owning account
         ['response' => new Response(404), 'code' => 'NotFound'],
     ));
     $sqsHandler = new MockHandler([
-        new Result(['QueueUrls' => []]),
+        sqsMissingQueueException(),
+        sqsMissingQueueException(),
     ]);
     $stsHandler = new MockHandler([
         new Result(['Account' => '999999999999']),
@@ -404,7 +475,7 @@ test('refuses to create resources with credentials from the wrong owning account
         'credentials for resource-owning account [123456789012]',
     );
     expect($snsHandler->getLastCommand()->getName())->toBe('GetTopicAttributes');
-    expect($sqsHandler->getLastCommand()->getName())->toBe('ListQueues');
+    expect($sqsHandler->getLastCommand()->getName())->toBe('GetQueueUrl');
     expect($stsHandler->getLastCommand()->getName())->toBe('GetCallerIdentity');
 });
 
@@ -413,7 +484,7 @@ test('requests a topology retry when AWS discovery is rate limited', function ()
     $commandClient = new SqsClient(snsSqsTopologyClientOptions(new MockHandler));
     $failure = new AwsException(
         'Rate exceeded.',
-        $commandClient->getCommand('ListQueues'),
+        $commandClient->getCommand('GetQueueUrl'),
         [
             'response' => new Response(400),
             'code' => 'ThrottlingException',
@@ -447,7 +518,7 @@ test('requests a topology retry when AWS discovery loses its response', function
     $commandClient = new SqsClient(snsSqsTopologyClientOptions(new MockHandler));
     $failure = new AwsException(
         'Connection reset.',
-        $commandClient->getCommand('ListQueues'),
+        $commandClient->getCommand('GetQueueUrl'),
     );
     $sqsHandler = new MockHandler([$failure]);
     $topology = snsSqsTopology(
@@ -473,7 +544,7 @@ test('requests a topology retry when AWS discovery loses its response', function
 });
 
 test('passes through ConfigurationException during AWS synchronization planning', function (): void {
-    $sqsHandler = new MockHandler([new Result(['QueueUrls' => []])]);
+    $sqsHandler = new MockHandler;
     $topology = snsSqsTopology(
         new SnsClient(snsSqsTopologyClientOptions(new MockHandler)),
         $sqsHandler,
@@ -484,6 +555,7 @@ test('passes through ConfigurationException during AWS synchronization planning'
         [snsSqsSubscription('s'.str_repeat('u', 49))],
         'p'.str_repeat('r', 23),
     ))->toThrow(ConfigurationException::class, '80-byte transport limit');
+    expect($sqsHandler->getLastCommand())->toBeNull();
 });
 
 test('treats a missing SQS queue as already deleted during subscription deletion', function (string $errorCode): void {
@@ -704,5 +776,18 @@ function snsSqsSubscription(string $name = 'warehouse'): Subscription
         $name,
         RecordingMessageHandler::class,
         static function (): void {},
+    );
+}
+
+function sqsMissingQueueException(
+    string $command = 'GetQueueUrl',
+    string $errorCode = 'AWS.SimpleQueueService.NonExistentQueue',
+): AwsException {
+    $client = new SqsClient(snsSqsTopologyClientOptions(new MockHandler));
+
+    return new AwsException(
+        'The specified queue does not exist.',
+        $client->getCommand($command),
+        ['response' => new Response(400), 'code' => $errorCode],
     );
 }

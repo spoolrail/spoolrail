@@ -596,6 +596,30 @@ test('accepts ten headers at their portable key and value boundaries', function 
     expect(strlen($headers[array_key_first($headers)]))->toBe(1_024);
 });
 
+test('accepts portable UTF-8 and whitespace header values', function (): void {
+    // --- Arrange ---
+    $headers = [
+        'greeting' => 'Привіт',
+        'whitespace' => "line-1\tcol-2\r\nline-2",
+        'del' => "before\x7Fafter",
+        'bmp-edges' => "\u{D7FF}\u{E000}\u{FFFD}",
+    ];
+    $publishedHeaders = null;
+    $driver = Mockery::mock(Driver::class);
+    $driver->expects('publish')
+        ->once()
+        ->andReturnUsing(function (string $topic, string $body, array $actualHeaders) use (&$publishedHeaders): void {
+            $publishedHeaders = $actualHeaders;
+        });
+    $connection = new Connection($driver, new MessageEnvelope);
+
+    // --- Act ---
+    $connection->publish('orders', Message::make('order.created', []), $headers);
+
+    // --- Assert ---
+    expect($publishedHeaders)->toBe($headers);
+});
+
 test('rejects an eleventh header before driver I/O', function (): void {
     $driver = Mockery::mock(Driver::class);
     $driver->shouldNotReceive('publish');
@@ -666,8 +690,14 @@ test('rejects header values outside the portable string contract before driver I
     ))->toThrow(InvalidMessageException::class, $message);
 })->with([
     'non-string' => [42, 'must have a string value'],
-    'empty' => ['', 'must have a non-empty valid UTF-8 value'],
-    'invalid UTF-8' => ["\xFF", 'must have a non-empty valid UTF-8 value'],
+    'empty' => ['', 'portable UTF-8'],
+    'invalid UTF-8' => ["\xFF", 'portable UTF-8'],
+    'emoji' => ['ok🎉', 'portable UTF-8'],
+    'NUL control character' => ["a\x00b", 'portable UTF-8'],
+    'VT control character' => ["a\x0Bb", 'portable UTF-8'],
+    'FF control character' => ["a\x0Cb", 'portable UTF-8'],
+    'US control character' => ["a\x1Fb", 'portable UTF-8'],
+    'U+FFFE noncharacter' => ["\u{FFFE}", 'portable UTF-8'],
     'over 1024 UTF-8 bytes' => [str_repeat('é', 513), 'exceeds the 1024-byte value limit'],
 ]);
 
