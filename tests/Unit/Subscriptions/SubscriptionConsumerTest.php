@@ -227,6 +227,75 @@ test('discards an unsupported envelope only on the subscription selected by its 
     expect(RecordingMessageHandler::$messages[0]->payload['reference'])->toBe('warehouse-tail');
 });
 
+test('evaluates multiple invalid envelope policies and discards when any returns true', function (): void {
+    // --- Arrange ---
+    Log::spy();
+    $body = '{"schema":"legacy","payload":{"reference":"old"}}';
+    $driver = new RuntimeDriver;
+    $driver->batches = [
+        'warehouse-orders' => [[
+            new Delivery($body, 'warehouse-invalid'),
+            runtimeDelivery('warehouse-tail'),
+        ]],
+        'billing-orders' => [[
+            new Delivery($body, 'billing-invalid'),
+            runtimeDelivery('billing-tail'),
+        ]],
+        'analytics-orders' => [[
+            new Delivery($body, 'analytics-invalid'),
+            runtimeDelivery('analytics-tail'),
+        ]],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'billing-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    Spoolrail::subscribe('orders', 'analytics-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+    $evaluatedByFirst = [];
+    $evaluatedBySecond = [];
+    Spoolrail::discardInvalidMessagesWhen(static function (array $envelope, TransportContext $transport) use (&$evaluatedByFirst): bool {
+        $evaluatedByFirst[] = $transport->subscription;
+
+        return $transport->subscription === 'warehouse-orders';
+    });
+    Spoolrail::discardInvalidMessagesWhen(static function (array $envelope, TransportContext $transport) use (&$evaluatedBySecond): bool {
+        $evaluatedBySecond[] = $transport->subscription;
+
+        return $transport->subscription === 'billing-orders';
+    });
+
+    $consumer = app(SubscriptionConsumer::class);
+    Event::listen(JobProcessed::class, static function () use ($consumer): void {
+        $lastMessage = RecordingMessageHandler::$messages[array_key_last(RecordingMessageHandler::$messages)] ?? null;
+
+        if ($lastMessage?->payload['reference'] === 'billing-tail') {
+            $consumer->stop();
+        }
+    });
+
+    // --- Act ---
+    $consumer->consume(['warehouse-orders', 'billing-orders', 'analytics-orders']);
+
+    // --- Assert ---
+    Log::shouldNotHaveReceived('error');
+    expect($driver->acknowledged)->toBe([
+        'warehouse-invalid',
+        'billing-invalid',
+        'warehouse-tail',
+        'billing-tail',
+    ]);
+    expect($driver->released)->toBe(['analytics-invalid', 'analytics-tail']);
+    expect($evaluatedByFirst)->toBe(['warehouse-orders', 'billing-orders', 'analytics-orders']);
+    expect($evaluatedBySecond)->toBe(['billing-orders', 'analytics-orders']);
+    expect($this->consumerFailures)->toHaveCount(1);
+    expect(array_map(
+        static fn (Message $message): mixed => $message->payload['reference'],
+        RecordingMessageHandler::$messages,
+    ))->toBe(['warehouse-tail', 'billing-tail']);
+});
+
 test('keeps JSON array deliveries retryable with an object error unless discarded by policy', function (): void {
     // --- Arrange ---
     Log::spy();
@@ -526,16 +595,24 @@ test('preserves the delivery and batch tail when the invalid envelope policy thr
     Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
         ->onConnection('runtime');
     $consumer = app(SubscriptionConsumer::class);
+    $laterPolicyEvaluated = false;
     Spoolrail::discardInvalidMessagesWhen(static function () use ($failure, $consumer): bool {
         $consumer->stop();
 
         throw $failure;
+    });
+    Spoolrail::discardInvalidMessagesWhen(static function () use (&$laterPolicyEvaluated, $consumer): bool {
+        $laterPolicyEvaluated = true;
+        $consumer->stop();
+
+        return true;
     });
 
     // --- Act ---
     $consumer->consume(['warehouse-orders']);
 
     // --- Assert ---
+    expect($laterPolicyEvaluated)->toBeFalse();
     expect($driver->acknowledged)->toBe([]);
     expect($driver->released)->toBe(['warehouse-invalid', 'warehouse-tail']);
     expect($this->consumerFailures)->toHaveCount(1);
