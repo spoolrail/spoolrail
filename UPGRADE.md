@@ -34,10 +34,6 @@ A top-level `exception_cooldown` in `config/spoolrail.php` replaces `consumer.ex
 
 ### Behavioral changes and deployment notes
 
-#### Publication attempts time out after 10 seconds
-
-Each publication attempt now waits up to 10 seconds for the broker instead of 60. To allow more time, set `publish_timeout` on the connection. On AWS, `request_timeout` no longer applies to publishing.
-
 #### `MessageStaged` fires after the transaction commits
 
 `MessageStaged` now fires once the surrounding database transaction commits, and not at all if it rolls back. If a listener saves data that must be part of that transaction, listen to `MessageStaging` instead. It has no `outboxId`, so use `$event->message->id` to identify the message.
@@ -127,6 +123,5 @@ If you published `config/spoolrail.php`, add `table_names` under `outbox`:
 
 ### Behavioral changes and deployment notes
 
-- **File-based `spoolrail:terminate` signal.** The termination signal moved from Laravel's default cache to a local file in `storage/framework`. Consumers no longer require a configured cache store at startup, and `spoolrail:terminate` must run on the same host with access to the same writable `storage/framework` directory as the consumer supervisor.
+- **File-based `spoolrail:terminate` signal.** The termination signal moved from Laravel's default cache to a local file in `storage/framework`. `spoolrail:terminate` must run on the same host with access to the same writable `storage/framework` directory as the consumer supervisor.
 - **Outbox `database_connection` defaults to `null`.** If you published `config/spoolrail.php`, update `outbox.database_connection` to `env('SPOOLRAIL_OUTBOX_DATABASE_CONNECTION')` (defaulting to `null`) so Laravel's active database connection, `migrate --database`, and `migrate --pretend` behave as expected.
-- **Microsecond `published_at` timestamps.** Outgoing message envelopes now emit UTC timestamps with microsecond precision. Check tests or downstream consumers that assert exact second-precision timestamp strings.
