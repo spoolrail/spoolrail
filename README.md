@@ -81,4 +81,8 @@ Message broker systems are powerful, but that power can lead to complexity. Ther
 
 ## Credits
 
-Created by [Alexander Diachenko](https://github.com/adiachenko) and a handful of robots who had to be told "no, simpler" a few dozen times.
+Created by [Alexander Diachenko](https://github.com/adiachenko).
+
+## License
+
+Spoolrail is open-source software licensed under the [MIT license](LICENSE.md).
