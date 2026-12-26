@@ -47,8 +47,13 @@ class ConsumeCommand extends Command
             },
         );
 
+        $parentPid = posix_getppid();
+
         try {
-            $consumer->consume($subscriptionNames);
+            $consumer->consume(
+                $subscriptionNames,
+                shouldContinue: static fn (): bool => posix_getppid() === $parentPid,
+            );
 
             return self::SUCCESS;
         } catch (Throwable $exception) {

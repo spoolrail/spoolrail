@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Spoolrail\Spoolrail\Subscriptions;
 
+use Closure;
 use Exception;
 use Illuminate\Contracts\Queue\Factory as QueueFactory;
 use Illuminate\Contracts\Queue\Queue;
@@ -53,15 +54,23 @@ class SubscriptionConsumer
 
     /**
      * @param  non-empty-list<string>  $subscriptionNames
+     * @param  (Closure(): bool)|null  $shouldContinue
      */
-    public function consume(array $subscriptionNames, bool $stopWhenIdle = false): void
-    {
+    public function consume(
+        array $subscriptionNames,
+        bool $stopWhenIdle = false,
+        ?Closure $shouldContinue = null,
+    ): void {
         $idleWaitMilliseconds = $this->config->idleWaitMilliseconds();
         [$driver, $connectionName, $driverName, $lanes] = $this->resolve($subscriptionNames);
         $closed = false;
 
         try {
             for (; ;) {
+                if (! $this->stopping && $shouldContinue instanceof Closure && ! $shouldContinue()) {
+                    $this->stop();
+                }
+
                 $now = $this->now();
                 $this->startReceives($driver, $lanes, $now);
                 $handoffAttempted = $this->handoffOne(

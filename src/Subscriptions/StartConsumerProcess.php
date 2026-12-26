@@ -28,6 +28,10 @@ class StartConsumerProcess
             throw ConfigurationException::unsupportedProcessRuntime('the PCNTL extension is unavailable.');
         }
 
+        if (! function_exists('posix_getppid')) {
+            throw ConfigurationException::unsupportedProcessRuntime('the POSIX extension is unavailable.');
+        }
+
         if (! is_file($this->artisan)) {
             throw ConfigurationException::unsupportedProcessRuntime("the Artisan entrypoint [$this->artisan] does not exist.");
         }
