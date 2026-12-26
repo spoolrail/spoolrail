@@ -34,6 +34,7 @@ class ConsumerSupervisor
     public function supervise(array $subscriptionNames, Closure $writeOutput): bool
     {
         $processCount = $this->validateSupervisorConfig();
+        $generation = $this->terminationSignal->current();
 
         if (! $this->runPreflight($subscriptionNames, $writeOutput)) {
             return false;
@@ -43,7 +44,6 @@ class ConsumerSupervisor
             return true;
         }
 
-        $generation = $this->terminationSignal->current();
         $consumers = array_map(
             static fn (array $subscriptionNames): SupervisedConsumer => new SupervisedConsumer($subscriptionNames),
             $this->assignments($subscriptionNames, $processCount),

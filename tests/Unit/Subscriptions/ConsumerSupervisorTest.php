@@ -28,7 +28,7 @@ test('stops without starting children when preflight fails with a reported error
     $config->expects('processes')->once()->andReturn(1);
     $config->expects('idleWaitMilliseconds')->once()->andReturn(100);
     $termination = Mockery::mock(TerminationSignal::class);
-    $termination->shouldNotReceive('current');
+    $termination->allows('current')->andReturnNull();
     $exceptions = Mockery::mock(ExceptionHandler::class);
     $exceptions->shouldNotReceive('report');
     $supervisor = new ConsumerSupervisor(
@@ -63,7 +63,7 @@ test('reports an abnormal preflight process exit without starting children', fun
     $config->allows('processes')->andReturn(1);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
     $termination = Mockery::mock(TerminationSignal::class);
-    $termination->shouldNotReceive('current');
+    $termination->allows('current')->andReturnNull();
     $exceptions = Mockery::mock(ExceptionHandler::class);
     $exceptions->expects('report')->once()->with($failure);
     $supervisor = new ConsumerSupervisor(
@@ -110,7 +110,7 @@ test('stops an active preflight process cleanly when signaled before supervision
     $config->allows('processes')->andReturn(1);
     $config->allows('idleWaitMilliseconds')->andReturn(100);
     $termination = Mockery::mock(TerminationSignal::class);
-    $termination->shouldNotReceive('current');
+    $termination->allows('current')->andReturnNull();
     $exceptions = Mockery::mock(ExceptionHandler::class);
     $exceptions->shouldNotReceive('report');
     $supervisor = controlledConsumerSupervisor(
@@ -445,6 +445,59 @@ test('ignores a missing termination signal after booting with an earlier generat
     // --- Assert ---
     expect($clean)->toBeTrue();
     expect($supervisor->time())->toBe(3.0);
+});
+
+test('stops when a termination signal arrives during preflight', function (): void {
+    // --- Arrange ---
+    $subscriptions = ['warehouse-orders'];
+    $supervisor = null;
+    $generation = 'before';
+    $reads = 0;
+    $start = Mockery::mock(StartConsumerProcess::class);
+    $start->expects('ensureSupported');
+    $start->expects('preflight')
+        ->once()
+        ->with($subscriptions, Mockery::type(Closure::class))
+        ->andReturnUsing(static function (array $group) use (&$generation): ConsumerProcess {
+            $generation = 'after';
+
+            return succeededConsumerProcess($group);
+        });
+    $start->expects('__invoke')
+        ->once()
+        ->with($subscriptions, Mockery::type(Closure::class))
+        ->andReturnUsing(static fn (array $group): ConsumerProcess => runningConsumerProcess($group));
+
+    $config = Mockery::mock(ConsumerConfig::class);
+    $config->allows('processes')->andReturn(1);
+    $config->allows('idleWaitMilliseconds')->andReturn(100);
+
+    $termination = Mockery::mock(TerminationSignal::class);
+    $termination->allows('current')
+        ->andReturnUsing(static function () use (&$generation, &$reads, &$supervisor): string {
+            if (++$reads > 2 && $supervisor instanceof ControlledConsumerSupervisor) {
+                $supervisor->stop(SIGTERM);
+            }
+
+            return $generation;
+        });
+
+    $exceptions = Mockery::mock(ExceptionHandler::class);
+    $exceptions->shouldNotReceive('report');
+
+    $supervisor = controlledConsumerSupervisor(
+        $start,
+        $termination,
+        $config,
+        $exceptions,
+    );
+
+    // --- Act ---
+    $clean = $supervisor->supervise($subscriptions, static function (): void {});
+
+    // --- Assert ---
+    expect($clean)->toBeTrue();
+    expect($reads)->toBe(2);
 });
 
 /** @param  non-empty-list<string>  $subscriptionNames */

@@ -239,7 +239,7 @@ test('runs preflight in a child process without resolving broker, queue, consume
     app()->instance(StartConsumerProcess::class, $start);
 
     $termination = Mockery::mock(TerminationSignal::class);
-    $termination->shouldNotReceive('current');
+    $termination->allows('current')->andReturnNull();
     app()->instance(TerminationSignal::class, $termination);
 
     $exceptions = Mockery::mock(ExceptionHandler::class);

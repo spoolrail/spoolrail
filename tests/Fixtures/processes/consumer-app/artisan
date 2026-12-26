@@ -1,0 +1,58 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Foundation\Application;
+use Spoolrail\Spoolrail\Facades\Spoolrail;
+use Spoolrail\Spoolrail\SpoolrailServiceProvider;
+use Spoolrail\Spoolrail\Tests\Fixtures\FileRecordingMessageHandler;
+use Symfony\Component\Console\Input\ArgvInput;
+
+require dirname(__DIR__, 4).'/vendor/autoload.php';
+
+$app = Application::configure(basePath: __DIR__)
+    ->withProviders([SpoolrailServiceProvider::class], withBootstrapProviders: false)
+    ->withExceptions()
+    ->create();
+
+$storagePath = getenv('SPOOLRAIL_TEST_STORAGE_PATH');
+
+if (is_string($storagePath) && $storagePath !== '') {
+    $app->useStoragePath($storagePath);
+}
+
+$app->booting(static function () use ($app): void {
+    $config = $app->make('config');
+    $config->set('queue.default', 'sync');
+    $config->set('cache.default', 'array');
+    $config->set('spoolrail.default', 'rabbitmq');
+    $config->set('spoolrail.prefix', getenv('SPOOLRAIL_PREFIX') ?: 'spoolrail-test');
+    $config->set('spoolrail.connections.rabbitmq.host', getenv('RABBITMQ_HOST') ?: '127.0.0.1');
+    $config->set('spoolrail.connections.rabbitmq.port', (int) (getenv('RABBITMQ_PORT') ?: 5672));
+    $config->set('spoolrail.connections.rabbitmq.username', getenv('RABBITMQ_USERNAME') ?: 'test');
+    $config->set('spoolrail.connections.rabbitmq.password', getenv('RABBITMQ_PASSWORD') ?: 'test');
+    $config->set('spoolrail.connections.rabbitmq.vhost', getenv('RABBITMQ_VHOST') ?: '/');
+    $config->set('spoolrail.connections.rabbitmq.management.url', getenv('RABBITMQ_MANAGEMENT_URL') ?: 'http://127.0.0.1:15672');
+    $config->set('spoolrail.connections.rabbitmq.management.username', getenv('RABBITMQ_USERNAME') ?: 'test');
+    $config->set('spoolrail.connections.rabbitmq.management.password', getenv('RABBITMQ_PASSWORD') ?: 'test');
+    $config->set('spoolrail.handoff_idempotency.cache_store', 'array');
+});
+
+$app->booted(static function () use ($argv): void {
+    Spoolrail::subscribe('orders', 'warehouse-orders', FileRecordingMessageHandler::class);
+
+    $childPidFile = getenv('SPOOLRAIL_TEST_CHILD_PID_FILE');
+
+    if (
+        is_string($childPidFile)
+        && $childPidFile !== ''
+        && in_array('spoolrail:consume', $argv, true)
+        && ! in_array('--check', $argv, true)
+    ) {
+        file_put_contents("$childPidFile.tmp", (string) getmypid());
+        rename("$childPidFile.tmp", $childPidFile);
+    }
+});
+
+exit($app->handleCommand(new ArgvInput));
