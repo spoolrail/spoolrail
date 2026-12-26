@@ -1,6 +1,13 @@
 # Changelog
 
-## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.12.0...HEAD)
+## [Unreleased](https://github.com/spoolrail/spoolrail/compare/v0.12.1...HEAD)
+
+## [v0.12.1](https://github.com/spoolrail/spoolrail/compare/v0.12.0...v0.12.1) - 2026-12-26
+
+### Fixed
+
+- Capture the `spoolrail:terminate` signal before consumer startup preflight so a termination sent during preflight still stops the supervisor https://github.com/spoolrail/spoolrail/pull/87
+- Stop orphaned `spoolrail:consume` child processes gracefully when their `spoolrail` supervisor exits unexpectedly, requiring `ext-posix` https://github.com/spoolrail/spoolrail/pull/88
 
 ## [v0.12.0](https://github.com/spoolrail/spoolrail/compare/v0.11.1...v0.12.0) - 2026-12-26
 
