@@ -16,7 +16,7 @@ test('reports a shared child failure with its original exception', function (): 
     $failure = new RuntimeException('Broker unavailable.');
     $consumer = Mockery::mock(SubscriptionConsumer::class);
     $consumer->expects('consume')
-        ->with(['warehouse-orders', 'billing-orders'])
+        ->with(['warehouse-orders', 'billing-orders'], false, Mockery::type(Closure::class))
         ->andThrow($failure);
     app()->instance(SubscriptionConsumer::class, $consumer);
 
@@ -45,7 +45,7 @@ test('unwraps ConsumerException wrappers when reporting a child failure', functi
     $cause = new RuntimeException('Broker unavailable.');
     $consumer = Mockery::mock(SubscriptionConsumer::class);
     $consumer->expects('consume')
-        ->with(['warehouse-orders'])
+        ->with(['warehouse-orders'], false, Mockery::type(Closure::class))
         ->andThrow(ConsumerException::consumerStopped($cause));
     app()->instance(SubscriptionConsumer::class, $consumer);
 
@@ -70,7 +70,8 @@ test('unwraps ConsumerException wrappers when reporting a child failure', functi
 
 test('returns successfully after graceful grouped runtime shutdown', function (): void {
     $consumer = Mockery::mock(SubscriptionConsumer::class);
-    $consumer->expects('consume')->with(['warehouse-orders']);
+    $consumer->expects('consume')
+        ->with(['warehouse-orders'], false, Mockery::type(Closure::class));
     app()->instance(SubscriptionConsumer::class, $consumer);
 
     $exceptions = Mockery::mock(ExceptionHandler::class);
@@ -89,7 +90,7 @@ test('throttles repeated child process failures with the same root cause across 
     $consumer = Mockery::mock(SubscriptionConsumer::class);
     $consumer->expects('consume')
         ->twice()
-        ->with(['warehouse-orders'])
+        ->with(['warehouse-orders'], false, Mockery::type(Closure::class))
         ->andThrow(new RuntimeException('Broker unavailable.'));
     app()->instance(SubscriptionConsumer::class, $consumer);
 

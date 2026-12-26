@@ -48,6 +48,36 @@ test('terminates a supervised RabbitMQ consumer cleanly and leaves no child proc
     }
 });
 
+test('stops the child RabbitMQ consumer when the supervisor process is killed', function (): void {
+    // --- Arrange ---
+    Spoolrail::subscribe('orders', 'warehouse-orders', FileRecordingMessageHandler::class);
+    $this->artisan('spoolrail:ensure-topology')->assertSuccessful();
+
+    $workspace = createProcessTestWorkspace();
+    $env = supervisedProcessEnvironment($workspace);
+    $supervisor = startSupervisedConsumerProcess($env);
+    $childPid = null;
+
+    try {
+        $childPid = waitForChildPid($workspace['child_pid_file'], $supervisor);
+
+        Spoolrail::publish('orders', Message::make('order.created', ['order_id' => 99]));
+
+        $handled = waitForHandledMessages($workspace['handled_file'], 1, $supervisor);
+
+        // --- Act ---
+        $supervisor->signal(SIGKILL);
+        $supervisor->wait();
+
+        // --- Assert ---
+        expect($handled)->toHaveCount(1);
+        expect($handled[0]['payload'])->toBe(['order_id' => 99]);
+        expect(waitForProcessExit($childPid, timeoutSeconds: 5.0))->toBeTrue();
+    } finally {
+        cleanupSupervisedProcesses($supervisor, $childPid, $workspace['directory']);
+    }
+});
+
 /**
  * @return array{directory: string, storage: string, child_pid_file: string, handled_file: string}
  */

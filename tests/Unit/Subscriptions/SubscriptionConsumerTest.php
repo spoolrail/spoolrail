@@ -2150,6 +2150,39 @@ test('drains pending acknowledgments and batch-releases late arrivals during gra
     expect($driver->closed)->toBeTrue();
 });
 
+test('stops gracefully when the continuation callback returns false', function (): void {
+    // --- Arrange ---
+    config()->set('queue.default', 'sync');
+    $driver = new RuntimeDriver;
+    $driver->batches = [
+        'warehouse-orders' => [[runtimeDelivery('warehouse-1')]],
+    ];
+    registerRuntimeDriver($driver);
+    Spoolrail::subscribe('orders', 'warehouse-orders', RecordingMessageHandler::class)
+        ->onConnection('runtime');
+
+    $shouldContinue = true;
+    Event::listen(JobProcessed::class, static function () use (&$shouldContinue): void {
+        $shouldContinue = false;
+    });
+
+    // --- Act ---
+    app(SubscriptionConsumer::class)->consume(
+        ['warehouse-orders'],
+        shouldContinue: static function () use (&$shouldContinue): bool {
+            return $shouldContinue;
+        },
+    );
+
+    // --- Assert ---
+    expect(array_map(
+        static fn (Message $message): string => $message->payload['reference'],
+        RecordingMessageHandler::$messages,
+    ))->toBe(['warehouse-1']);
+    expect($driver->acknowledged)->toBe(['warehouse-1']);
+    expect($driver->closed)->toBeTrue();
+});
+
 test('does not report recovery when a subsequent poll hangs for sixty seconds before failing', function (): void {
     // --- Arrange ---
     Log::spy();
