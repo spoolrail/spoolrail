@@ -1,24 +1,22 @@
 # Upgrade Guide
 
-This guide records breaking API changes, behavioral shifts, and deployment migrations between releases of `spoolrail/spoolrail`.
-
-When upgrading across multiple versions, apply every version section strictly newer than your starting version up through your target version in order from oldest to newest.
+Apply every version section after your current version, from oldest to newest, up to the version you're installing.
 
 ## Unreleased
 
 ## v0.12.0
 
-### Behavioral changes and deployment notes
-
-#### Outbox messages are stored as text
+### Outbox messages are stored as text
 
 If you use the outbox, add this migration when you update the package:
 
 ```php
-Schema::table('outbox_publications', function (Blueprint $table): void {
+Schema::table(config('spoolrail.outbox.table_names.publications'), function (Blueprint $table): void {
     $table->longText('message')->change();
 });
 ```
+
+If you set `SPOOLRAIL_OUTBOX_DATABASE_CONNECTION`, copy the `getConnection()` method from the published `create_outbox_publications_table` migration into this one.
 
 ## v0.11.0
 
@@ -38,18 +36,15 @@ A top-level `exception_cooldown` in `config/spoolrail.php` replaces `consumer.ex
 
 `MessageStaged` now fires once the surrounding database transaction commits, and not at all if it rolls back. If a listener saves data that must be part of that transaction, listen to `MessageStaging` instead. It has no `outboxId`, so use `$event->message->id` to identify the message.
 
-**What to search for:** `MessageStaged` across `app/` and `tests/`.
-
 #### RabbitMQ queues use a single active consumer by default
 
-New RabbitMQ queues are declared with `x-single-active-consumer`, so messages stay in order when old and new consumers overlap during a rolling deploy. RabbitMQ cannot add this argument to an existing queue, so `spoolrail:ensure-topology` fails for queues created by earlier versions until you choose one of these options:
+New queues now use a single active consumer to keep messages in order during rolling deploys. RabbitMQ can't change this on existing queues, so `spoolrail:ensure-topology` will fail for them. Set `'single_active_consumer' => false` on the existing connection in `config/spoolrail.php` to keep them working as before.
 
-- **Keep the queues.** Set `'single_active_consumer' => false` on the RabbitMQ connection in `config/spoolrail.php`. Behavior stays the same as before.
-- **Recreate the queues.** Pause publishers, let consumers drain the queues, then stop the consumers and delete the queues. Run `spoolrail:ensure-topology` and start the consumers before resuming publishers, because RabbitMQ drops messages published while a queue is missing.
+To switch those subscriptions to a single active consumer later, leave that connection unchanged, add a second connection with the setting enabled and [move them to it](https://www.spoolrail.com/subscriptions/#moving-a-subscription) under a new topic name.
 
 #### Google Pub/Sub exactly-once delivery is disabled by default
 
-Spoolrail still skips duplicates itself. `exactly_once` now defaults to `false`, because combining it with message ordering limited delivery to one or two messages per second for each ordering key. If your published `config/spoolrail.php` contains `'exactly_once' => true`, change it to `false`. Then run `php artisan spoolrail:ensure-topology` to update existing subscriptions.
+`exactly_once` now defaults to `false`. Combined with message ordering, it severely limits throughput. If your published `config/spoolrail.php` contains `'exactly_once' => true`, change it to `false`. Then run `php artisan spoolrail:ensure-topology` to update existing subscriptions.
 
 ## v0.10.0
 
@@ -57,21 +52,17 @@ Spoolrail still skips duplicates itself. `exactly_once` now defaults to `false`,
 
 #### Renamed queueing events
 
-The three consumer handoff events in `Spoolrail\Spoolrail\Events` were renamed to reflect queue handoff rather than handler execution. Their constructor properties are unchanged.
+Three events in `Spoolrail\Spoolrail\Events` were renamed. Their constructor properties are unchanged.
 
-| Before                                                | After                                              |
-| ----------------------------------------------------- | -------------------------------------------------- |
-| `Spoolrail\Spoolrail\Events\MessageConsuming`         | `Spoolrail\Spoolrail\Events\MessageQueueing`       |
-| `Spoolrail\Spoolrail\Events\MessageConsumed`          | `Spoolrail\Spoolrail\Events\MessageQueued`         |
-| `Spoolrail\Spoolrail\Events\MessageConsumptionFailed` | `Spoolrail\Spoolrail\Events\MessageQueueingFailed` |
-
-**What to search for:** `MessageConsuming`, `MessageConsumed`, and `MessageConsumptionFailed` across `app/` and `tests/`.
+| Before                     | After                   |
+| -------------------------- | ----------------------- |
+| `MessageConsuming`         | `MessageQueueing`       |
+| `MessageConsumed`          | `MessageQueued`         |
+| `MessageConsumptionFailed` | `MessageQueueingFailed` |
 
 #### Message payloads must be JSON objects
 
-`Message::make()` now throws `InvalidMessageException` when given a non-empty list array (where `array_is_list($payload)` is true). Empty PHP arrays (`[]`) remain valid and serialize as `{}`. Incoming envelopes whose top-level payload is not a JSON object are also rejected, and `InvalidMessageException::payloadMustBeArray()` was renamed to `InvalidMessageException::payloadMustBeObject()`.
-
-Wrap list payloads under a named key:
+`Message::make()` now throws `InvalidMessageException` when given a non-empty list. Wrap list payloads under a named key:
 
 ```php
 // Before
@@ -81,26 +72,19 @@ Message::make('orders.synced', [$orderId1, $orderId2]);
 Message::make('orders.synced', ['order_ids' => [$orderId1, $orderId2]]);
 ```
 
-**What to search for:** `Message::make(` and `payloadMustBeArray` across `app/` and `tests/`.
+Incoming messages whose payload is not a JSON object are also rejected, so check any external producers publishing to your topics. `InvalidMessageException::payloadMustBeArray()` was renamed to `payloadMustBeObject()`.
 
-Static analysis may not catch dynamic list arrays passed at runtime. Also check external producers publishing to your topics so they send JSON object payloads rather than JSON arrays.
+Earlier versions sent empty payloads as `[]`, which is now rejected too. If you publish empty payloads, add a field to them and let the outbox and broker drain before upgrading.
 
 #### Direct receipt settlement in `Driver` and `CanBatchSettlement`
 
-Custom drivers and test doubles implementing `Spoolrail\Spoolrail\Contracts\Driver` or `Spoolrail\Spoolrail\Contracts\CanBatchSettlement` now settle native broker receipts directly instead of `Delivery` wrappers. Applications using only the built-in drivers can skip this item.
+This applies only if you implement `Driver` or `CanBatchSettlement` from `Spoolrail\Spoolrail\Contracts`, including in test doubles.
 
-| Method                                 | Before                                                                                                     | After                                                                                |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `Driver::acknowledge`                  | `Delivery $delivery`                                                                                       | `mixed $receipt`                                                                     |
-| `Driver::release`                      | `Delivery $delivery`                                                                                       | `mixed $receipt`                                                                     |
-| `CanBatchSettlement::acknowledgeBatch` | `array $deliveries` (`non-empty-list<Delivery<TReceipt>>`), `$settled` receives `list<Delivery<TReceipt>>` | `array $receipts` (`non-empty-list<TReceipt>`), `$settled` receives `list<TReceipt>` |
-| `CanBatchSettlement::releaseBatch`     | `array $deliveries` (`non-empty-list<Delivery<TReceipt>>`)                                                 | `array $receipts` (`non-empty-list<TReceipt>`)                                       |
+`acknowledge()` and `release()` now receive the receipt (`mixed $receipt`) instead of a `Delivery`. `acknowledgeBatch()` and `releaseBatch()` receive a list of receipts (`array $receipts`), and `acknowledgeBatch()` passes settled receipts to `$settled`.
 
-**What to search for:** `implements Driver`, `implements CanBatchSettlement`, `acknowledgeBatch(`, and `releaseBatch(` across `app/` and `tests/`.
+#### Outbox requires an `outbox_locks` table
 
-#### Outbox database lease requires an `outbox_locks` table
-
-If your application uses the transactional outbox, concurrent `spoolrail:publish` runs now coordinate through a database lease stored in `outbox_locks`. Applications that already ran the initial outbox migration must add a new migration creating this table before deploying `v0.10.0`:
+If you use the outbox, add this migration before deploying:
 
 ```php
 Schema::create(config('spoolrail.outbox.table_names.locks', 'outbox_locks'), function (Blueprint $table): void {
@@ -109,6 +93,8 @@ Schema::create(config('spoolrail.outbox.table_names.locks', 'outbox_locks'), fun
     $table->unsignedBigInteger('expires_at');
 });
 ```
+
+If you set `SPOOLRAIL_OUTBOX_DATABASE_CONNECTION`, copy the `getConnection()` method from the published `create_outbox_publications_table` migration into this one.
 
 If you published `config/spoolrail.php`, add `table_names` under `outbox`:
 
@@ -119,9 +105,8 @@ If you published `config/spoolrail.php`, add `table_names` under `outbox`:
 ],
 ```
 
-**What to search for:** `SPOOLRAIL_OUTBOX`, `outbox_publications`, and `config/spoolrail.php` across `config/`, `database/migrations/`, and `.env*`.
-
 ### Behavioral changes and deployment notes
 
-- **File-based `spoolrail:terminate` signal.** The termination signal moved from Laravel's default cache to a local file in `storage/framework`. `spoolrail:terminate` must run on the same host with access to the same writable `storage/framework` directory as the consumer supervisor.
-- **Outbox `database_connection` defaults to `null`.** If you published `config/spoolrail.php`, update `outbox.database_connection` to `env('SPOOLRAIL_OUTBOX_DATABASE_CONNECTION')` (defaulting to `null`) so Laravel's active database connection, `migrate --database`, and `migrate --pretend` behave as expected.
+#### `spoolrail:terminate` uses a local file
+
+`spoolrail:terminate` now signals consumers through a file in `storage/framework`. If you deploy to release directories, share `storage` between them.
