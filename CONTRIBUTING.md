@@ -1,12 +1,10 @@
-# Contributing
+# Contribution Guidelines
 
 ## Pull Requests
 
-Pull requests for bug fixes and [documentation](https://github.com/spoolrail/docs) are welcome. Bug fixes should include a test that fails without the fix.
+Pull requests for bug fixes and documentation are welcome. For anything else, please start with an issue describing your use case. Unsolicited pull requests for new features will usually be closed.
 
-For anything else, open an issue describing your use case first. Unsolicited feature pull requests will usually be closed.
-
-## Setup
+## Getting Started
 
 ```bash
 git clone https://github.com/spoolrail/spoolrail.git
@@ -32,21 +30,17 @@ docker compose down
 
 ## External Tests
 
-`composer test` runs the AWS and Google Pub/Sub drivers against local emulators. External tests run them against the real services, which requires cloud credentials and may incur charges.
+Regular `composer test` runs the AWS SNS/SQS and Google Pub/Sub drivers against local emulators. External tests run them against the real services, which requires cloud credentials and may incur charges.
 
 See the [External test guide](tests/External/README.md) for setup and usage.
 
 ## Git Hooks
 
-Install project hooks:
+Recommended for checking formatting and running static analysis before each commit:
 
 ```bash
 sh install-git-hooks.sh
 ```
-
-The `pre-commit` hook runs `composer format:check` and `composer analyse`.
-
-If you use Fork and hooks misbehave, see [this issue](https://github.com/fork-dev/Tracker/issues/996).
 
 ## Commands
 
@@ -84,9 +78,9 @@ composer update -W \
 
 Pest 5 [does not support Laravel 12](https://github.com/pestphp/pest/pull/1772). Keep tests compatible with both Pest versions until Laravel 12 support is dropped.
 
-## Claude Setup (Optional)
+## Claude Code
 
-Agent guidance should be stored in `AGENTS.md` and `.agents/skills`. Claude Code reads `AGENTS.md` natively, and expose skills with a symlink:
+Agent guidance should be stored in `AGENTS.md` and `.agents/skills`. Claude Code reads `AGENTS.md` natively, but skills need a symlink:
 
 ```bash
 mkdir -p .claude
